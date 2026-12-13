@@ -719,6 +719,9 @@ impl Page {
         if self.cells[idx].content_tag() > 1 || self.cells[idx].cp() == 0 {
             return false;
         }
+        if !self.cells[idx].has_grapheme() {
+            self.graphemes.remove(&idx);
+        }
         let entry = self.graphemes.entry(idx).or_default();
         if entry.len() >= MAX_GRAPHEME_SUFFIX_LEN {
             return false;
@@ -1273,7 +1276,10 @@ impl ReflowCell {
 
     #[inline]
     fn is_empty(&self) -> bool {
-        self.cell.raw() == 0 && self.grapheme.is_none() && self.hyperlink.is_none()
+        // Matches Ghostty `page.Cell.isEmpty` (`page.zig:2764-2779`).
+        self.cell.content_tag() <= 1
+            && !self.cell.has_text()
+            && self.cell.wide() == CellWide::Narrow
     }
 }
 
@@ -1294,8 +1300,8 @@ impl ReflowRow {
         }
     }
 
-    fn is_blank(&self) -> bool {
-        !self.wrap && self.cells.iter().all(ReflowCell::is_empty)
+    fn has_no_text(&self) -> bool {
+        !self.cells.iter().any(|c| c.cell.has_text())
     }
 }
 
@@ -1312,6 +1318,382 @@ struct TrackedPinEntry {
     /// Screen-absolute row index (`0..total_rows`), or `None` once evicted/garbage.
     screen_y: Option<usize>,
     x: u16,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resize_rows_step(
+    rows: &mut Vec<ReflowRow>,
+    cur_cols: usize,
+    cur_rows: usize,
+    new_rows: usize,
+    cur_abs_y: &mut usize,
+    cur_evicted: &mut bool,
+    pull_check_cursor_y: usize,
+    no_scrollback: bool,
+    pull_scrollback: bool,
+    tracked_pins: &mut HashMap<u64, TrackedPinEntry>,
+) {
+    if new_rows == cur_rows {
+        return;
+    }
+    if new_rows < cur_rows {
+        let max_trim = cur_rows - new_rows;
+        let mut trimmed = 0usize;
+        while trimmed < max_trim && rows.len() > 1 {
+            let last_y = rows.len() - 1;
+            if last_y == *cur_abs_y {
+                break;
+            }
+            if tracked_pins.values().any(|p| p.screen_y == Some(last_y)) {
+                break;
+            }
+            if !rows[last_y].has_no_text() {
+                break;
+            }
+            rows.pop();
+            trimmed += 1;
+        }
+        if no_scrollback && rows.len() > new_rows {
+            let excess = rows.len() - new_rows;
+            rows.drain(0..excess);
+            if *cur_abs_y < excess {
+                *cur_abs_y = 0;
+                *cur_evicted = true;
+            } else {
+                *cur_abs_y -= excess;
+            }
+            for entry in tracked_pins.values_mut() {
+                if let Some(sy) = entry.screen_y {
+                    entry.screen_y = if sy < excess { None } else { Some(sy - excess) };
+                }
+            }
+        }
+        while rows.len() < new_rows {
+            rows.push(ReflowRow::blank(cur_cols));
+        }
+    } else {
+        // Growing rows (`PageList.zig:3189-3230`): only pull scrollback when
+        // `pull_scrollback` is enabled AND cursor is on the bottom active row.
+        let pull = !no_scrollback && pull_scrollback && pull_check_cursor_y >= cur_rows - 1;
+        if !pull {
+            for _ in 0..(new_rows - cur_rows) {
+                rows.push(ReflowRow::blank(cur_cols));
+            }
+        } else {
+            while rows.len() < new_rows {
+                rows.push(ReflowRow::blank(cur_cols));
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resize_cols_step(
+    raw_rows: Vec<ReflowRow>,
+    old_c: usize,
+    new_c: usize,
+    cur_r: usize,
+    cur_abs_y: &mut usize,
+    cur_x: &mut usize,
+    reflow: bool,
+    no_scrollback: bool,
+    pull_scrollback: bool,
+    tracked_pins: &mut HashMap<u64, TrackedPinEntry>,
+) -> Vec<ReflowRow> {
+    if new_c == old_c {
+        return raw_rows;
+    }
+
+    if !reflow {
+        let mut out_rows = Vec::with_capacity(raw_rows.len());
+        for mut row in raw_rows {
+            if new_c < old_c {
+                row.cells.truncate(new_c);
+                row.wrap = false;
+                if let Some(last) = row.cells.last_mut()
+                    && (last.cell.wide() == CellWide::Wide
+                        || last.cell.wide() == CellWide::SpacerHead)
+                {
+                    *last = ReflowCell::empty();
+                }
+            } else {
+                row.cells.resize(new_c, ReflowCell::empty());
+            }
+            out_rows.push(row);
+        }
+        *cur_x = (*cur_x).min(new_c - 1);
+        return out_rows;
+    }
+
+    // Snapshot preserved-cursor and active-top metrics before reflow (`PageList.zig:1429-1485`).
+    let old_active_top = raw_rows.len().saturating_sub(cur_r);
+    let old_cur_in_active = *cur_abs_y >= old_active_top;
+    let old_cur_active_y = cur_abs_y.saturating_sub(old_active_top);
+    let remaining_rows = cur_r.saturating_sub(old_cur_active_y + 1);
+    let wrapped_before = if old_cur_in_active && !raw_rows.is_empty() {
+        let end = (*cur_abs_y).min(raw_rows.len() - 1);
+        raw_rows[old_active_top..=end]
+            .iter()
+            .filter(|r| r.wrap_continuation)
+            .count()
+    } else {
+        0
+    };
+
+    // Row-by-row ReflowCursor matching Ghostty `PageList.zig:1752-2435`.
+    let mut out_rows: Vec<ReflowRow> = Vec::with_capacity(raw_rows.len().max(1));
+    out_rows.push(ReflowRow::blank(new_c));
+    let mut dst_x: usize = 0;
+    let mut dst_pw: bool = false;
+    let mut new_rows: usize = 0;
+
+    let orig_cur_y = *cur_abs_y;
+    let orig_cur_x = (*cur_x).min(old_c.saturating_sub(1));
+    let mut new_cur_abs_y = orig_cur_y;
+    let mut new_cur_x = orig_cur_x;
+    let mut cur_moved = false;
+    let mut active_top_dst_y: Option<usize> = None;
+
+    // Track pin destinations in a snapshot so moving pins doesn't re-match later rows.
+    let mut pin_remaps: Vec<(u64, Option<usize>, u16)> = tracked_pins
+        .iter()
+        .map(|(&id, e)| (id, e.screen_y, e.x))
+        .collect();
+    let mut pin_moved: Vec<bool> = vec![false; pin_remaps.len()];
+
+    for (src_y, src_row) in raw_rows.iter().enumerate() {
+        let mut cols_len = src_row.cells.len();
+        if !src_row.wrap {
+            while cols_len > 0 && src_row.cells[cols_len - 1].is_empty() {
+                cols_len -= 1;
+            }
+            if cols_len == 0 && src_row.semantic_prompt != 0 {
+                cols_len = 1.min(src_row.cells.len());
+            }
+        }
+
+        let effective_dst_x = if new_rows > 0 || dst_pw { 0 } else { dst_x };
+        let mut row_has_pins = false;
+        for (pi, &mut (_, sy, ref mut px)) in pin_remaps.iter_mut().enumerate() {
+            if pin_moved[pi] || sy != Some(src_y) {
+                continue;
+            }
+            row_has_pins = true;
+            let px_usize = usize::from(*px);
+            if px_usize >= cols_len {
+                *px = px_usize.min(new_c - 1 - effective_dst_x) as u16;
+            }
+            cols_len = cols_len.max(usize::from(*px) + 1).min(src_row.cells.len());
+        }
+
+        let track_active_top = !pull_scrollback && src_y == old_active_top;
+        if track_active_top {
+            cols_len = cols_len.max(1).min(src_row.cells.len());
+        }
+
+        let cur_on_row = src_y == orig_cur_y;
+        if cur_on_row {
+            cols_len = cols_len.max(orig_cur_x + 1).min(src_row.cells.len());
+        }
+
+        if cols_len == 0 {
+            if !src_row.wrap_continuation {
+                new_rows += 1;
+            }
+            continue;
+        }
+
+        while new_rows > 0 {
+            out_rows.push(ReflowRow::blank(new_c));
+            dst_x = 0;
+            dst_pw = false;
+            new_rows -= 1;
+        }
+
+        let cur_dst = out_rows.last_mut().expect("dst row");
+        if !src_row.wrap_continuation
+            || (!dst_pw && (dst_x == 0 || cur_dst.semantic_prompt == ROW_SEMANTIC_NONE))
+        {
+            cur_dst.semantic_prompt = src_row.semantic_prompt;
+        }
+
+        let mut sx = 0usize;
+        while sx < cols_len {
+            if dst_pw {
+                out_rows.last_mut().expect("dst row").wrap = true;
+                let mut next_row = ReflowRow::blank(new_c);
+                next_row.wrap_continuation = true;
+                next_row.semantic_prompt = if src_row.semantic_prompt == ROW_SEMANTIC_PROMPT {
+                    ROW_SEMANTIC_PROMPT_CONTINUATION
+                } else {
+                    src_row.semantic_prompt
+                };
+                out_rows.push(next_row);
+                dst_x = 0;
+                dst_pw = false;
+            }
+
+            let dst_y = out_rows.len() - 1;
+            if track_active_top && sx == 0 && active_top_dst_y.is_none() {
+                active_top_dst_y = Some(dst_y);
+            }
+            if !cur_moved && cur_on_row && sx == orig_cur_x {
+                new_cur_abs_y = dst_y;
+                new_cur_x = dst_x;
+                cur_moved = true;
+            }
+            if row_has_pins {
+                for (pi, &mut (_, ref mut sy, ref mut px)) in pin_remaps.iter_mut().enumerate() {
+                    if !pin_moved[pi] && *sy == Some(src_y) && usize::from(*px) == sx {
+                        *sy = Some(dst_y);
+                        *px = dst_x as u16;
+                        pin_moved[pi] = true;
+                    }
+                }
+            }
+
+            let item = &src_row.cells[sx];
+            match item.cell.content_tag() {
+                0 | 1 => match item.cell.wide() {
+                    CellWide::SpacerHead => {
+                        sx += 1;
+                    }
+                    CellWide::Wide => {
+                        if new_c > 1 {
+                            if dst_x == new_c - 1 {
+                                out_rows[dst_y].cells[dst_x] = ReflowCell {
+                                    cell: PackedCell::spacer_head(0),
+                                    style: Style::default(),
+                                    grapheme: None,
+                                    hyperlink: None,
+                                };
+                                dst_pw = true;
+                                continue;
+                            }
+                            out_rows[dst_y].cells[dst_x] = item.clone();
+                            if dst_x + 1 == new_c {
+                                dst_pw = true;
+                            } else {
+                                dst_x += 1;
+                            }
+                            sx += 1;
+                        } else {
+                            out_rows[dst_y].cells[dst_x] = ReflowCell::empty();
+                            dst_pw = true;
+                            if cur_on_row && sx + 1 == orig_cur_x {
+                                new_cur_abs_y = dst_y;
+                                new_cur_x = dst_x;
+                            }
+                            if row_has_pins {
+                                for (pi, &mut (_, ref mut sy, ref mut px)) in
+                                    pin_remaps.iter_mut().enumerate()
+                                {
+                                    if !pin_moved[pi]
+                                        && *sy == Some(src_y)
+                                        && usize::from(*px) == sx + 1
+                                    {
+                                        *sy = Some(dst_y);
+                                        *px = dst_x as u16;
+                                        pin_moved[pi] = true;
+                                    }
+                                }
+                            }
+                            sx += 2;
+                        }
+                    }
+                    CellWide::SpacerTail => {
+                        if new_c > 1 {
+                            out_rows[dst_y].cells[dst_x] = item.clone();
+                            if dst_x + 1 == new_c {
+                                dst_pw = true;
+                            } else {
+                                dst_x += 1;
+                            }
+                        }
+                        sx += 1;
+                    }
+                    CellWide::Narrow => {
+                        out_rows[dst_y].cells[dst_x] = item.clone();
+                        if dst_x + 1 == new_c {
+                            dst_pw = true;
+                        } else {
+                            dst_x += 1;
+                        }
+                        sx += 1;
+                    }
+                },
+                _ => {
+                    out_rows[dst_y].cells[dst_x] = item.clone();
+                    if dst_x + 1 == new_c {
+                        dst_pw = true;
+                    } else {
+                        dst_x += 1;
+                    }
+                    sx += 1;
+                }
+            }
+        }
+
+        if !src_row.wrap {
+            new_rows += 1;
+        }
+    }
+
+    for (id, sy, px) in pin_remaps {
+        if let Some(entry) = tracked_pins.get_mut(&id) {
+            entry.screen_y = sy;
+            entry.x = px;
+        }
+    }
+
+    // Ensure at least `cur_r` rows exist after unwrapping (`PageList.zig:1612-1619`).
+    while out_rows.len() < cur_r {
+        out_rows.push(ReflowRow::blank(new_c));
+    }
+
+    if no_scrollback {
+        if out_rows.len() > cur_r {
+            let excess = out_rows.len() - cur_r;
+            out_rows.drain(0..excess);
+            new_cur_abs_y = new_cur_abs_y.saturating_sub(excess);
+            for entry in tracked_pins.values_mut() {
+                if let Some(sy) = entry.screen_y {
+                    entry.screen_y = if sy < excess { None } else { Some(sy - excess) };
+                }
+            }
+        }
+    } else if !pull_scrollback {
+        // Pad bottom so `active_top` stays at top of active area (`PageList.zig:1637-1642`).
+        let new_sb = out_rows.len().saturating_sub(cur_r);
+        if let Some(at_y) = active_top_dst_y
+            && at_y >= new_sb
+        {
+            for _ in 0..(at_y - new_sb) {
+                out_rows.push(ReflowRow::blank(new_c));
+            }
+        }
+    } else if old_cur_in_active {
+        // Preserved-cursor padding (`PageList.zig:1645-1679`).
+        let new_sb = out_rows.len().saturating_sub(cur_r);
+        if new_cur_abs_y >= new_sb {
+            let new_cur_active_y = new_cur_abs_y - new_sb;
+            let wrapped_after = out_rows[new_sb..=new_cur_abs_y]
+                .iter()
+                .filter(|r| r.wrap_continuation)
+                .count();
+            let current = cur_r.saturating_sub(new_cur_active_y + 1);
+            let req_rows = remaining_rows
+                .saturating_sub(wrapped_after.saturating_sub(wrapped_before))
+                .saturating_sub(current);
+            for _ in 0..req_rows {
+                out_rows.push(ReflowRow::blank(new_c));
+            }
+        }
+    }
+
+    *cur_abs_y = new_cur_abs_y;
+    *cur_x = new_cur_x;
+    out_rows
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1336,10 +1718,14 @@ fn resize_screen_pages(
     let new_c = usize::from(new_cols);
     let new_r = usize::from(new_rows);
     let old_sb = (*total_rows).saturating_sub(old_r);
-    let cur_abs_y = old_sb + usize::from(*cursor_y);
+    let old_cursor_y_active = usize::from(*cursor_y);
+    let mut cur_abs_y = old_sb + old_cursor_y_active;
+    let mut cur_x = usize::from(*cursor_x);
+    let pw = *pending_wrap;
+    let mut cur_evicted = false;
 
     // Extract all existing rows from pages.
-    let mut raw_rows: Vec<ReflowRow> = Vec::with_capacity(*total_rows);
+    let mut rows: Vec<ReflowRow> = Vec::with_capacity(*total_rows);
     for page in pages.iter() {
         for ly in 0..page.rows_len() {
             let row = page.row(ly).expect("row");
@@ -1369,7 +1755,7 @@ fn resize_screen_pages(
                     hyperlink,
                 });
             }
-            raw_rows.push(ReflowRow {
+            rows.push(ReflowRow {
                 wrap: row.wrap(),
                 wrap_continuation: row.wrap_continuation(),
                 semantic_prompt: row.semantic_prompt(),
@@ -1378,261 +1764,88 @@ fn resize_screen_pages(
         }
     }
 
-    let mut out_rows: Vec<ReflowRow>;
-    let mut new_cur_abs_y: usize = cur_abs_y;
-    let mut new_cur_x: usize = usize::from(*cursor_x);
-    let mut new_pw: bool = *pending_wrap;
-
-    if new_c == old_c {
-        out_rows = raw_rows;
-    } else if !reflow {
-        // Non-reflow resize (alt screen or DECAWM disabled): truncate or pad each row in place.
-        out_rows = Vec::with_capacity(raw_rows.len());
-        for mut row in raw_rows {
-            if new_c < old_c {
-                row.cells.truncate(new_c);
-                row.wrap = false;
-                if let Some(last) = row.cells.last_mut()
-                    && (last.cell.wide() == CellWide::Wide
-                        || last.cell.wide() == CellWide::SpacerHead)
-                {
-                    *last = ReflowCell::empty();
-                }
-            } else {
-                row.cells.resize(new_c, ReflowCell::empty());
-            }
-            out_rows.push(row);
-        }
-        new_cur_x = new_cur_x.min(new_c - 1);
-        new_pw = false;
+    // Match Ghostty `PageList.resize` ordering (`PageList.zig:1366-1398`).
+    if !reflow || new_c == old_c {
+        rows = resize_cols_step(
+            rows,
+            old_c,
+            new_c,
+            old_r,
+            &mut cur_abs_y,
+            &mut cur_x,
+            false,
+            no_scrollback,
+            pull_scrollback,
+            tracked_pins,
+        );
+        resize_rows_step(
+            &mut rows,
+            new_c,
+            old_r,
+            new_r,
+            &mut cur_abs_y,
+            &mut cur_evicted,
+            old_cursor_y_active,
+            no_scrollback,
+            pull_scrollback,
+            tracked_pins,
+        );
+    } else if new_c > old_c {
+        rows = resize_cols_step(
+            rows,
+            old_c,
+            new_c,
+            old_r,
+            &mut cur_abs_y,
+            &mut cur_x,
+            true,
+            no_scrollback,
+            pull_scrollback,
+            tracked_pins,
+        );
+        resize_rows_step(
+            &mut rows,
+            new_c,
+            old_r,
+            new_r,
+            &mut cur_abs_y,
+            &mut cur_evicted,
+            old_cursor_y_active,
+            no_scrollback,
+            pull_scrollback,
+            tracked_pins,
+        );
     } else {
-        // Soft-wrap reflow across logical lines.
-        out_rows = Vec::with_capacity(raw_rows.len());
-        let mut i = 0usize;
-        while i < raw_rows.len() {
-            let start = i;
-            while i + 1 < raw_rows.len() && raw_rows[i].wrap {
-                i += 1;
-            }
-            let end = i;
-            i += 1;
-
-            let cur_on_line = cur_abs_y >= start && cur_abs_y <= end;
-            let mut cur_logical_idx: usize = 0;
-            let mut logical: Vec<ReflowCell> = Vec::with_capacity((end - start + 1) * old_c);
-            for (rel_y, r) in raw_rows[start..=end].iter().enumerate() {
-                let abs_y = start + rel_y;
-                let mut row_len = r.cells.len();
-                if r.wrap && row_len > 0 && r.cells[row_len - 1].cell.wide() == CellWide::SpacerHead
-                {
-                    row_len -= 1;
-                }
-                if cur_on_line && abs_y == cur_abs_y {
-                    let cx_off = if *pending_wrap {
-                        usize::from(*cursor_x).saturating_add(1)
-                    } else {
-                        usize::from(*cursor_x)
-                    };
-                    cur_logical_idx = logical.len() + cx_off.min(row_len);
-                }
-                logical.extend_from_slice(&r.cells[..row_len]);
-            }
-
-            // Trim trailing empty cells on the logical line (preserving up to cursor if on this line).
-            let mut content_len = logical.len();
-            while content_len > 0 && logical[content_len - 1].is_empty() {
-                content_len -= 1;
-            }
-            let keep_len = if cur_on_line {
-                content_len.max(cur_logical_idx).min(logical.len())
-            } else {
-                content_len
-            };
-
-            let first_prompt = raw_rows[start].semantic_prompt;
-            let mut cur_row = ReflowRow::blank(new_c);
-            cur_row.semantic_prompt = first_prompt;
-            let mut out_x = 0usize;
-            let mut placed_cursor = false;
-
-            let mut idx = 0usize;
-            while idx < keep_len {
-                let item = &logical[idx];
-                if item.cell.wide() == CellWide::SpacerTail {
-                    if cur_on_line && !placed_cursor && idx == cur_logical_idx {
-                        new_cur_abs_y = out_rows.len();
-                        new_cur_x = out_x.min(new_c - 1);
-                        new_pw = false;
-                        placed_cursor = true;
-                    }
-                    idx += 1;
-                    continue;
-                }
-                if item.cell.wide() == CellWide::Wide {
-                    let tail = if idx + 1 < logical.len()
-                        && logical[idx + 1].cell.wide() == CellWide::SpacerTail
-                    {
-                        Some(logical[idx + 1].clone())
-                    } else {
-                        None
-                    };
-                    if new_c == 1 {
-                        if out_x >= new_c {
-                            cur_row.wrap = true;
-                            out_rows.push(cur_row);
-                            cur_row = ReflowRow::blank(new_c);
-                            cur_row.wrap_continuation = true;
-                        }
-                        if cur_on_line
-                            && !placed_cursor
-                            && (idx == cur_logical_idx || idx + 1 == cur_logical_idx)
-                        {
-                            new_cur_abs_y = out_rows.len();
-                            new_cur_x = 0;
-                            new_pw = false;
-                            placed_cursor = true;
-                        }
-                        cur_row.cells[0] = ReflowCell::empty();
-                        out_x = 1;
-                    } else {
-                        if out_x >= new_c {
-                            cur_row.wrap = true;
-                            out_rows.push(cur_row);
-                            cur_row = ReflowRow::blank(new_c);
-                            cur_row.wrap_continuation = true;
-                            out_x = 0;
-                        } else if out_x == new_c - 1 {
-                            cur_row.cells[new_c - 1] = ReflowCell {
-                                cell: PackedCell::spacer_head(0),
-                                style: Style::default(),
-                                grapheme: None,
-                                hyperlink: None,
-                            };
-                            cur_row.wrap = true;
-                            out_rows.push(cur_row);
-                            cur_row = ReflowRow::blank(new_c);
-                            cur_row.wrap_continuation = true;
-                            out_x = 0;
-                        }
-                        if cur_on_line && !placed_cursor && idx == cur_logical_idx {
-                            new_cur_abs_y = out_rows.len();
-                            new_cur_x = out_x;
-                            new_pw = false;
-                            placed_cursor = true;
-                        }
-                        cur_row.cells[out_x] = item.clone();
-                        cur_row.cells[out_x + 1] = tail.unwrap_or_else(|| ReflowCell {
-                            cell: PackedCell::spacer_tail(0),
-                            style: item.style,
-                            grapheme: None,
-                            hyperlink: item.hyperlink.clone(),
-                        });
-                        if cur_on_line && !placed_cursor && idx + 1 == cur_logical_idx {
-                            new_cur_abs_y = out_rows.len();
-                            new_cur_x = out_x + 1;
-                            new_pw = false;
-                            placed_cursor = true;
-                        }
-                        out_x += 2;
-                    }
-                    idx += if idx + 1 < logical.len()
-                        && logical[idx + 1].cell.wide() == CellWide::SpacerTail
-                    {
-                        2
-                    } else {
-                        1
-                    };
-                } else {
-                    if out_x >= new_c {
-                        cur_row.wrap = true;
-                        out_rows.push(cur_row);
-                        cur_row = ReflowRow::blank(new_c);
-                        cur_row.wrap_continuation = true;
-                        out_x = 0;
-                    }
-                    if cur_on_line && !placed_cursor && idx == cur_logical_idx {
-                        new_cur_abs_y = out_rows.len();
-                        new_cur_x = out_x;
-                        new_pw = false;
-                        placed_cursor = true;
-                    }
-                    cur_row.cells[out_x] = item.clone();
-                    out_x += 1;
-                    idx += 1;
-                }
-            }
-
-            if cur_on_line && !placed_cursor {
-                if *pending_wrap && out_x == new_c && new_c > 0 {
-                    new_cur_abs_y = out_rows.len();
-                    new_cur_x = new_c - 1;
-                    new_pw = true;
-                } else if out_x >= new_c {
-                    cur_row.wrap = true;
-                    out_rows.push(cur_row);
-                    cur_row = ReflowRow::blank(new_c);
-                    cur_row.wrap_continuation = true;
-                    new_cur_abs_y = out_rows.len();
-                    new_cur_x = 0;
-                    new_pw = false;
-                } else {
-                    new_cur_abs_y = out_rows.len();
-                    new_cur_x = out_x;
-                    new_pw = false;
-                }
-            }
-
-            out_rows.push(cur_row);
-        }
+        resize_rows_step(
+            &mut rows,
+            old_c,
+            old_r,
+            new_r,
+            &mut cur_abs_y,
+            &mut cur_evicted,
+            old_cursor_y_active,
+            no_scrollback,
+            pull_scrollback,
+            tracked_pins,
+        );
+        rows = resize_cols_step(
+            rows,
+            old_c,
+            new_c,
+            new_r,
+            &mut cur_abs_y,
+            &mut cur_x,
+            true,
+            no_scrollback,
+            pull_scrollback,
+            tracked_pins,
+        );
     }
 
-    // Adjust total row count for vertical resize and pull_scrollback policy.
-    if no_scrollback {
-        // Trim blank trailing rows below cursor first.
-        while out_rows.len() > new_r && out_rows.len() - 1 > new_cur_abs_y {
-            if out_rows.last().is_some_and(ReflowRow::is_blank) {
-                out_rows.pop();
-            } else {
-                break;
-            }
-        }
-        if out_rows.len() > new_r {
-            let excess = out_rows.len() - new_r;
-            out_rows.drain(0..excess);
-            new_cur_abs_y = new_cur_abs_y.saturating_sub(excess);
-            for entry in tracked_pins.values_mut() {
-                if let Some(sy) = entry.screen_y {
-                    if sy < excess {
-                        entry.screen_y = None;
-                    } else {
-                        entry.screen_y = Some(sy - excess);
-                    }
-                }
-            }
-        }
-        while out_rows.len() < new_r {
-            out_rows.push(ReflowRow::blank(new_c));
-        }
-    } else {
-        // Trim blank trailing rows below cursor when shrinking rows (or after reflow).
-        let min_total = if !pull_scrollback && new_r > old_r {
-            old_sb + new_r
-        } else {
-            new_r
-        };
-        while out_rows.len() > min_total && out_rows.len() - 1 > new_cur_abs_y {
-            let can_pop = out_rows.last().is_some_and(ReflowRow::is_blank)
-                && !out_rows[out_rows.len() - 2].wrap;
-            if can_pop {
-                out_rows.pop();
-            } else {
-                break;
-            }
-        }
-        while out_rows.len() < min_total {
-            out_rows.push(ReflowRow::blank(new_c));
-        }
-    }
+    let out_rows = rows;
+    let new_cur_abs_y = cur_abs_y;
+    let new_cur_x = cur_x;
+    let new_pw = pw;
 
     let final_total = out_rows.len();
     for entry in tracked_pins.values_mut() {
@@ -1645,7 +1858,24 @@ fn resize_screen_pages(
     }
 
     let new_sb = out_rows.len().saturating_sub(new_r);
-    let active_cur_y = new_cur_abs_y.saturating_sub(new_sb).min(new_r - 1);
+    // Match Ghostty `Screen.cursorReload()` + `Screen.zig:2275-2278`:
+    // if resize pushed the cursor row above the active area, snap cursor to (0, 0),
+    // and then advance right by 1 if pending_wrap is still set away from the right edge.
+    let (mut active_cur_x, active_cur_y) = if cur_evicted || new_cur_abs_y < new_sb {
+        (0usize, 0usize)
+    } else {
+        (
+            new_cur_x.min(new_c - 1),
+            (new_cur_abs_y - new_sb).min(new_r - 1),
+        )
+    };
+    let mut final_pw = new_pw;
+    if final_pw && active_cur_x != new_c - 1 {
+        final_pw = false;
+        active_cur_x = (active_cur_x + 1).min(new_c - 1);
+    }
+    let active_cur_x = active_cur_x as u16;
+    let active_cur_y = active_cur_y as u16;
 
     // Pack `out_rows` into fresh `Box<Page>` chunks.
     let page_cap = PAGE_ROWS.max(new_rows);
@@ -1696,9 +1926,9 @@ fn resize_screen_pages(
 
     *pages = new_pages;
     *total_rows = pages.iter().map(|p| usize::from(p.rows_len())).sum();
-    *cursor_x = new_cur_x.min(new_c - 1) as u16;
-    *cursor_y = active_cur_y as u16;
-    *pending_wrap = new_pw;
+    *cursor_x = active_cur_x;
+    *cursor_y = active_cur_y;
+    *pending_wrap = final_pw;
 }
 
 /// Cell semantic content markers matching `GhosttyCellSemanticContent`.
@@ -1710,6 +1940,17 @@ pub const CELL_SEMANTIC_PROMPT: u8 = 2;
 pub const ROW_SEMANTIC_NONE: u8 = 0;
 pub const ROW_SEMANTIC_PROMPT: u8 = 1;
 pub const ROW_SEMANTIC_PROMPT_CONTINUATION: u8 = 2;
+
+/// Wrap-flag update policy for [`Terminal::erase_row_range`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EraseWrapPolicy {
+    /// Leave both `wrap` and `wrap_continuation` untouched (e.g. `EL 1`, `ECH`, protected `ED`).
+    Keep,
+    /// Clear `row.wrap` and `next_row.wrap_continuation` (`Terminal.cursorResetWrap`, used by `EL 0`/`EL 2`).
+    ResetCursorWrap,
+    /// Clear `row.wrap` and `row.wrap_continuation` without touching `next_row` (`Screen.clearRows`, used by `ED`).
+    ResetRowMetadata,
+}
 
 /// Viewport scroll request (matches `GhosttyTerminalScrollViewport` / Ghostty `Terminal.ScrollViewport`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3348,8 +3589,20 @@ impl Terminal {
         let primary_no_sb = !self.primary_allows_scrollback();
         let pull_sb = self.resize_pull_scrollback;
 
-        // Resize active screen.
+        // Resize active screen (tracking `saved_cursor` as a temporary pin across resize,
+        // matching Ghostty `Screen.zig:2150-2158`).
+        const SAVED_CURSOR_PIN_ID: u64 = u64::MAX;
         let active_is_primary = self.active_screen == ScreenId::Primary;
+        let old_active_sb = self.total_rows.saturating_sub(usize::from(old_rows));
+        if let Some(saved) = self.saved_cursor.as_ref() {
+            self.tracked_pins.insert(
+                SAVED_CURSOR_PIN_ID,
+                TrackedPinEntry {
+                    screen_y: Some(old_active_sb + usize::from(saved.y)),
+                    x: saved.x,
+                },
+            );
+        }
         resize_screen_pages(
             &mut self.pages,
             &mut self.total_rows,
@@ -3374,14 +3627,34 @@ impl Terminal {
             },
             pull_sb,
         );
-        if let Some(saved) = self.saved_cursor.as_mut() {
-            saved.x = saved.x.min(new_cols - 1);
-            saved.y = saved.y.min(new_rows - 1);
+        if let Some(entry) = self.tracked_pins.remove(&SAVED_CURSOR_PIN_ID)
+            && let Some(saved) = self.saved_cursor.as_mut()
+        {
+            let new_sb = self.total_rows.saturating_sub(usize::from(new_rows));
+            if let Some(sy) = entry.screen_y
+                && sy >= new_sb
+            {
+                saved.x = entry.x.min(new_cols - 1);
+                saved.y = (sy - new_sb).min(usize::from(new_rows - 1)) as u16;
+            } else {
+                saved.x = 0;
+                saved.y = 0;
+            }
         }
 
         // Resize inactive screen if allocated.
         if let Some(other) = self.inactive_screen.as_deref_mut() {
             let other_is_primary = !active_is_primary;
+            let old_other_sb = other.total_rows.saturating_sub(usize::from(old_rows));
+            if let Some(saved) = other.saved_cursor.as_ref() {
+                other.tracked_pins.insert(
+                    SAVED_CURSOR_PIN_ID,
+                    TrackedPinEntry {
+                        screen_y: Some(old_other_sb + usize::from(saved.y)),
+                        x: saved.x,
+                    },
+                );
+            }
             resize_screen_pages(
                 &mut other.pages,
                 &mut other.total_rows,
@@ -3406,9 +3679,19 @@ impl Terminal {
                 },
                 pull_sb,
             );
-            if let Some(saved) = other.saved_cursor.as_mut() {
-                saved.x = saved.x.min(new_cols - 1);
-                saved.y = saved.y.min(new_rows - 1);
+            if let Some(entry) = other.tracked_pins.remove(&SAVED_CURSOR_PIN_ID)
+                && let Some(saved) = other.saved_cursor.as_mut()
+            {
+                let new_sb = other.total_rows.saturating_sub(usize::from(new_rows));
+                if let Some(sy) = entry.screen_y
+                    && sy >= new_sb
+                {
+                    saved.x = entry.x.min(new_cols - 1);
+                    saved.y = (sy - new_sb).min(usize::from(new_rows - 1)) as u16;
+                } else {
+                    saved.x = 0;
+                    saved.y = 0;
+                }
             }
             let dirty_words = usize::from(new_rows).div_ceil(64);
             other.dirty_rows = vec![0; dirty_words];
@@ -5308,7 +5591,7 @@ impl Terminal {
             self.cursor_y,
             cx,
             cx + count as u16,
-            false,
+            EraseWrapPolicy::Keep,
             respect_protected,
         );
     }
@@ -6003,7 +6286,7 @@ impl Terminal {
         active_y: u16,
         start_x: u16,
         end_x_excl: u16,
-        reset_wrap: bool,
+        wrap_policy: EraseWrapPolicy,
         respect_protected: bool,
     ) {
         let blank = self.blank_cell();
@@ -6059,14 +6342,16 @@ impl Terminal {
         if blank != PackedCell::EMPTY {
             row.set_styled(true);
         }
-        if reset_wrap {
-            row.set_wrap(false);
-        }
-        if s == 0 && e == usize::from(self.cols) && reset_wrap {
-            row.set_wrap_continuation(false);
+        match wrap_policy {
+            EraseWrapPolicy::Keep => {}
+            EraseWrapPolicy::ResetCursorWrap => row.set_wrap(false),
+            EraseWrapPolicy::ResetRowMetadata => {
+                row.set_wrap(false);
+                row.set_wrap_continuation(false);
+            }
         }
         row.set_dirty(true);
-        if reset_wrap && active_y + 1 < self.rows {
+        if wrap_policy == EraseWrapPolicy::ResetCursorWrap && active_y + 1 < self.rows {
             self.row_clear_wrap_continuation(active_y + 1);
         }
         self.mark_active_dirty(active_y);
@@ -6074,40 +6359,47 @@ impl Terminal {
 
     fn erase_display(&mut self, mode: u16, protected_req: bool) {
         let respect_protected = protected_req || self.protected_mode == ProtectedMode::Iso;
+        let full_row_policy = if respect_protected {
+            EraseWrapPolicy::Keep
+        } else {
+            EraseWrapPolicy::ResetRowMetadata
+        };
         match mode {
             0 => {
-                // Cursor to end of display.
+                // Cursor to end of display (`Terminal.eraseDisplay(.below)`):
+                // `eraseLine(.right)` + `clearRows(cursor_y + 1 .. rows)`.
                 self.pending_wrap = false;
                 self.erase_row_range(
                     self.cursor_y,
                     self.cursor_x,
                     self.cols,
-                    true,
+                    EraseWrapPolicy::ResetCursorWrap,
                     respect_protected,
                 );
                 for y in (self.cursor_y + 1)..self.rows {
-                    self.erase_row_range(y, 0, self.cols, !respect_protected, respect_protected);
+                    self.erase_row_range(y, 0, self.cols, full_row_policy, respect_protected);
                 }
             }
             1 => {
-                // Start of display to cursor inclusive.
+                // Start of display to cursor inclusive (`Terminal.eraseDisplay(.above)`):
+                // `eraseLine(.left)` + `clearRows(0 .. cursor_y)`.
                 self.pending_wrap = false;
                 for y in 0..self.cursor_y {
-                    self.erase_row_range(y, 0, self.cols, !respect_protected, respect_protected);
+                    self.erase_row_range(y, 0, self.cols, full_row_policy, respect_protected);
                 }
                 self.erase_row_range(
                     self.cursor_y,
                     0,
                     self.cursor_x + 1,
-                    false,
+                    EraseWrapPolicy::Keep,
                     respect_protected,
                 );
             }
             2 => {
-                // Entire active display.
+                // Entire active display (`Terminal.eraseDisplay(.complete)` -> `clearRows`).
                 self.pending_wrap = false;
                 for y in 0..self.rows {
-                    self.erase_row_range(y, 0, self.cols, !respect_protected, respect_protected);
+                    self.erase_row_range(y, 0, self.cols, full_row_policy, respect_protected);
                 }
             }
             3 => {
@@ -6211,7 +6503,7 @@ impl Terminal {
                     self.cursor_y,
                     self.cursor_x,
                     self.cols,
-                    true,
+                    EraseWrapPolicy::ResetCursorWrap,
                     respect_protected,
                 );
             }
@@ -6221,13 +6513,19 @@ impl Terminal {
                     self.cursor_y,
                     0,
                     self.cursor_x + 1,
-                    false,
+                    EraseWrapPolicy::Keep,
                     respect_protected,
                 );
             }
             2 => {
                 self.pending_wrap = false;
-                self.erase_row_range(self.cursor_y, 0, self.cols, true, respect_protected);
+                self.erase_row_range(
+                    self.cursor_y,
+                    0,
+                    self.cols,
+                    EraseWrapPolicy::ResetCursorWrap,
+                    respect_protected,
+                );
             }
             _ => {}
         }
@@ -6406,7 +6704,22 @@ impl Terminal {
             let run = avail.min(bytes.len() - offset);
             let end_x = start_x + run;
 
-            self.pages[pidx].clear_row_extras(ly, start_x as u16, end_x as u16);
+            let clear_start = if start_x > 0
+                && self.pages[pidx].row_cells(ly)[start_x].wide() == CellWide::SpacerTail
+            {
+                start_x - 1
+            } else {
+                start_x
+            };
+            let clear_end = if end_x < cols
+                && self.pages[pidx].row_cells(ly)[end_x - 1].wide() == CellWide::Wide
+                && self.pages[pidx].row_cells(ly)[end_x].wide() == CellWide::SpacerTail
+            {
+                end_x + 1
+            } else {
+                end_x
+            };
+            self.pages[pidx].clear_row_extras(ly, clear_start as u16, clear_end as u16);
             let cells = self.pages[pidx].row_cells_mut(ly);
             let mut clear_prev = false;
             if start_x <= 1 {

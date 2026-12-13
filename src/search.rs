@@ -278,16 +278,23 @@ impl TerminalSearch {
             resolve_tracked_match(term, m)
         });
 
-        // Re-scan active area synchronously.
+        // Re-scan active area synchronously, extending upward across any soft-wrapped
+        // rows crossing the scrollback/active boundary so matches spanning that boundary
+        // are found without duplicating history results.
+        let mut active_start = sb;
+        while active_start > 0 && term.screen_row(active_start - 1).is_some_and(|r| r.wrap()) {
+            active_start -= 1;
+        }
+
         ss.untrack_active(term);
-        let active_found = scan_row_range(term, sb, total, &self.needle_lower);
+        let active_found = scan_row_range(term, active_start, total, &self.needle_lower);
         ss.active_matches = track_matches(term, &active_found);
 
-        // If scrollback grew or wasn't scanned yet, schedule incremental history scan.
-        if !ss.fed || ss.history_sb_len != sb {
+        // If scrollback boundary moved or wasn't scanned yet, schedule incremental history scan.
+        if !ss.fed || ss.history_sb_len != active_start {
             ss.untrack_history(term);
-            ss.history_remaining = sb;
-            ss.history_sb_len = sb;
+            ss.history_remaining = active_start;
+            ss.history_sb_len = active_start;
         } else {
             // Prune any evicted history matches.
             let mut kept = Vec::with_capacity(ss.history_matches.len());

@@ -371,11 +371,21 @@ mod resize_reflow_tests {
     }
 
     fn clamps_saved_cursor() {
+        // Primary screen (reflow): saved_cursor is tracked as a pin across reflow
+        // (matching Ghostty `Screen.zig:2149-2316`): cursor at (17, 8) wraps across
+        // 3 rows at 8 cols while saved_cursor pin clamps to col 7 on row 8 -> active (7, 1).
         let mut t = Terminal::new(Config::new(20, 10));
         t.feed(b"\x1b[9;18H\x1b7");
         t.resize(8, 4, None).unwrap();
         t.feed(b"\x1b8");
-        assert_eq!((t.cursor_x(), t.cursor_y()), (7, 3));
+        assert_eq!((t.cursor_x(), t.cursor_y()), (7, 1));
+
+        // Alternate screen (non-reflow): saved_cursor clamps directly to (cols - 1, rows - 1).
+        let mut alt = Terminal::new(Config::new(20, 10));
+        alt.feed(b"\x1b[?1049h\x1b[9;18H\x1b7");
+        alt.resize(8, 4, None).unwrap();
+        alt.feed(b"\x1b8");
+        assert_eq!((alt.cursor_x(), alt.cursor_y()), (7, 3));
     }
 }
 

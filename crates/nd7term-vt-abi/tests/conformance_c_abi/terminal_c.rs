@@ -3703,7 +3703,8 @@ fn set_resize_pull_scrollback() {
         );
         assert_eq!(sb, 2);
 
-        // NULL restores the default (true).
+        // NULL restores the default (true); move cursor back to the bottom row so
+        // growing rows pulls scrollback (matching Ghostty `PageList.zig:3192`).
         assert_eq!(
             ffi::ghostty_terminal_set(
                 t2.raw(),
@@ -3712,6 +3713,7 @@ fn set_resize_pull_scrollback() {
             ),
             GHOSTTY_SUCCESS
         );
+        t2.vt_write(b"\r\n6\r\n7");
         assert_eq!(
             ffi::ghostty_terminal_resize(t2.raw(), 80, 7, 9, 18),
             GHOSTTY_SUCCESS
