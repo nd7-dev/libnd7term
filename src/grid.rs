@@ -9,9 +9,11 @@
 use std::collections::{HashMap, VecDeque};
 
 use crate::action::{
-    Action, ActionHandler, ActionStream, CursorStyle, Margin, Mode, ProtectedMode, SetAttributes,
+    Action, ActionHandler, ActionStream, CursorStyle, Margin, Mode, ModifyKeyFormat, ProtectedMode,
+    SetAttributes,
 };
 use crate::charsets::{CharsetState, map_codepoint};
+use crate::modes::{ModeReport, ModeState, ModeTag};
 use crate::sgr::{Attribute as SgrAttribute, Rgb as SgrRgb};
 use crate::stream::{BoundarySet, Stop};
 use crate::tabstops::{DEFAULT_INTERVAL as TABSTOP_INTERVAL, Tabstops};
@@ -824,36 +826,161 @@ struct SavedCursor {
     charset: CharsetState,
 }
 
-/// Subset of terminal modes needed by T1 screen operations (full mode table lands in T2).
+/// Active terminal screen buffer (matching `GhosttyTerminalScreen`).
+#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CoreModes {
-    wraparound: bool,
-    origin: bool,
-    insert: bool,
-    linefeed: bool,
-    enable_left_and_right_margin: bool,
-    cursor_visible: bool,
+pub enum ScreenId {
+    Primary = 0,
+    Alternate = 1,
 }
 
-impl Default for CoreModes {
+/// Alternate-screen switching mode (`?47`, `?1047`, `?1049`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchScreenMode {
+    Legacy47,
+    Alt1047,
+    AltSaveCursorClearEnter1049,
+}
+
+/// Active mouse reporting mode (mutually exclusive modes 9 / 1000 / 1002 / 1003).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MouseEventMode {
+    #[default]
+    None,
+    X10,
+    Normal,
+    Button,
+    Any,
+}
+
+/// Active mouse wire format (mutually exclusive modes 1005 / 1006 / 1015 / 1016).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MouseFormat {
+    #[default]
+    X10,
+    Utf8,
+    Sgr,
+    Urxvt,
+    SgrPixels,
+}
+
+/// Fixed 8-entry circular Kitty keyboard protocol flag stack per screen
+/// (translated from Ghostty `src/terminal/kitty/key.zig::FlagStack`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KittyKeyboardStack {
+    flags: [u8; 8],
+    idx: u8,
+}
+
+impl Default for KittyKeyboardStack {
+    #[inline]
     fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KittyKeyboardStack {
+    #[inline]
+    pub const fn new() -> Self {
         Self {
-            wraparound: true,
-            origin: false,
-            insert: false,
-            linefeed: false,
-            enable_left_and_right_margin: false,
-            cursor_visible: true,
+            flags: [0; 8],
+            idx: 0,
+        }
+    }
+
+    #[inline]
+    pub const fn current(&self) -> u8 {
+        self.flags[(self.idx & 7) as usize]
+    }
+
+    #[inline]
+    pub fn set(&mut self, bits: u8) {
+        self.flags[(self.idx & 7) as usize] = bits & 0x1F;
+    }
+
+    #[inline]
+    pub fn set_or(&mut self, bits: u8) {
+        self.flags[(self.idx & 7) as usize] |= bits & 0x1F;
+    }
+
+    #[inline]
+    pub fn set_not(&mut self, bits: u8) {
+        self.flags[(self.idx & 7) as usize] &= !(bits & 0x1F);
+    }
+
+    #[inline]
+    pub fn push(&mut self, bits: u8) {
+        self.idx = self.idx.wrapping_add(1) & 7;
+        self.flags[self.idx as usize] = bits & 0x1F;
+    }
+
+    #[inline]
+    pub fn pop(&mut self, n: usize) {
+        if n >= self.flags.len() {
+            self.idx = 0;
+            self.flags = [0; 8];
+            return;
+        }
+        for _ in 0..n {
+            self.flags[(self.idx & 7) as usize] = 0;
+            self.idx = self.idx.wrapping_sub(1) & 7;
         }
     }
 }
 
-/// Headless VT terminal with page-based scrollback, SGR, graphemes, hyperlinks,
-/// scroll regions, insert/delete, protection, and plain formatting.
+/// Inactive screen state swapped with `Terminal`'s active fields on screen switch.
+struct InactiveScreen {
+    pages: VecDeque<Box<Page>>,
+    total_rows: usize,
+    cursor_x: u16,
+    cursor_y: u16,
+    pending_wrap: bool,
+    cursor_style: Style,
+    cursor_protected: bool,
+    protected_mode: ProtectedMode,
+    charset: CharsetState,
+    saved_cursor: Option<SavedCursor>,
+    active_hyperlink: Option<HyperlinkEntry>,
+    kitty_keyboard: KittyKeyboardStack,
+    dirty_rows: Vec<u64>,
+}
+
+impl InactiveScreen {
+    fn new_blank(cols: u16, rows: u16) -> Box<Self> {
+        let page_cap = PAGE_ROWS.max(rows);
+        let mut page = Page::new(cols, page_cap);
+        for _ in 0..rows {
+            page.push_blank_row();
+        }
+        let mut pages = VecDeque::new();
+        pages.push_back(page);
+        let dirty_words = usize::from(rows).div_ceil(64);
+        Box::new(Self {
+            pages,
+            total_rows: usize::from(rows),
+            cursor_x: 0,
+            cursor_y: 0,
+            pending_wrap: false,
+            cursor_style: Style::default(),
+            cursor_protected: false,
+            protected_mode: ProtectedMode::Off,
+            charset: CharsetState::new(),
+            saved_cursor: None,
+            active_hyperlink: None,
+            kitty_keyboard: KittyKeyboardStack::new(),
+            dirty_rows: vec![0; dirty_words],
+        })
+    }
+}
+
+/// Headless VT terminal with primary/alternate screens, page-based scrollback, SGR,
+/// graphemes, hyperlinks, scroll regions, modes, tabstops, charsets, and plain formatting.
 pub struct Terminal {
     cols: u16,
     rows: u16,
     max_scrollback_pages: usize,
+    active_screen: ScreenId,
+    inactive_screen: Option<Box<InactiveScreen>>,
     pages: VecDeque<Box<Page>>,
     total_rows: usize,
     cursor_x: u16,
@@ -867,7 +994,11 @@ pub struct Terminal {
     saved_cursor: Option<SavedCursor>,
     scrolling_region: ScrollingRegion,
     tabstops: Tabstops,
-    modes: CoreModes,
+    modes: ModeState,
+    kitty_keyboard: KittyKeyboardStack,
+    mouse_event: MouseEventMode,
+    mouse_format: MouseFormat,
+    modify_other_keys_2: bool,
     previous_char: Option<char>,
     active_hyperlink: Option<HyperlinkEntry>,
     dirty_rows: Vec<u64>,
@@ -891,6 +1022,8 @@ impl Terminal {
             cols,
             rows,
             max_scrollback_pages: config.max_scrollback_pages,
+            active_screen: ScreenId::Primary,
+            inactive_screen: None,
             pages,
             total_rows: usize::from(rows),
             cursor_x: 0,
@@ -904,7 +1037,11 @@ impl Terminal {
             saved_cursor: None,
             scrolling_region: ScrollingRegion::full(cols, rows),
             tabstops: Tabstops::new(usize::from(cols), TABSTOP_INTERVAL),
-            modes: CoreModes::default(),
+            modes: ModeState::new(),
+            kitty_keyboard: KittyKeyboardStack::new(),
+            mouse_event: MouseEventMode::None,
+            mouse_format: MouseFormat::X10,
+            modify_other_keys_2: false,
             previous_char: None,
             active_hyperlink: None,
             dirty_rows: vec![0; dirty_words],
@@ -949,7 +1086,57 @@ impl Terminal {
 
     #[inline]
     pub fn cursor_visible(&self) -> bool {
-        self.modes.cursor_visible
+        self.modes.get(Mode::CursorVisible)
+    }
+
+    #[inline]
+    pub fn active_screen(&self) -> ScreenId {
+        self.active_screen
+    }
+
+    #[inline]
+    pub fn get_mode(&self, mode: Mode) -> bool {
+        self.modes.get(mode)
+    }
+
+    #[inline]
+    pub fn get_mode_default(&self, mode: Mode) -> bool {
+        self.modes.get_default(mode)
+    }
+
+    #[inline]
+    pub fn set_mode_default(&mut self, mode: Mode, value: bool) {
+        self.modes.set_default(mode, value);
+    }
+
+    #[inline]
+    pub fn set_mode_bit(&mut self, mode: Mode, value: bool) {
+        self.modes.set(mode, value);
+    }
+
+    #[inline]
+    pub fn mode_report(&self, tag: ModeTag) -> ModeReport {
+        self.modes.get_report(tag)
+    }
+
+    #[inline]
+    pub fn kitty_keyboard_flags(&self) -> u8 {
+        self.kitty_keyboard.current()
+    }
+
+    #[inline]
+    pub fn mouse_event_mode(&self) -> MouseEventMode {
+        self.mouse_event
+    }
+
+    #[inline]
+    pub fn mouse_format(&self) -> MouseFormat {
+        self.mouse_format
+    }
+
+    #[inline]
+    pub fn modify_other_keys_2(&self) -> bool {
+        self.modify_other_keys_2
     }
 
     #[inline]
@@ -967,8 +1154,110 @@ impl Terminal {
         self.scrolling_region
     }
 
+    /// Switch active screen (`Primary` <-> `Alternate`), returning `true` if the screen changed
+    /// (translated from Ghostty `Terminal.switchScreen`, `Terminal.zig:5773-5840`).
+    pub fn switch_screen(&mut self, target: ScreenId) -> bool {
+        if self.active_screen == target {
+            return false;
+        }
+        // Always end hyperlink state on the outgoing screen.
+        self.active_hyperlink = None;
+        let outgoing_charset = self.charset;
+
+        let mut other = self
+            .inactive_screen
+            .take()
+            .unwrap_or_else(|| InactiveScreen::new_blank(self.cols, self.rows));
+
+        core::mem::swap(&mut self.pages, &mut other.pages);
+        core::mem::swap(&mut self.total_rows, &mut other.total_rows);
+        core::mem::swap(&mut self.cursor_x, &mut other.cursor_x);
+        core::mem::swap(&mut self.cursor_y, &mut other.cursor_y);
+        core::mem::swap(&mut self.pending_wrap, &mut other.pending_wrap);
+        core::mem::swap(&mut self.cursor_style, &mut other.cursor_style);
+        core::mem::swap(&mut self.cursor_protected, &mut other.cursor_protected);
+        core::mem::swap(&mut self.protected_mode, &mut other.protected_mode);
+        core::mem::swap(&mut self.charset, &mut other.charset);
+        core::mem::swap(&mut self.saved_cursor, &mut other.saved_cursor);
+        core::mem::swap(&mut self.active_hyperlink, &mut other.active_hyperlink);
+        core::mem::swap(&mut self.kitty_keyboard, &mut other.kitty_keyboard);
+        core::mem::swap(&mut self.dirty_rows, &mut other.dirty_rows);
+
+        self.inactive_screen = Some(other);
+        self.active_screen = target;
+        // Carry charset state onto the incoming screen (Ghostty Terminal.zig:5814).
+        self.charset = outgoing_charset;
+        self.active_hyperlink = None;
+        for y in 0..self.rows {
+            self.mark_active_dirty(y);
+        }
+        true
+    }
+
+    /// Switch screen using legacy/xterm mode semantics (`?47`, `?1047`, `?1049`)
+    /// (translated from Ghostty `Terminal.switchScreenMode`, `Terminal.zig:5851-5920`).
+    pub fn switch_screen_mode(&mut self, mode: SwitchScreenMode, enabled: bool) {
+        match mode {
+            SwitchScreenMode::Legacy47 => {}
+            SwitchScreenMode::Alt1047 => {
+                if !enabled && self.active_screen == ScreenId::Alternate {
+                    self.erase_display(2, false);
+                }
+            }
+            SwitchScreenMode::AltSaveCursorClearEnter1049 => {
+                if enabled {
+                    self.save_cursor();
+                }
+            }
+        }
+
+        let old_cursor = (
+            self.cursor_x,
+            self.cursor_y,
+            self.pending_wrap,
+            self.cursor_style,
+            self.cursor_protected,
+        );
+        let to = if enabled {
+            ScreenId::Alternate
+        } else {
+            ScreenId::Primary
+        };
+        let changed = self.switch_screen(to);
+
+        match mode {
+            SwitchScreenMode::Legacy47 | SwitchScreenMode::Alt1047 => {
+                if changed {
+                    self.cursor_x = old_cursor.0.min(self.cols - 1);
+                    self.cursor_y = old_cursor.1.min(self.rows - 1);
+                    self.pending_wrap = old_cursor.2;
+                    self.cursor_style = old_cursor.3;
+                    self.cursor_protected = old_cursor.4;
+                    self.active_hyperlink = None;
+                }
+            }
+            SwitchScreenMode::AltSaveCursorClearEnter1049 => {
+                if enabled {
+                    self.erase_display(2, false);
+                    if changed {
+                        self.cursor_x = old_cursor.0.min(self.cols - 1);
+                        self.cursor_y = old_cursor.1.min(self.rows - 1);
+                        self.pending_wrap = old_cursor.2;
+                        self.cursor_style = old_cursor.3;
+                        self.cursor_protected = old_cursor.4;
+                        self.active_hyperlink = None;
+                    }
+                } else {
+                    self.restore_cursor();
+                }
+            }
+        }
+    }
+
     /// Perform a full terminal reset (`RIS`, `ESC c`, and `ghostty_terminal_reset`).
     pub fn full_reset(&mut self) {
+        self.active_screen = ScreenId::Primary;
+        self.inactive_screen = None;
         let page_cap = PAGE_ROWS.max(self.rows);
         let mut page = Page::new(self.cols, page_cap);
         for _ in 0..self.rows {
@@ -988,7 +1277,11 @@ impl Terminal {
         self.saved_cursor = None;
         self.scrolling_region = ScrollingRegion::full(self.cols, self.rows);
         self.tabstops.reset(TABSTOP_INTERVAL);
-        self.modes = CoreModes::default();
+        self.modes.reset();
+        self.kitty_keyboard = KittyKeyboardStack::new();
+        self.mouse_event = MouseEventMode::None;
+        self.mouse_format = MouseFormat::X10;
+        self.modify_other_keys_2 = false;
         self.previous_char = None;
         self.active_hyperlink = None;
         for y in 0..self.rows {
@@ -996,9 +1289,24 @@ impl Terminal {
         }
     }
 
-    /// Perform a soft terminal reset (`DECSTR`, `CSI ! p`).
+    /// Perform a soft terminal reset (`DECSTR`, `CSI ! p`)
+    /// (translated from Ghostty `Terminal.softReset`, `Terminal.zig:6011-6056`).
     pub fn soft_reset(&mut self) {
-        self.modes = CoreModes::default();
+        const RESET_MODES: [Mode; 10] = [
+            Mode::CursorVisible,
+            Mode::Insert,
+            Mode::Origin,
+            Mode::Wraparound,
+            Mode::ReverseWrap,
+            Mode::ReverseWrapExtended,
+            Mode::DisableKeyboard,
+            Mode::CursorKeys,
+            Mode::KeypadKeys,
+            Mode::EnableLeftAndRightMargin,
+        ];
+        for mode in RESET_MODES {
+            self.modes.set(mode, self.modes.get_default(mode));
+        }
         self.scrolling_region = ScrollingRegion::full(self.cols, self.rows);
         self.cursor_style = Style::default();
         self.cursor_shape = CursorStyle::Default;
@@ -1006,6 +1314,7 @@ impl Terminal {
         self.protected_mode = ProtectedMode::Off;
         self.charset = CharsetState::new();
         self.saved_cursor = None;
+        self.modify_other_keys_2 = false;
     }
 
     #[inline]
@@ -1513,7 +1822,10 @@ impl Terminal {
             return;
         }
         let region = self.scrolling_region;
-        if region.top == 0 && !region.has_left_right(self.cols) {
+        if self.active_screen == ScreenId::Primary
+            && region.top == 0
+            && !region.has_left_right(self.cols)
+        {
             let adjusted = count.min(usize::from(region.bottom) + 1);
             for _ in 0..adjusted {
                 self.scroll_above_into_scrollback(region.bottom);
@@ -1815,7 +2127,7 @@ impl Terminal {
         // Bound repetition count to avoid DoS via huge CSI parameter values while
         // still matching any realistic terminal screen fill.
         let count = count_req.clamp(1, 65_535);
-        if ch.is_ascii() && (0x20..=0x7E).contains(&(ch as u32)) && !self.modes.insert {
+        if ch.is_ascii() && (0x20..=0x7E).contains(&(ch as u32)) && !self.modes.get(Mode::Insert) {
             let buf = [ch as u8; 256];
             let mut rem = count;
             while rem > 0 {
@@ -1840,7 +2152,7 @@ impl Terminal {
             flags: 0,
         };
         self.scrolling_region = ScrollingRegion::full(self.cols, self.rows);
-        self.modes.origin = false;
+        self.modes.set(Mode::Origin, false);
         self.set_cursor_pos(1, 1);
 
         for y in 0..self.rows {
@@ -1866,7 +2178,7 @@ impl Terminal {
             style: self.cursor_style,
             protected: self.cursor_protected,
             pending_wrap: self.pending_wrap,
-            origin: self.modes.origin,
+            origin: self.modes.get(Mode::Origin),
             charset: self.charset,
         });
     }
@@ -1883,7 +2195,7 @@ impl Terminal {
             charset: CharsetState::new(),
         });
         self.cursor_style = saved.style;
-        self.modes.origin = saved.origin;
+        self.modes.set(Mode::Origin, saved.origin);
         self.pending_wrap = saved.pending_wrap;
         self.cursor_protected = saved.protected;
         self.charset = saved.charset;
@@ -1909,7 +2221,7 @@ impl Terminal {
 
     /// `DECSLRM` (`CSI Pl ; Pr s`): set left and right scrolling margins (1-indexed).
     fn set_left_and_right_margin(&mut self, margin: Margin) {
-        if !self.modes.enable_left_and_right_margin {
+        if !self.modes.get(Mode::EnableLeftAndRightMargin) {
             return;
         }
         let left = margin.top_left.max(1);
@@ -1931,7 +2243,7 @@ impl Terminal {
         self.pending_wrap = false;
         let row = row_req.max(1);
         let col = col_req.max(1);
-        if self.modes.origin {
+        if self.modes.get(Mode::Origin) {
             let y = row
                 .saturating_sub(1)
                 .saturating_add(self.scrolling_region.top)
@@ -1972,8 +2284,16 @@ impl Terminal {
             && self.cursor_x >= region.left
             && self.cursor_x <= region.right
         {
-            if region.top == 0 && !region.has_left_right(self.cols) {
-                self.scroll_above_into_scrollback(region.bottom);
+            if region.top == 0
+                && !region.has_left_right(self.cols)
+                && (self.active_screen == ScreenId::Primary || region.bottom == 0)
+            {
+                if self.active_screen == ScreenId::Primary {
+                    self.scroll_above_into_scrollback(region.bottom);
+                } else {
+                    let blank = self.blank_cell();
+                    self.clear_row_region(0, 0, self.cols - 1, blank, true);
+                }
             } else if region.has_left_right(self.cols) {
                 self.delete_lines_at(region.top, 1);
             } else {
@@ -1990,7 +2310,7 @@ impl Terminal {
     #[inline]
     fn linefeed(&mut self) {
         self.index();
-        if self.modes.linefeed {
+        if self.modes.get(Mode::Linefeed) {
             self.carriage_return();
         }
     }
@@ -1999,7 +2319,7 @@ impl Terminal {
     #[inline]
     fn carriage_return(&mut self) {
         self.pending_wrap = false;
-        if self.modes.origin || self.cursor_x >= self.scrolling_region.left {
+        if self.modes.get(Mode::Origin) || self.cursor_x >= self.scrolling_region.left {
             self.cursor_x = self.scrolling_region.left;
         } else {
             self.cursor_x = 0;
@@ -2039,16 +2359,96 @@ impl Terminal {
         self.cursor_x += count_req.max(1).min(max);
     }
 
-    /// `CUB`: move cursor left within left margin.
+    /// `CUB` / `BS`: move cursor left within left margin, handling reverse-wrap modes 45 & 1045
+    /// (translated from Ghostty `Terminal.cursorLeft`, `Terminal.zig:2596-2700`).
     fn cursor_left(&mut self, count_req: u16) {
-        self.pending_wrap = false;
+        #[derive(PartialEq, Eq)]
+        enum WrapMode {
+            None,
+            Reverse,
+            ReverseExtended,
+        }
+        let wrap_mode = if !self.modes.get(Mode::Wraparound) {
+            WrapMode::None
+        } else if self.modes.get(Mode::ReverseWrapExtended) {
+            WrapMode::ReverseExtended
+        } else if self.modes.get(Mode::ReverseWrap) {
+            WrapMode::Reverse
+        } else {
+            WrapMode::None
+        };
+
+        let mut count = usize::from(count_req.max(1));
+        if wrap_mode == WrapMode::None {
+            let left_margin = if self.cursor_x < self.scrolling_region.left {
+                0
+            } else {
+                self.scrolling_region.left
+            };
+            let max = usize::from(self.cursor_x - left_margin);
+            self.cursor_x -= count.min(max) as u16;
+            self.pending_wrap = false;
+            return;
+        }
+
+        if self.pending_wrap {
+            count -= 1;
+            self.pending_wrap = false;
+            if count == 0 {
+                return;
+            }
+        }
+
+        let top = self.scrolling_region.top;
+        let bottom = self.scrolling_region.bottom;
+        let right_margin = self.scrolling_region.right;
         let left_margin = if self.cursor_x < self.scrolling_region.left {
             0
         } else {
             self.scrolling_region.left
         };
-        let max = self.cursor_x - left_margin;
-        self.cursor_x -= count_req.max(1).min(max);
+
+        if self.cursor_x == left_margin && wrap_mode == WrapMode::Reverse && self.cursor_y <= top {
+            self.cursor_x = left_margin;
+            self.cursor_y = top;
+            return;
+        }
+
+        loop {
+            let max = usize::from(self.cursor_x - left_margin);
+            let amount = max.min(count);
+            count -= amount;
+            self.cursor_x -= amount as u16;
+
+            if count == 0 {
+                break;
+            }
+
+            if self.cursor_y == top {
+                if wrap_mode != WrapMode::ReverseExtended {
+                    break;
+                }
+                self.cursor_x = right_margin;
+                self.cursor_y = bottom;
+                count -= 1;
+                continue;
+            }
+
+            if self.cursor_y == 0 {
+                break;
+            }
+
+            if wrap_mode != WrapMode::ReverseExtended {
+                let (pp, ply) = self.locate_active_row(self.cursor_y - 1);
+                if !self.pages[pp].row(ply).expect("prev row").wrap() {
+                    break;
+                }
+            }
+
+            self.cursor_x = right_margin;
+            self.cursor_y -= 1;
+            count -= 1;
+        }
     }
 
     /// Clear any half of a split wide character at `x` in `cells` with `blank` (BCE),
@@ -2109,7 +2509,7 @@ impl Terminal {
         let width = codepoint_width(cp);
         if width == 0 {
             // Attach zero-width combining marks to the preceding cell (Ghostty Terminal.print).
-            let left: u16 = if self.modes.wraparound && self.pending_wrap {
+            let left: u16 = if self.modes.get(Mode::Wraparound) && self.pending_wrap {
                 0
             } else {
                 1
@@ -2155,7 +2555,7 @@ impl Terminal {
         };
 
         if self.pending_wrap {
-            if self.modes.wraparound {
+            if self.modes.get(Mode::Wraparound) {
                 self.perform_wrap();
                 right_limit = self.scrolling_region.right + 1;
             } else {
@@ -2163,7 +2563,7 @@ impl Terminal {
             }
         }
 
-        if self.modes.insert && self.cursor_x + u16::from(width) < self.cols {
+        if self.modes.get(Mode::Insert) && self.cursor_x + u16::from(width) < self.cols {
             self.insert_blanks(usize::from(width));
         }
 
@@ -2199,7 +2599,7 @@ impl Terminal {
             }
 
             if self.cursor_x == right_limit - 1 {
-                if !self.modes.wraparound {
+                if !self.modes.get(Mode::Wraparound) {
                     return;
                 }
                 let (pidx, ly) = self.locate_active_row(self.cursor_y);
@@ -2649,8 +3049,8 @@ impl Terminal {
             return;
         }
         // Slow fallback when insert mode, non-wraparound, left/right margins, or charset mapping is active.
-        if self.modes.insert
-            || !self.modes.wraparound
+        if self.modes.get(Mode::Insert)
+            || !self.modes.get(Mode::Wraparound)
             || self.scrolling_region.has_left_right(self.cols)
             || !self.charset.is_ascii_identity()
         {
@@ -2740,22 +3140,22 @@ impl Terminal {
         }
     }
 
-    fn set_core_mode(&mut self, mode: Mode, enabled: bool) {
+    /// Set or reset `mode` with all Ghostty mode-transition side effects
+    /// (translated from Ghostty `stream_terminal.zig::setMode`).
+    pub fn set_mode(&mut self, mode: Mode, enabled: bool) {
+        self.modes.set(mode, enabled);
         match mode {
-            Mode::Wraparound => self.modes.wraparound = enabled,
-            Mode::Insert => self.modes.insert = enabled,
-            Mode::Linefeed => self.modes.linefeed = enabled,
-            Mode::CursorVisible => self.modes.cursor_visible = enabled,
-            Mode::Origin => {
-                self.modes.origin = enabled;
-                self.set_cursor_pos(1, 1);
-            }
+            Mode::Origin => self.set_cursor_pos(1, 1),
             Mode::EnableLeftAndRightMargin => {
-                self.modes.enable_left_and_right_margin = enabled;
                 if !enabled {
                     self.scrolling_region.left = 0;
                     self.scrolling_region.right = self.cols - 1;
                 }
+            }
+            Mode::AltScreenLegacy => self.switch_screen_mode(SwitchScreenMode::Legacy47, enabled),
+            Mode::AltScreen => self.switch_screen_mode(SwitchScreenMode::Alt1047, enabled),
+            Mode::AltScreenSaveCursorClearEnter => {
+                self.switch_screen_mode(SwitchScreenMode::AltSaveCursorClearEnter1049, enabled);
             }
             Mode::SaveCursor => {
                 if enabled {
@@ -2764,8 +3164,77 @@ impl Terminal {
                     self.restore_cursor();
                 }
             }
+            Mode::MouseEventX10 => {
+                self.mouse_event = if enabled {
+                    MouseEventMode::X10
+                } else {
+                    MouseEventMode::None
+                };
+            }
+            Mode::MouseEventNormal => {
+                self.mouse_event = if enabled {
+                    MouseEventMode::Normal
+                } else {
+                    MouseEventMode::None
+                };
+            }
+            Mode::MouseEventButton => {
+                self.mouse_event = if enabled {
+                    MouseEventMode::Button
+                } else {
+                    MouseEventMode::None
+                };
+            }
+            Mode::MouseEventAny => {
+                self.mouse_event = if enabled {
+                    MouseEventMode::Any
+                } else {
+                    MouseEventMode::None
+                };
+            }
+            Mode::MouseFormatUtf8 => {
+                self.mouse_format = if enabled {
+                    MouseFormat::Utf8
+                } else {
+                    MouseFormat::X10
+                };
+            }
+            Mode::MouseFormatSgr => {
+                self.mouse_format = if enabled {
+                    MouseFormat::Sgr
+                } else {
+                    MouseFormat::X10
+                };
+            }
+            Mode::MouseFormatUrxvt => {
+                self.mouse_format = if enabled {
+                    MouseFormat::Urxvt
+                } else {
+                    MouseFormat::X10
+                };
+            }
+            Mode::MouseFormatSgrPixels => {
+                self.mouse_format = if enabled {
+                    MouseFormat::SgrPixels
+                } else {
+                    MouseFormat::X10
+                };
+            }
             _ => {}
         }
+    }
+
+    /// Save `mode` for later `XTRESTORE` (`CSI ? Ps s`).
+    #[inline]
+    pub fn save_mode(&mut self, mode: Mode) {
+        self.modes.save(mode);
+    }
+
+    /// Restore `mode` saved by `XTSAVE` (`CSI ? Ps r`) and re-apply side effects.
+    #[inline]
+    pub fn restore_mode(&mut self, mode: Mode) {
+        let v = self.modes.restore(mode);
+        self.set_mode(mode, v);
     }
 }
 
@@ -2789,7 +3258,7 @@ impl ActionHandler for Terminal {
                 }
             }
             Action::HorizontalTabBack(n) => {
-                let left = if self.modes.origin {
+                let left = if self.modes.get(Mode::Origin) {
                     self.scrolling_region.left
                 } else {
                     0
@@ -2834,7 +3303,7 @@ impl ActionHandler for Terminal {
             Action::CursorCol(col) => {
                 self.pending_wrap = false;
                 let c = col.max(1);
-                if self.modes.origin {
+                if self.modes.get(Mode::Origin) {
                     self.cursor_x = c
                         .saturating_sub(1)
                         .saturating_add(self.scrolling_region.left)
@@ -2846,7 +3315,7 @@ impl ActionHandler for Terminal {
             Action::CursorRow(row) => {
                 self.pending_wrap = false;
                 let r = row.max(1);
-                if self.modes.origin {
+                if self.modes.get(Mode::Origin) {
                     self.cursor_y = r
                         .saturating_sub(1)
                         .saturating_add(self.scrolling_region.top)
@@ -2885,7 +3354,7 @@ impl ActionHandler for Terminal {
             Action::TopAndBottomMargin(m) => self.set_top_and_bottom_margin(m),
             Action::LeftAndRightMargin(m) => self.set_left_and_right_margin(m),
             Action::LeftAndRightMarginAmbiguous => {
-                if self.modes.enable_left_and_right_margin {
+                if self.modes.get(Mode::EnableLeftAndRightMargin) {
                     self.set_left_and_right_margin(Margin {
                         top_left: 0,
                         bottom_right: 0,
@@ -2910,8 +3379,18 @@ impl ActionHandler for Terminal {
             Action::Decaln => self.decaln(),
             Action::FullReset => self.full_reset(),
             Action::SoftReset => self.soft_reset(),
-            Action::SetMode(m) => self.set_core_mode(m, true),
-            Action::ResetMode(m) => self.set_core_mode(m, false),
+            Action::SetMode(m) => self.set_mode(m, true),
+            Action::ResetMode(m) => self.set_mode(m, false),
+            Action::SaveMode(m) => self.save_mode(m),
+            Action::RestoreMode(m) => self.restore_mode(m),
+            Action::KittyKeyboardPush(flags) => self.kitty_keyboard.push(flags.bits()),
+            Action::KittyKeyboardPop(n) => self.kitty_keyboard.pop(usize::from(n)),
+            Action::KittyKeyboardSet(flags) => self.kitty_keyboard.set(flags.bits()),
+            Action::KittyKeyboardSetOr(flags) => self.kitty_keyboard.set_or(flags.bits()),
+            Action::KittyKeyboardSetNot(flags) => self.kitty_keyboard.set_not(flags.bits()),
+            Action::ModifyKeyFormat(fmt) => {
+                self.modify_other_keys_2 = fmt == ModifyKeyFormat::OtherKeysNumeric;
+            }
             Action::SetAttributes(sgr) => self.apply_sgr_attributes(sgr),
             Action::StartHyperlink { id, uri } => {
                 if uri.is_empty() || uri.len() > MAX_HYPERLINK_URI_LEN {
