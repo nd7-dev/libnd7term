@@ -1145,17 +1145,6 @@ pub unsafe extern "C" fn ghostty_terminal_paste(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_terminal_resize(
-    _terminal: GhosttyTerminal,
-    _cols: u16,
-    _rows: u16,
-    _cell_width_px: u32,
-    _cell_height_px: u32,
-) -> GhosttyResult {
-    GHOSTTY_UNSUPPORTED
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ghostty_terminal_scroll_viewport(
     _terminal: GhosttyTerminal,
     _behavior: GhosttyTerminalScrollViewport,

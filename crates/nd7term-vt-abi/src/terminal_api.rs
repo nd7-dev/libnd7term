@@ -316,6 +316,45 @@ pub unsafe extern "C" fn ghostty_terminal_vt_write(
     }
 }
 
+/// Resize the terminal grid and pixel geometry (matching `ghostty_terminal_resize`).
+///
+/// # Safety
+/// `terminal` must be NULL or a live handle from `ghostty_terminal_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_terminal_resize(
+    terminal: GhosttyTerminal,
+    cols: u16,
+    rows: u16,
+    cell_width_px: u32,
+    cell_height_px: u32,
+) -> GhosttyResult {
+    if terminal.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    // SAFETY: Caller guarantees `terminal` is a live `TerminalHandle`.
+    let handle = unsafe { &mut *terminal.cast::<TerminalHandle>() };
+    let res = if handle.cbs.has_any() {
+        let mut effects = CAbiEffects {
+            terminal,
+            cbs: handle.cbs,
+        };
+        handle.term.resize_with_effects(
+            cols,
+            rows,
+            Some((cell_width_px, cell_height_px)),
+            &mut effects,
+        )
+    } else {
+        handle
+            .term
+            .resize(cols, rows, Some((cell_width_px, cell_height_px)))
+    };
+    match res {
+        Ok(()) => GHOSTTY_SUCCESS,
+        Err(_) => GHOSTTY_INVALID_VALUE,
+    }
+}
+
 /// Reset the terminal to its initial state (matching `RIS` / `ghostty_terminal_reset`).
 ///
 /// # Safety

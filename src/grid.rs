@@ -1034,6 +1034,425 @@ impl Effects for ReplyCollector {
     }
 }
 
+/// Resize error returned by [`Terminal::resize`] when `cols == 0` or `rows == 0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidResize;
+
+#[derive(Clone)]
+struct ReflowCell {
+    cell: PackedCell,
+    style: Style,
+    grapheme: Option<Vec<u32>>,
+    hyperlink: Option<HyperlinkEntry>,
+}
+
+impl ReflowCell {
+    const fn empty() -> Self {
+        Self {
+            cell: PackedCell::EMPTY,
+            style: Style {
+                fg: StyleColor::None,
+                bg: StyleColor::None,
+                underline_color: StyleColor::None,
+                flags: 0,
+            },
+            grapheme: None,
+            hyperlink: None,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.cell.raw() == 0 && self.grapheme.is_none() && self.hyperlink.is_none()
+    }
+}
+
+struct ReflowRow {
+    wrap: bool,
+    wrap_continuation: bool,
+    semantic_prompt: u8,
+    cells: Vec<ReflowCell>,
+}
+
+impl ReflowRow {
+    fn blank(cols: usize) -> Self {
+        Self {
+            wrap: false,
+            wrap_continuation: false,
+            semantic_prompt: 0,
+            cells: vec![ReflowCell::empty(); cols],
+        }
+    }
+
+    fn is_blank(&self) -> bool {
+        !self.wrap && self.cells.iter().all(ReflowCell::is_empty)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resize_screen_pages(
+    pages: &mut VecDeque<Box<Page>>,
+    total_rows: &mut usize,
+    old_cols: u16,
+    old_rows: u16,
+    cursor_x: &mut u16,
+    cursor_y: &mut u16,
+    pending_wrap: &mut bool,
+    new_cols: u16,
+    new_rows: u16,
+    reflow: bool,
+    no_scrollback: bool,
+    pull_scrollback: bool,
+) {
+    let old_c = usize::from(old_cols);
+    let old_r = usize::from(old_rows);
+    let new_c = usize::from(new_cols);
+    let new_r = usize::from(new_rows);
+    let old_sb = (*total_rows).saturating_sub(old_r);
+    let cur_abs_y = old_sb + usize::from(*cursor_y);
+
+    // Extract all existing rows from pages.
+    let mut raw_rows: Vec<ReflowRow> = Vec::with_capacity(*total_rows);
+    for page in pages.iter() {
+        for ly in 0..page.rows_len() {
+            let row = page.row(ly).expect("row");
+            let mut cells = Vec::with_capacity(old_c);
+            for x in 0..old_cols {
+                let c = page.cell(x, ly).unwrap_or(PackedCell::EMPTY);
+                let sid = c.style_id();
+                let style = if sid != 0 {
+                    page.style(sid)
+                } else {
+                    Style::default()
+                };
+                let grapheme = if c.has_grapheme() {
+                    page.cell_graphemes(x, ly).map(|s| s.to_vec())
+                } else {
+                    None
+                };
+                let hyperlink = if c.has_hyperlink() {
+                    page.cell_hyperlink(x, ly).cloned()
+                } else {
+                    None
+                };
+                cells.push(ReflowCell {
+                    cell: c,
+                    style,
+                    grapheme,
+                    hyperlink,
+                });
+            }
+            raw_rows.push(ReflowRow {
+                wrap: row.wrap(),
+                wrap_continuation: row.wrap_continuation(),
+                semantic_prompt: row.semantic_prompt(),
+                cells,
+            });
+        }
+    }
+
+    let mut out_rows: Vec<ReflowRow>;
+    let mut new_cur_abs_y: usize = cur_abs_y;
+    let mut new_cur_x: usize = usize::from(*cursor_x);
+    let mut new_pw: bool = *pending_wrap;
+
+    if new_c == old_c {
+        out_rows = raw_rows;
+    } else if !reflow {
+        // Non-reflow resize (alt screen or DECAWM disabled): truncate or pad each row in place.
+        out_rows = Vec::with_capacity(raw_rows.len());
+        for mut row in raw_rows {
+            if new_c < old_c {
+                row.cells.truncate(new_c);
+                row.wrap = false;
+                if let Some(last) = row.cells.last_mut()
+                    && (last.cell.wide() == CellWide::Wide
+                        || last.cell.wide() == CellWide::SpacerHead)
+                {
+                    *last = ReflowCell::empty();
+                }
+            } else {
+                row.cells.resize(new_c, ReflowCell::empty());
+            }
+            out_rows.push(row);
+        }
+        new_cur_x = new_cur_x.min(new_c - 1);
+        new_pw = false;
+    } else {
+        // Soft-wrap reflow across logical lines.
+        out_rows = Vec::with_capacity(raw_rows.len());
+        let mut i = 0usize;
+        while i < raw_rows.len() {
+            let start = i;
+            while i + 1 < raw_rows.len() && raw_rows[i].wrap {
+                i += 1;
+            }
+            let end = i;
+            i += 1;
+
+            let cur_on_line = cur_abs_y >= start && cur_abs_y <= end;
+            let mut cur_logical_idx: usize = 0;
+            let mut logical: Vec<ReflowCell> = Vec::with_capacity((end - start + 1) * old_c);
+            for (rel_y, r) in raw_rows[start..=end].iter().enumerate() {
+                let abs_y = start + rel_y;
+                let mut row_len = r.cells.len();
+                if r.wrap && row_len > 0 && r.cells[row_len - 1].cell.wide() == CellWide::SpacerHead
+                {
+                    row_len -= 1;
+                }
+                if cur_on_line && abs_y == cur_abs_y {
+                    cur_logical_idx = logical.len() + usize::from(*cursor_x).min(row_len);
+                }
+                logical.extend_from_slice(&r.cells[..row_len]);
+            }
+
+            // Trim trailing empty cells on the logical line (preserving up to cursor if on this line).
+            let mut content_len = logical.len();
+            while content_len > 0 && logical[content_len - 1].is_empty() {
+                content_len -= 1;
+            }
+            let keep_len = if cur_on_line {
+                let min_len = if *pending_wrap {
+                    cur_logical_idx.saturating_add(1)
+                } else {
+                    cur_logical_idx
+                };
+                content_len.max(min_len).min(logical.len())
+            } else {
+                content_len
+            };
+
+            let first_prompt = raw_rows[start].semantic_prompt;
+            let mut cur_row = ReflowRow::blank(new_c);
+            cur_row.semantic_prompt = first_prompt;
+            let mut out_x = 0usize;
+            let mut placed_cursor = false;
+
+            let mut idx = 0usize;
+            while idx < keep_len {
+                let item = &logical[idx];
+                if item.cell.wide() == CellWide::SpacerTail {
+                    if cur_on_line && !placed_cursor && idx == cur_logical_idx {
+                        new_cur_abs_y = out_rows.len();
+                        new_cur_x = out_x.min(new_c - 1);
+                        new_pw = false;
+                        placed_cursor = true;
+                    }
+                    idx += 1;
+                    continue;
+                }
+                if item.cell.wide() == CellWide::Wide {
+                    let tail = if idx + 1 < logical.len()
+                        && logical[idx + 1].cell.wide() == CellWide::SpacerTail
+                    {
+                        Some(logical[idx + 1].clone())
+                    } else {
+                        None
+                    };
+                    if new_c == 1 {
+                        if out_x >= new_c {
+                            cur_row.wrap = true;
+                            out_rows.push(cur_row);
+                            cur_row = ReflowRow::blank(new_c);
+                            cur_row.wrap_continuation = true;
+                        }
+                        if cur_on_line
+                            && !placed_cursor
+                            && (idx == cur_logical_idx || idx + 1 == cur_logical_idx)
+                        {
+                            new_cur_abs_y = out_rows.len();
+                            new_cur_x = 0;
+                            new_pw = false;
+                            placed_cursor = true;
+                        }
+                        cur_row.cells[0] = ReflowCell::empty();
+                        out_x = 1;
+                    } else {
+                        if out_x >= new_c {
+                            cur_row.wrap = true;
+                            out_rows.push(cur_row);
+                            cur_row = ReflowRow::blank(new_c);
+                            cur_row.wrap_continuation = true;
+                            out_x = 0;
+                        } else if out_x == new_c - 1 {
+                            cur_row.cells[new_c - 1] = ReflowCell {
+                                cell: PackedCell::spacer_head(0),
+                                style: Style::default(),
+                                grapheme: None,
+                                hyperlink: None,
+                            };
+                            cur_row.wrap = true;
+                            out_rows.push(cur_row);
+                            cur_row = ReflowRow::blank(new_c);
+                            cur_row.wrap_continuation = true;
+                            out_x = 0;
+                        }
+                        if cur_on_line && !placed_cursor && idx == cur_logical_idx {
+                            new_cur_abs_y = out_rows.len();
+                            new_cur_x = out_x;
+                            new_pw = false;
+                            placed_cursor = true;
+                        }
+                        cur_row.cells[out_x] = item.clone();
+                        cur_row.cells[out_x + 1] = tail.unwrap_or_else(|| ReflowCell {
+                            cell: PackedCell::spacer_tail(0),
+                            style: item.style,
+                            grapheme: None,
+                            hyperlink: item.hyperlink.clone(),
+                        });
+                        if cur_on_line && !placed_cursor && idx + 1 == cur_logical_idx {
+                            new_cur_abs_y = out_rows.len();
+                            new_cur_x = out_x + 1;
+                            new_pw = false;
+                            placed_cursor = true;
+                        }
+                        out_x += 2;
+                    }
+                    idx += if idx + 1 < logical.len()
+                        && logical[idx + 1].cell.wide() == CellWide::SpacerTail
+                    {
+                        2
+                    } else {
+                        1
+                    };
+                } else {
+                    if out_x >= new_c {
+                        cur_row.wrap = true;
+                        out_rows.push(cur_row);
+                        cur_row = ReflowRow::blank(new_c);
+                        cur_row.wrap_continuation = true;
+                        out_x = 0;
+                    }
+                    if cur_on_line && !placed_cursor && idx == cur_logical_idx {
+                        new_cur_abs_y = out_rows.len();
+                        new_cur_x = out_x;
+                        new_pw = false;
+                        placed_cursor = true;
+                    }
+                    cur_row.cells[out_x] = item.clone();
+                    out_x += 1;
+                    idx += 1;
+                }
+            }
+
+            if cur_on_line && !placed_cursor {
+                if *pending_wrap && out_x == new_c && new_c > 0 {
+                    new_cur_abs_y = out_rows.len();
+                    new_cur_x = new_c - 1;
+                    new_pw = true;
+                } else if out_x >= new_c {
+                    cur_row.wrap = true;
+                    out_rows.push(cur_row);
+                    cur_row = ReflowRow::blank(new_c);
+                    cur_row.wrap_continuation = true;
+                    new_cur_abs_y = out_rows.len();
+                    new_cur_x = 0;
+                    new_pw = false;
+                } else {
+                    new_cur_abs_y = out_rows.len();
+                    new_cur_x = out_x;
+                    new_pw = false;
+                }
+            }
+
+            out_rows.push(cur_row);
+        }
+    }
+
+    // Adjust total row count for vertical resize and pull_scrollback policy.
+    if no_scrollback {
+        // Trim blank trailing rows below cursor first.
+        while out_rows.len() > new_r && out_rows.len() - 1 > new_cur_abs_y {
+            if out_rows.last().is_some_and(ReflowRow::is_blank) {
+                out_rows.pop();
+            } else {
+                break;
+            }
+        }
+        if out_rows.len() > new_r {
+            let excess = out_rows.len() - new_r;
+            out_rows.drain(0..excess);
+            new_cur_abs_y = new_cur_abs_y.saturating_sub(excess);
+        }
+        while out_rows.len() < new_r {
+            out_rows.push(ReflowRow::blank(new_c));
+        }
+    } else {
+        // Trim blank trailing rows below cursor when shrinking rows (or after reflow).
+        let min_total = if !pull_scrollback && new_r > old_r {
+            old_sb + new_r
+        } else {
+            new_r
+        };
+        while out_rows.len() > min_total && out_rows.len() - 1 > new_cur_abs_y {
+            let can_pop = out_rows.last().is_some_and(ReflowRow::is_blank)
+                && !out_rows[out_rows.len() - 2].wrap;
+            if can_pop {
+                out_rows.pop();
+            } else {
+                break;
+            }
+        }
+        while out_rows.len() < min_total {
+            out_rows.push(ReflowRow::blank(new_c));
+        }
+    }
+
+    let new_sb = out_rows.len().saturating_sub(new_r);
+    let active_cur_y = new_cur_abs_y.saturating_sub(new_sb).min(new_r - 1);
+
+    // Pack `out_rows` into fresh `Box<Page>` chunks.
+    let page_cap = PAGE_ROWS.max(new_rows);
+    let mut new_pages: VecDeque<Box<Page>> = VecDeque::new();
+    for r in out_rows {
+        if new_pages.back().is_none_or(|p| !p.has_capacity()) {
+            new_pages.push_back(Page::new(new_cols, page_cap));
+        }
+        let page = new_pages.back_mut().expect("tail page");
+        let ly = page.push_blank_row();
+        let mut any_styled = false;
+        for (x, item) in r.cells.into_iter().enumerate() {
+            let xu = x as u16;
+            let mut cell = item.cell;
+            if !item.style.is_default() {
+                let sid = page.intern_style(item.style);
+                let cleared = cell.0 & !(0xFFFFu64 << 26);
+                cell.0 = cleared | ((sid as u64) << 26);
+                any_styled = true;
+            } else {
+                cell.0 &= !(0xFFFFu64 << 26);
+                if cell.content_tag() >= 2 {
+                    any_styled = true;
+                }
+            }
+            cell.set_grapheme(false);
+            cell.set_hyperlink(false);
+            page.row_cells_mut(ly)[x] = cell;
+            if let Some(g) = item.grapheme {
+                page.set_cell_graphemes(xu, ly, &g);
+            }
+            if let Some(h) = item.hyperlink {
+                let lid = page.intern_hyperlink(h.id.as_deref(), &h.uri);
+                page.set_cell_hyperlink(xu, ly, lid);
+            }
+        }
+        let prow = page.row_mut(ly).expect("row");
+        prow.set_wrap(r.wrap);
+        prow.set_wrap_continuation(r.wrap_continuation);
+        prow.set_semantic_prompt(r.semantic_prompt);
+        if any_styled {
+            prow.set_styled(true);
+        }
+        prow.set_dirty(true);
+    }
+
+    *pages = new_pages;
+    *total_rows = pages.iter().map(|p| usize::from(p.rows_len())).sum();
+    *cursor_x = new_cur_x.min(new_c - 1) as u16;
+    *cursor_y = active_cur_y as u16;
+    *pending_wrap = new_pw;
+}
+
 /// Active terminal screen buffer (matching `GhosttyTerminalScreen`).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1579,6 +1998,141 @@ impl Terminal {
                 }
             }
         }
+    }
+
+    /// Resize the terminal grid to `new_cols × new_rows` and optionally update pixel geometry
+    /// from `(cell_width_px, cell_height_px)` (translated from Ghostty `Terminal.resize`).
+    pub fn resize(
+        &mut self,
+        new_cols: u16,
+        new_rows: u16,
+        cell_size_px: Option<(u32, u32)>,
+    ) -> Result<(), InvalidResize> {
+        if new_cols == 0 || new_rows == 0 {
+            return Err(InvalidResize);
+        }
+        if let Some((cw, ch)) = cell_size_px {
+            self.width_px = u32::from(new_cols).saturating_mul(cw);
+            self.height_px = u32::from(new_rows).saturating_mul(ch);
+        }
+        self.modes.set(Mode::SynchronizedOutput, false);
+        if self.cols == new_cols && self.rows == new_rows {
+            return Ok(());
+        }
+
+        let old_cols = self.cols;
+        let old_rows = self.rows;
+        let primary_reflow = self.modes.get(Mode::Wraparound);
+        let primary_no_sb = !self.primary_allows_scrollback();
+        let pull_sb = self.resize_pull_scrollback;
+
+        // Resize active screen.
+        let active_is_primary = self.active_screen == ScreenId::Primary;
+        resize_screen_pages(
+            &mut self.pages,
+            &mut self.total_rows,
+            old_cols,
+            old_rows,
+            &mut self.cursor_x,
+            &mut self.cursor_y,
+            &mut self.pending_wrap,
+            new_cols,
+            new_rows,
+            if active_is_primary {
+                primary_reflow
+            } else {
+                false
+            },
+            if active_is_primary {
+                primary_no_sb
+            } else {
+                true
+            },
+            pull_sb,
+        );
+        if let Some(saved) = self.saved_cursor.as_mut() {
+            saved.x = saved.x.min(new_cols - 1);
+            saved.y = saved.y.min(new_rows - 1);
+        }
+
+        // Resize inactive screen if allocated.
+        if let Some(other) = self.inactive_screen.as_deref_mut() {
+            let other_is_primary = !active_is_primary;
+            resize_screen_pages(
+                &mut other.pages,
+                &mut other.total_rows,
+                old_cols,
+                old_rows,
+                &mut other.cursor_x,
+                &mut other.cursor_y,
+                &mut other.pending_wrap,
+                new_cols,
+                new_rows,
+                if other_is_primary {
+                    primary_reflow
+                } else {
+                    false
+                },
+                if other_is_primary {
+                    primary_no_sb
+                } else {
+                    true
+                },
+                pull_sb,
+            );
+            if let Some(saved) = other.saved_cursor.as_mut() {
+                saved.x = saved.x.min(new_cols - 1);
+                saved.y = saved.y.min(new_rows - 1);
+            }
+            let dirty_words = usize::from(new_rows).div_ceil(64);
+            other.dirty_rows = vec![0; dirty_words];
+        }
+
+        self.cols = new_cols;
+        self.rows = new_rows;
+        self.scrolling_region = ScrollingRegion::full(new_cols, new_rows);
+        if new_cols != old_cols {
+            self.tabstops = Tabstops::new(usize::from(new_cols), TABSTOP_INTERVAL);
+        }
+        let dirty_words = usize::from(new_rows).div_ceil(64);
+        self.dirty_rows = vec![0; dirty_words];
+        for y in 0..new_rows {
+            self.mark_active_dirty(y);
+        }
+        self.prune_primary_scrollback();
+        Ok(())
+    }
+
+    /// Resize the terminal and invoke `effects` (`render_hold(false)` if synchronized output
+    /// was active, and a mode-2048 in-band size report if enabled and `cell_size_px` is given).
+    pub fn resize_with_effects(
+        &mut self,
+        new_cols: u16,
+        new_rows: u16,
+        cell_size_px: Option<(u32, u32)>,
+        effects: &mut dyn Effects,
+    ) -> Result<(), InvalidResize> {
+        let was_sync = self.modes.get(Mode::SynchronizedOutput);
+        self.resize(new_cols, new_rows, cell_size_px)?;
+        if was_sync {
+            effects.render_hold(false);
+        }
+        if let Some((cw, ch)) = cell_size_px
+            && self.modes.get(Mode::InBandSizeReports)
+            && effects.has_write_pty()
+        {
+            let reply = size_report::encode_string(
+                SizeReportStyle::Mode2048,
+                SizeReportSize {
+                    rows: new_rows,
+                    columns: new_cols,
+                    cell_width: cw,
+                    cell_height: ch,
+                },
+            );
+            effects.write_pty(reply.as_bytes());
+        }
+        Ok(())
     }
 
     /// Perform a full terminal reset (`RIS`, `ESC c`, and `ghostty_terminal_reset`).
