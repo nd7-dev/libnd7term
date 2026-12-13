@@ -14,6 +14,8 @@ mod ratchet;
 mod ffi;
 #[path = "conformance_c_abi/foundation.rs"]
 mod foundation;
+#[path = "conformance_c_abi/vt_api.rs"]
+mod vt_api;
 
 #[test]
 fn c_abi_conformance_ratchet() {
@@ -25,6 +27,7 @@ fn c_abi_conformance_ratchet() {
 
     let mut cases = Vec::new();
     cases.extend(foundation::cases());
+    cases.extend(vt_api::cases());
 
     ratchet::run_suite("c_abi::", &expected, &cases);
 }

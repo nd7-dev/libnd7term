@@ -8,10 +8,40 @@
 #   2. A test that PASSES and IS listed here fails `cargo test` (remove it to ratchet down).
 #   3. An entry listed here that matches no registered test fails `cargo test` (stale entry).
 
+c_abi::formatter::format_html
+c_abi::formatter::format_plain_with_selection
+c_abi::formatter::format_vt
+c_abi::formatter::set_and_get_each_option
+c_abi::grid_ref::graphemes_buffer
+c_abi::grid_ref::hyperlink_uri_with_hyperlink
+c_abi::grid_ref_tracked::no_value_after_alt_reset
+c_abi::grid_ref_tracked::no_value_after_reset
+c_abi::grid_ref_tracked::no_value_after_terminal_free
+c_abi::grid_ref_tracked::snapshots_after_scroll
 c_abi::main::invalid_keys_return_invalid_value
 c_abi::main::null_output_pointers_return_invalid_value
 c_abi::main::null_value_resets_encoder_options
 c_abi::main::out_of_range_enum_values_return_invalid_value
+c_abi::modes::encode_ansi
+c_abi::modes::encode_dec_reset
+c_abi::modes::encode_dec_set
+c_abi::modes::encode_insufficient_buffer
+c_abi::modes::encode_invalid_state
+c_abi::modes::encode_not_recognized
+c_abi::modes::encode_null_buffer
+c_abi::osc::alloc
+c_abi::osc::change_window_title
+c_abi::osc::command_data_null
+c_abi::osc::command_data_result_codes
+c_abi::osc::unknown_capture
+c_abi::sgr::alloc
+c_abi::sgr::attribute_tag
+c_abi::sgr::simple_params_no_seps
+c_abi::size_report::csi_14_t
+c_abi::size_report::insufficient_buffer
+c_abi::size_report::mode_2048
+c_abi::size_report::null_buffer
+c_abi::size_report::null_size
 c_abi::unicode::grapheme_width_emoji_sequence
 c_abi::unicode::grapheme_width_empty
 c_abi::unicode::grapheme_width_null_width
