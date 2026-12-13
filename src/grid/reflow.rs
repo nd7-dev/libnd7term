@@ -10,7 +10,7 @@ use super::page::{
     CellWide, HyperlinkEntry, PAGE_ROWS, PackedCell, Page, ROW_SEMANTIC_NONE, ROW_SEMANTIC_PROMPT,
     ROW_SEMANTIC_PROMPT_CONTINUATION, Style, StyleColor,
 };
-use super::types::ScreenId;
+use super::types::{SavedCursor, ScreenId};
 
 /// Resize error returned by [`Terminal::resize`] when `cols == 0` or `rows == 0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,17 +85,44 @@ pub(super) struct TrackedPinEntry {
     pub(super) x: u16,
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Geometry and policy parameters for a screen resize operation.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ResizeSpec {
+    pub(super) old_cols: u16,
+    pub(super) old_rows: u16,
+    pub(super) new_cols: u16,
+    pub(super) new_rows: u16,
+    pub(super) reflow: bool,
+    pub(super) no_scrollback: bool,
+    pub(super) pull_scrollback: bool,
+}
+
+/// Mutable screen state updated in place by [`resize_screen_pages`].
+pub(super) struct ScreenResizeTarget<'a> {
+    pub(super) pages: &'a mut VecDeque<Box<Page>>,
+    pub(super) total_rows: &'a mut usize,
+    pub(super) cursor_x: &'a mut u16,
+    pub(super) cursor_y: &'a mut u16,
+    pub(super) pending_wrap: &'a mut bool,
+    pub(super) saved_cursor: &'a mut Option<SavedCursor>,
+    pub(super) tracked_pins: &'a mut HashMap<u64, TrackedPinEntry>,
+    pub(super) next_page_serial: &'a mut u64,
+}
+
+struct CursorTrack {
+    abs_y: usize,
+    x: usize,
+    evicted: bool,
+    old_active_y: usize,
+}
+
 fn resize_rows_step(
     rows: &mut Vec<ReflowRow>,
     cur_cols: usize,
     cur_rows: usize,
     new_rows: usize,
-    cur_abs_y: &mut usize,
-    cur_evicted: &mut bool,
-    pull_check_cursor_y: usize,
-    no_scrollback: bool,
-    pull_scrollback: bool,
+    cursor: &mut CursorTrack,
+    spec: ResizeSpec,
     tracked_pins: &mut HashMap<u64, TrackedPinEntry>,
 ) {
     if new_rows == cur_rows {
@@ -106,7 +133,7 @@ fn resize_rows_step(
         let mut trimmed = 0usize;
         while trimmed < max_trim && rows.len() > 1 {
             let last_y = rows.len() - 1;
-            if last_y == *cur_abs_y {
+            if last_y == cursor.abs_y {
                 break;
             }
             if tracked_pins.values().any(|p| p.screen_y == Some(last_y)) {
@@ -118,14 +145,14 @@ fn resize_rows_step(
             rows.pop();
             trimmed += 1;
         }
-        if no_scrollback && rows.len() > new_rows {
+        if spec.no_scrollback && rows.len() > new_rows {
             let excess = rows.len() - new_rows;
             rows.drain(0..excess);
-            if *cur_abs_y < excess {
-                *cur_abs_y = 0;
-                *cur_evicted = true;
+            if cursor.abs_y < excess {
+                cursor.abs_y = 0;
+                cursor.evicted = true;
             } else {
-                *cur_abs_y -= excess;
+                cursor.abs_y -= excess;
             }
             for entry in tracked_pins.values_mut() {
                 if let Some(sy) = entry.screen_y {
@@ -139,7 +166,8 @@ fn resize_rows_step(
     } else {
         // Growing rows (`PageList.zig:3189-3230`): only pull scrollback when
         // `pull_scrollback` is enabled AND cursor is on the bottom active row.
-        let pull = !no_scrollback && pull_scrollback && pull_check_cursor_y >= cur_rows - 1;
+        let pull =
+            !spec.no_scrollback && spec.pull_scrollback && cursor.old_active_y >= cur_rows - 1;
         if !pull {
             for _ in 0..(new_rows - cur_rows) {
                 rows.push(ReflowRow::blank(cur_cols));
@@ -152,19 +180,20 @@ fn resize_rows_step(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn resize_cols_step(
     raw_rows: Vec<ReflowRow>,
     old_c: usize,
     new_c: usize,
     cur_r: usize,
-    cur_abs_y: &mut usize,
-    cur_x: &mut usize,
-    reflow: bool,
-    no_scrollback: bool,
-    pull_scrollback: bool,
+    cursor: &mut CursorTrack,
+    spec: ResizeSpec,
     tracked_pins: &mut HashMap<u64, TrackedPinEntry>,
 ) -> Vec<ReflowRow> {
+    let reflow = spec.reflow;
+    let no_scrollback = spec.no_scrollback;
+    let pull_scrollback = spec.pull_scrollback;
+    let cur_abs_y = &mut cursor.abs_y;
+    let cur_x = &mut cursor.x;
     if new_c == old_c {
         return raw_rows;
     }
@@ -461,41 +490,41 @@ fn resize_cols_step(
     out_rows
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn resize_screen_pages(
-    pages: &mut VecDeque<Box<Page>>,
-    total_rows: &mut usize,
-    old_cols: u16,
-    old_rows: u16,
-    cursor_x: &mut u16,
-    cursor_y: &mut u16,
-    pending_wrap: &mut bool,
-    tracked_pins: &mut HashMap<u64, TrackedPinEntry>,
-    next_page_serial: &mut u64,
-    new_cols: u16,
-    new_rows: u16,
-    reflow: bool,
-    no_scrollback: bool,
-    pull_scrollback: bool,
-) {
-    let old_c = usize::from(old_cols);
-    let old_r = usize::from(old_rows);
-    let new_c = usize::from(new_cols);
-    let new_r = usize::from(new_rows);
-    let old_sb = (*total_rows).saturating_sub(old_r);
-    let old_cursor_y_active = usize::from(*cursor_y);
-    let mut cur_abs_y = old_sb + old_cursor_y_active;
-    let mut cur_x = usize::from(*cursor_x);
-    let pw = *pending_wrap;
-    let mut cur_evicted = false;
+pub(super) fn resize_screen_pages(target: ScreenResizeTarget<'_>, spec: ResizeSpec) {
+    // Track `saved_cursor` as a temporary pin across resize (Ghostty `Screen.zig:2150-2158`).
+    const SAVED_CURSOR_PIN_ID: u64 = u64::MAX;
+
+    let old_c = usize::from(spec.old_cols);
+    let old_r = usize::from(spec.old_rows);
+    let new_c = usize::from(spec.new_cols);
+    let new_r = usize::from(spec.new_rows);
+    let old_sb = (*target.total_rows).saturating_sub(old_r);
+    let old_cursor_y_active = usize::from(*target.cursor_y);
+    let mut cursor = CursorTrack {
+        abs_y: old_sb + old_cursor_y_active,
+        x: usize::from(*target.cursor_x),
+        evicted: false,
+        old_active_y: old_cursor_y_active,
+    };
+    let pw = *target.pending_wrap;
+
+    if let Some(saved) = target.saved_cursor.as_ref() {
+        target.tracked_pins.insert(
+            SAVED_CURSOR_PIN_ID,
+            TrackedPinEntry {
+                screen_y: Some(old_sb + usize::from(saved.y)),
+                x: saved.x,
+            },
+        );
+    }
 
     // Extract all existing rows from pages.
-    let mut rows: Vec<ReflowRow> = Vec::with_capacity(*total_rows);
-    for page in pages.iter() {
+    let mut rows: Vec<ReflowRow> = Vec::with_capacity(*target.total_rows);
+    for page in target.pages.iter() {
         for ly in 0..page.rows_len() {
             let row = page.row(ly).expect("row");
             let mut cells = Vec::with_capacity(old_c);
-            for x in 0..old_cols {
+            for x in 0..spec.old_cols {
                 let c = page.cell(x, ly).unwrap_or(PackedCell::EMPTY);
                 let sid = c.style_id();
                 let style = if sid != 0 {
@@ -530,30 +559,28 @@ pub(super) fn resize_screen_pages(
     }
 
     // Match Ghostty `PageList.resize` ordering (`PageList.zig:1366-1398`).
-    if !reflow || new_c == old_c {
+    if !spec.reflow || new_c == old_c {
+        let non_reflow = ResizeSpec {
+            reflow: false,
+            ..spec
+        };
         rows = resize_cols_step(
             rows,
             old_c,
             new_c,
             old_r,
-            &mut cur_abs_y,
-            &mut cur_x,
-            false,
-            no_scrollback,
-            pull_scrollback,
-            tracked_pins,
+            &mut cursor,
+            non_reflow,
+            target.tracked_pins,
         );
         resize_rows_step(
             &mut rows,
             new_c,
             old_r,
             new_r,
-            &mut cur_abs_y,
-            &mut cur_evicted,
-            old_cursor_y_active,
-            no_scrollback,
-            pull_scrollback,
-            tracked_pins,
+            &mut cursor,
+            spec,
+            target.tracked_pins,
         );
     } else if new_c > old_c {
         rows = resize_cols_step(
@@ -561,24 +588,18 @@ pub(super) fn resize_screen_pages(
             old_c,
             new_c,
             old_r,
-            &mut cur_abs_y,
-            &mut cur_x,
-            true,
-            no_scrollback,
-            pull_scrollback,
-            tracked_pins,
+            &mut cursor,
+            spec,
+            target.tracked_pins,
         );
         resize_rows_step(
             &mut rows,
             new_c,
             old_r,
             new_r,
-            &mut cur_abs_y,
-            &mut cur_evicted,
-            old_cursor_y_active,
-            no_scrollback,
-            pull_scrollback,
-            tracked_pins,
+            &mut cursor,
+            spec,
+            target.tracked_pins,
         );
     } else {
         resize_rows_step(
@@ -586,35 +607,25 @@ pub(super) fn resize_screen_pages(
             old_c,
             old_r,
             new_r,
-            &mut cur_abs_y,
-            &mut cur_evicted,
-            old_cursor_y_active,
-            no_scrollback,
-            pull_scrollback,
-            tracked_pins,
+            &mut cursor,
+            spec,
+            target.tracked_pins,
         );
         rows = resize_cols_step(
             rows,
             old_c,
             new_c,
             new_r,
-            &mut cur_abs_y,
-            &mut cur_x,
-            true,
-            no_scrollback,
-            pull_scrollback,
-            tracked_pins,
+            &mut cursor,
+            spec,
+            target.tracked_pins,
         );
     }
 
     let out_rows = rows;
-    let new_cur_abs_y = cur_abs_y;
-    let new_cur_x = cur_x;
-    let new_pw = pw;
-
     let final_total = out_rows.len();
-    for entry in tracked_pins.values_mut() {
-        entry.x = entry.x.min(new_cols - 1);
+    for entry in target.tracked_pins.values_mut() {
+        entry.x = entry.x.min(spec.new_cols - 1);
         if let Some(sy) = entry.screen_y
             && sy >= final_total
         {
@@ -626,15 +637,15 @@ pub(super) fn resize_screen_pages(
     // Match Ghostty `Screen.cursorReload()` + `Screen.zig:2275-2278`:
     // if resize pushed the cursor row above the active area, snap cursor to (0, 0),
     // and then advance right by 1 if pending_wrap is still set away from the right edge.
-    let (mut active_cur_x, active_cur_y) = if cur_evicted || new_cur_abs_y < new_sb {
+    let (mut active_cur_x, active_cur_y) = if cursor.evicted || cursor.abs_y < new_sb {
         (0usize, 0usize)
     } else {
         (
-            new_cur_x.min(new_c - 1),
-            (new_cur_abs_y - new_sb).min(new_r - 1),
+            cursor.x.min(new_c - 1),
+            (cursor.abs_y - new_sb).min(new_r - 1),
         )
     };
-    let mut final_pw = new_pw;
+    let mut final_pw = pw;
     if final_pw && active_cur_x != new_c - 1 {
         final_pw = false;
         active_cur_x = (active_cur_x + 1).min(new_c - 1);
@@ -643,13 +654,13 @@ pub(super) fn resize_screen_pages(
     let active_cur_y = active_cur_y as u16;
 
     // Pack `out_rows` into fresh `Box<Page>` chunks.
-    let page_cap = PAGE_ROWS.max(new_rows);
+    let page_cap = PAGE_ROWS.max(spec.new_rows);
     let mut new_pages: VecDeque<Box<Page>> = VecDeque::new();
     for r in out_rows {
         if new_pages.back().is_none_or(|p| !p.has_capacity()) {
-            let s = *next_page_serial;
-            *next_page_serial = next_page_serial.wrapping_add(1).max(1);
-            new_pages.push_back(Page::with_serial(new_cols, page_cap, s));
+            let s = *target.next_page_serial;
+            *target.next_page_serial = target.next_page_serial.wrapping_add(1).max(1);
+            new_pages.push_back(Page::with_serial(spec.new_cols, page_cap, s));
         }
         let page = new_pages.back_mut().expect("tail page");
         let ly = page.push_blank_row();
@@ -689,9 +700,24 @@ pub(super) fn resize_screen_pages(
         prow.set_dirty(true);
     }
 
-    *pages = new_pages;
-    *total_rows = pages.iter().map(|p| usize::from(p.rows_len())).sum();
-    *cursor_x = active_cur_x;
-    *cursor_y = active_cur_y;
-    *pending_wrap = final_pw;
+    *target.pages = new_pages;
+    *target.total_rows = target.pages.iter().map(|p| usize::from(p.rows_len())).sum();
+    *target.cursor_x = active_cur_x;
+    *target.cursor_y = active_cur_y;
+    *target.pending_wrap = final_pw;
+
+    if let Some(entry) = target.tracked_pins.remove(&SAVED_CURSOR_PIN_ID)
+        && let Some(saved) = target.saved_cursor.as_mut()
+    {
+        let new_sb = (*target.total_rows).saturating_sub(new_r);
+        if let Some(sy) = entry.screen_y
+            && sy >= new_sb
+        {
+            saved.x = entry.x.min(spec.new_cols - 1);
+            saved.y = (sy - new_sb).min(usize::from(spec.new_rows - 1)) as u16;
+        } else {
+            saved.x = 0;
+            saved.y = 0;
+        }
+    }
 }

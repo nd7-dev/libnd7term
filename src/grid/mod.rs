@@ -55,7 +55,7 @@ use crate::tabstops::{DEFAULT_INTERVAL as TABSTOP_INTERVAL, Tabstops};
 
 use dispatch::EffectDispatch;
 use page::MAX_DCS_BYTES;
-use reflow::{TrackedPinEntry, resize_screen_pages};
+use reflow::{ResizeSpec, ScreenResizeTarget, TrackedPinEntry, resize_screen_pages};
 use types::{DcsState, InactiveScreen, SavedCursor, ViewportState};
 
 /// Headless VT terminal with primary/alternate screens, page-based scrollback, SGR,
@@ -1359,111 +1359,48 @@ impl Terminal {
         let primary_reflow = self.modes.get(Mode::Wraparound);
         let primary_no_sb = !self.primary_allows_scrollback();
         let pull_sb = self.resize_pull_scrollback;
-
-        // Resize active screen (tracking `saved_cursor` as a temporary pin across resize,
-        // matching Ghostty `Screen.zig:2150-2158`).
-        const SAVED_CURSOR_PIN_ID: u64 = u64::MAX;
         let active_is_primary = self.active_screen == ScreenId::Primary;
-        let old_active_sb = self.total_rows.saturating_sub(usize::from(old_rows));
-        if let Some(saved) = self.saved_cursor.as_ref() {
-            self.tracked_pins.insert(
-                SAVED_CURSOR_PIN_ID,
-                TrackedPinEntry {
-                    screen_y: Some(old_active_sb + usize::from(saved.y)),
-                    x: saved.x,
-                },
-            );
-        }
-        resize_screen_pages(
-            &mut self.pages,
-            &mut self.total_rows,
+
+        let make_spec = |is_primary: bool| ResizeSpec {
             old_cols,
             old_rows,
-            &mut self.cursor_x,
-            &mut self.cursor_y,
-            &mut self.pending_wrap,
-            &mut self.tracked_pins,
-            &mut self.next_page_serial,
             new_cols,
             new_rows,
-            if active_is_primary {
-                primary_reflow
-            } else {
-                false
+            reflow: is_primary && primary_reflow,
+            no_scrollback: !is_primary || primary_no_sb,
+            pull_scrollback: pull_sb,
+        };
+
+        // Resize active screen.
+        resize_screen_pages(
+            ScreenResizeTarget {
+                pages: &mut self.pages,
+                total_rows: &mut self.total_rows,
+                cursor_x: &mut self.cursor_x,
+                cursor_y: &mut self.cursor_y,
+                pending_wrap: &mut self.pending_wrap,
+                saved_cursor: &mut self.saved_cursor,
+                tracked_pins: &mut self.tracked_pins,
+                next_page_serial: &mut self.next_page_serial,
             },
-            if active_is_primary {
-                primary_no_sb
-            } else {
-                true
-            },
-            pull_sb,
+            make_spec(active_is_primary),
         );
-        if let Some(entry) = self.tracked_pins.remove(&SAVED_CURSOR_PIN_ID)
-            && let Some(saved) = self.saved_cursor.as_mut()
-        {
-            let new_sb = self.total_rows.saturating_sub(usize::from(new_rows));
-            if let Some(sy) = entry.screen_y
-                && sy >= new_sb
-            {
-                saved.x = entry.x.min(new_cols - 1);
-                saved.y = (sy - new_sb).min(usize::from(new_rows - 1)) as u16;
-            } else {
-                saved.x = 0;
-                saved.y = 0;
-            }
-        }
 
         // Resize inactive screen if allocated.
         if let Some(other) = self.inactive_screen.as_deref_mut() {
-            let other_is_primary = !active_is_primary;
-            let old_other_sb = other.total_rows.saturating_sub(usize::from(old_rows));
-            if let Some(saved) = other.saved_cursor.as_ref() {
-                other.tracked_pins.insert(
-                    SAVED_CURSOR_PIN_ID,
-                    TrackedPinEntry {
-                        screen_y: Some(old_other_sb + usize::from(saved.y)),
-                        x: saved.x,
-                    },
-                );
-            }
             resize_screen_pages(
-                &mut other.pages,
-                &mut other.total_rows,
-                old_cols,
-                old_rows,
-                &mut other.cursor_x,
-                &mut other.cursor_y,
-                &mut other.pending_wrap,
-                &mut other.tracked_pins,
-                &mut self.next_page_serial,
-                new_cols,
-                new_rows,
-                if other_is_primary {
-                    primary_reflow
-                } else {
-                    false
+                ScreenResizeTarget {
+                    pages: &mut other.pages,
+                    total_rows: &mut other.total_rows,
+                    cursor_x: &mut other.cursor_x,
+                    cursor_y: &mut other.cursor_y,
+                    pending_wrap: &mut other.pending_wrap,
+                    saved_cursor: &mut other.saved_cursor,
+                    tracked_pins: &mut other.tracked_pins,
+                    next_page_serial: &mut self.next_page_serial,
                 },
-                if other_is_primary {
-                    primary_no_sb
-                } else {
-                    true
-                },
-                pull_sb,
+                make_spec(!active_is_primary),
             );
-            if let Some(entry) = other.tracked_pins.remove(&SAVED_CURSOR_PIN_ID)
-                && let Some(saved) = other.saved_cursor.as_mut()
-            {
-                let new_sb = other.total_rows.saturating_sub(usize::from(new_rows));
-                if let Some(sy) = entry.screen_y
-                    && sy >= new_sb
-                {
-                    saved.x = entry.x.min(new_cols - 1);
-                    saved.y = (sy - new_sb).min(usize::from(new_rows - 1)) as u16;
-                } else {
-                    saved.x = 0;
-                    saved.y = 0;
-                }
-            }
             let dirty_words = usize::from(new_rows).div_ceil(64);
             other.dirty_rows = vec![0; dirty_words];
         }
