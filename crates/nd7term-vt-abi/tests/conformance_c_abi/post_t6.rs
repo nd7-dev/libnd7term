@@ -3687,7 +3687,19 @@ fn render_image_iterator_new_free() {
     }
 }
 
+fn kitty_graphics_enabled() -> bool {
+    let mut enabled = false;
+    // SAFETY: `enabled` is valid writable `bool` storage.
+    let rc = unsafe {
+        ffi::ghostty_build_info(GHOSTTY_BUILD_INFO_KITTY_GRAPHICS, (&raw mut enabled).cast())
+    };
+    rc == GHOSTTY_SUCCESS && enabled
+}
+
 fn render_image_iterator_kitty_virtual_placement() {
+    if !kitty_graphics_enabled() {
+        return;
+    }
     let term = TermGuard::new(10, 5);
     // SAFETY: `term` is live.
     let rc = unsafe { ffi::ghostty_terminal_resize(term.get(), 10, 5, 10, 10) };
@@ -3842,6 +3854,9 @@ fn render_image_iterator_kitty_virtual_placement() {
 }
 
 fn render_image_iterator_kitty_fixed_placement() {
+    if !kitty_graphics_enabled() {
+        return;
+    }
     let term = test_kitty_image_terminal(10, 10);
     vt_write(
         term.get(),
@@ -4069,6 +4084,9 @@ fn render_image_iterator_kitty_fixed_placement() {
 }
 
 fn render_image_iterator_fixed_placement_above_the_viewport() {
+    if !kitty_graphics_enabled() {
+        return;
+    }
     let term = test_kitty_image_terminal(10, 5);
     vt_write(
         term.get(),
@@ -4199,6 +4217,10 @@ fn render_image_placements_generation() {
             ),
             GHOSTTY_SUCCESS
         );
+        if !kitty_graphics_enabled() {
+            assert_eq!(generation, 0);
+            return;
+        }
 
         let mut current: u64 = 0;
 

@@ -33,7 +33,10 @@ use crate::sgr::{Attribute as SgrAttribute, Rgb as SgrRgb};
 use crate::size_report::{self, Size as SizeReportSize, Style as SizeReportStyle};
 use crate::stream::{BoundarySet, Stop};
 use crate::tabstops::{DEFAULT_INTERVAL as TABSTOP_INTERVAL, Tabstops};
-use crate::unicode::{GraphemeBreak, codepoint_width, properties as unicode_properties};
+use crate::unicode::{
+    BreakState, GraphemeBreak, GraphemeWidthEffect, codepoint_width, grapheme_break,
+    grapheme_width_effect, properties as unicode_properties,
+};
 
 /// Default rows allocated per standard page.
 pub const PAGE_ROWS: u16 = 256;
@@ -133,6 +136,7 @@ pub enum CellWide {
 /// - bit 44: `protected`
 /// - bit 45: `hyperlink`
 /// - bits 46..48: `semantic_content`
+#[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PackedCell(pub u64);
 
@@ -317,6 +321,7 @@ impl PackedCell {
 /// - bits 37..39: `semantic_prompt`
 /// - bit 39: `kitty_virtual_placeholder`
 /// - bit 40: `dirty`
+#[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PackedRow(pub u64);
 
@@ -427,6 +432,11 @@ impl PackedRow {
     }
 
     #[inline]
+    pub const fn dirty(self) -> bool {
+        (self.0 & Self::DIRTY_BIT) != 0
+    }
+
+    #[inline]
     pub fn set_dirty(&mut self, v: bool) {
         if v {
             self.0 |= Self::DIRTY_BIT;
@@ -503,6 +513,7 @@ pub struct HyperlinkEntry {
 /// in `GhosttyGridRef.node` (ADR-0005).
 #[derive(Debug)]
 pub struct Page {
+    serial: u64,
     cols: u16,
     rows_cap: u16,
     next_cell_row: u16,
@@ -522,8 +533,14 @@ pub struct Page {
 impl Page {
     /// Allocate a new page with `cols` columns and `rows_cap` row slots.
     pub fn new(cols: u16, rows_cap: u16) -> Box<Self> {
+        Self::with_serial(cols, rows_cap, 1)
+    }
+
+    /// Allocate a new page with an explicit monotonic `serial`.
+    pub fn with_serial(cols: u16, rows_cap: u16, serial: u64) -> Box<Self> {
         let total_cells = usize::from(cols) * usize::from(rows_cap);
         Box::new(Self {
+            serial: serial.max(1),
             cols,
             rows_cap,
             next_cell_row: 0,
@@ -535,6 +552,11 @@ impl Page {
             hyperlink_index: HashMap::new(),
             cell_hyperlinks: HashMap::new(),
         })
+    }
+
+    #[inline]
+    pub fn serial(&self) -> u64 {
+        self.serial
     }
 
     #[inline]
@@ -1302,6 +1324,7 @@ fn resize_screen_pages(
     cursor_y: &mut u16,
     pending_wrap: &mut bool,
     tracked_pins: &mut HashMap<u64, TrackedPinEntry>,
+    next_page_serial: &mut u64,
     new_cols: u16,
     new_rows: u16,
     reflow: bool,
@@ -1629,7 +1652,9 @@ fn resize_screen_pages(
     let mut new_pages: VecDeque<Box<Page>> = VecDeque::new();
     for r in out_rows {
         if new_pages.back().is_none_or(|p| !p.has_capacity()) {
-            new_pages.push_back(Page::new(new_cols, page_cap));
+            let s = *next_page_serial;
+            *next_page_serial = next_page_serial.wrapping_add(1).max(1);
+            new_pages.push_back(Page::with_serial(new_cols, page_cap, s));
         }
         let page = new_pages.back_mut().expect("tail page");
         let ly = page.push_blank_row();
@@ -1957,9 +1982,9 @@ struct InactiveScreen {
 }
 
 impl InactiveScreen {
-    fn new_blank(cols: u16, rows: u16) -> Box<Self> {
+    fn new_blank(cols: u16, rows: u16, serial: u64) -> Box<Self> {
         let page_cap = PAGE_ROWS.max(rows);
-        let mut page = Page::new(cols, page_cap);
+        let mut page = Page::with_serial(cols, page_cap, serial);
         for _ in 0..rows {
             page.push_blank_row();
         }
@@ -2004,6 +2029,7 @@ pub struct Terminal {
     active_screen: ScreenId,
     primary_generation: u64,
     alternate_generation: u64,
+    next_page_serial: u64,
     next_pin_id: u64,
     tracked_pins: HashMap<u64, TrackedPinEntry>,
     selection: Option<TrackedSelection>,
@@ -2066,7 +2092,7 @@ impl Terminal {
         let cols = config.cols.max(1);
         let rows = config.rows.max(1);
         let page_cap = PAGE_ROWS.max(rows);
-        let mut page = Page::new(cols, page_cap);
+        let mut page = Page::with_serial(cols, page_cap, 1);
         for _ in 0..rows {
             page.push_blank_row();
         }
@@ -2085,6 +2111,7 @@ impl Terminal {
             active_screen: ScreenId::Primary,
             primary_generation: 0,
             alternate_generation: 0,
+            next_page_serial: 2,
             next_pin_id: 1,
             tracked_pins: HashMap::new(),
             selection: None,
@@ -2436,9 +2463,10 @@ impl Terminal {
 
     pub fn set_default_cursor_blink(&mut self, blink: bool) {
         self.default_cursor_blink = blink;
+        let prev_cur = self.modes.get(Mode::CursorBlinking);
         self.modes.set_default(Mode::CursorBlinking, blink);
-        if !self.cursor_shape_explicit {
-            self.modes.set(Mode::CursorBlinking, blink);
+        if self.cursor_shape_explicit {
+            self.modes.set(Mode::CursorBlinking, prev_cur);
         }
     }
 
@@ -3145,10 +3173,11 @@ impl Terminal {
         self.active_hyperlink = None;
         let outgoing_charset = self.charset;
 
+        let next_serial = self.alloc_page_serial();
         let mut other = self
             .inactive_screen
             .take()
-            .unwrap_or_else(|| InactiveScreen::new_blank(self.cols, self.rows));
+            .unwrap_or_else(|| InactiveScreen::new_blank(self.cols, self.rows, next_serial));
 
         core::mem::swap(&mut self.pages, &mut other.pages);
         core::mem::swap(&mut self.total_rows, &mut other.total_rows);
@@ -3287,6 +3316,7 @@ impl Terminal {
             &mut self.cursor_y,
             &mut self.pending_wrap,
             &mut self.tracked_pins,
+            &mut self.next_page_serial,
             new_cols,
             new_rows,
             if active_is_primary {
@@ -3318,6 +3348,7 @@ impl Terminal {
                 &mut other.cursor_y,
                 &mut other.pending_wrap,
                 &mut other.tracked_pins,
+                &mut self.next_page_serial,
                 new_cols,
                 new_rows,
                 if other_is_primary {
@@ -3416,7 +3447,8 @@ impl Terminal {
         self.active_screen = ScreenId::Primary;
         self.inactive_screen = None;
         let page_cap = PAGE_ROWS.max(self.rows);
-        let mut page = Page::new(self.cols, page_cap);
+        let serial = self.alloc_page_serial();
+        let mut page = Page::with_serial(self.cols, page_cap, serial);
         for _ in 0..self.rows {
             page.push_blank_row();
         }
@@ -4305,6 +4337,43 @@ impl Terminal {
         self.semantic_prompt_seen
     }
 
+    #[inline]
+    fn alloc_page_serial(&mut self) -> u64 {
+        let s = self.next_page_serial;
+        self.next_page_serial = self.next_page_serial.wrapping_add(1).max(1);
+        s
+    }
+
+    /// Stable opaque row identity `[page_serial, slot + 1]` for `screen_y`
+    /// (invariant across viewport scrolling and front-row pruning, never `[0, 0]`).
+    #[inline]
+    pub fn row_id_at(&self, screen_y: usize) -> Option<[u64; 2]> {
+        let (page, ly) = self.resolve_screen_page(screen_y)?;
+        let row = page.row(ly)?;
+        let cols = usize::from(page.cols()).max(1);
+        let slot = (row.cell_start() / cols) as u64;
+        Some([page.serial(), slot + 1])
+    }
+
+    /// Clear the per-row dirty bit on `screen_y` after it has been consumed by a render state.
+    pub fn clear_screen_row_dirty(&mut self, screen_y: usize) {
+        if screen_y >= self.total_rows {
+            return;
+        }
+        let mut rem_from_end = self.total_rows - 1 - screen_y;
+        for page in self.pages.iter_mut().rev() {
+            let plen = usize::from(page.rows_len());
+            if rem_from_end < plen {
+                let ly = (plen - 1 - rem_from_end) as u16;
+                if let Some(row) = page.row_mut(ly) {
+                    row.set_dirty(false);
+                }
+                return;
+            }
+            rem_from_end -= plen;
+        }
+    }
+
     /// Read a row by screen-absolute index `0..total_rows`.
     #[inline]
     pub fn screen_row(&self, screen_y: usize) -> Option<PackedRow> {
@@ -4535,7 +4604,9 @@ impl Terminal {
         let needs_new_page = self.pages.back().is_none_or(|p| !p.has_capacity());
         if needs_new_page {
             let cap = PAGE_ROWS.max(self.rows);
-            self.pages.push_back(Page::new(self.cols, cap));
+            let serial = self.alloc_page_serial();
+            self.pages
+                .push_back(Page::with_serial(self.cols, cap, serial));
         }
         let blank = self.blank_cell();
         let tail = self.pages.back_mut().expect("tail page exists");
@@ -5589,6 +5660,100 @@ impl Terminal {
     fn print_char(&mut self, ch: char) {
         let charset = self.charset.take_active();
         let cp = ch as u32;
+
+        // Mode 2027 grapheme clustering (Ghostty Terminal.print).
+        if cp > 0xFF && self.modes.get(Mode::GraphemeCluster) && self.cursor_x > 0 {
+            let right_limit = if self.cursor_x <= self.scrolling_region.right {
+                self.scrolling_region.right + 1
+            } else {
+                self.cols
+            };
+            let left: u16 = if self.modes.get(Mode::Wraparound) {
+                u16::from(!self.pending_wrap)
+            } else if self.cursor_x != right_limit.saturating_sub(1) {
+                1
+            } else {
+                let cur = self.active_cell(self.cursor_x, self.cursor_y);
+                u16::from(cur.is_none_or(|c| c.cp() == 0))
+            };
+            if self.cursor_x >= left {
+                let (pidx, ly) = self.locate_active_row(self.cursor_y);
+                let mut target_x = self.cursor_x - left;
+                let mut effective_left = left;
+                if let Some(c) = self.pages[pidx].cell(target_x, ly)
+                    && c.wide() == CellWide::SpacerTail
+                    && target_x > 0
+                {
+                    target_x -= 1;
+                    effective_left += 1;
+                }
+                if let Some(prev) = self.pages[pidx].cell(target_x, ly)
+                    && prev.has_text()
+                {
+                    let mut prev_cp = prev.cp();
+                    let mut state = BreakState::DEFAULT;
+                    if prev.has_grapheme()
+                        && let Some(cps) = self.pages[pidx].cell_graphemes(target_x, ly)
+                    {
+                        for &cp2 in cps {
+                            let _ = grapheme_break(
+                                unicode_properties(prev_cp).grapheme_break(),
+                                unicode_properties(cp2).grapheme_break(),
+                                &mut state,
+                            );
+                            prev_cp = cp2;
+                        }
+                    }
+                    let brk = grapheme_break(
+                        unicode_properties(prev_cp).grapheme_break(),
+                        unicode_properties(cp).grapheme_break(),
+                        &mut state,
+                    );
+                    if !brk {
+                        match grapheme_width_effect(prev_cp, cp) {
+                            GraphemeWidthEffect::Ignore => return,
+                            GraphemeWidthEffect::Wide => {
+                                if prev.wide() != CellWide::Wide && target_x + 1 < right_limit {
+                                    let mut updated = prev;
+                                    updated.set_wide(CellWide::Wide);
+                                    self.pages[pidx].clear_cell_extras(target_x + 1, ly);
+                                    let cells = self.pages[pidx].row_cells_mut(ly);
+                                    cells[usize::from(target_x)] = updated;
+                                    cells[usize::from(target_x + 1)] =
+                                        PackedCell::spacer_tail(prev.style_id());
+                                    if effective_left == 1 && self.cursor_x + 1 < right_limit {
+                                        self.cursor_x += 1;
+                                    } else if effective_left == 1 {
+                                        self.pending_wrap = true;
+                                    }
+                                }
+                            }
+                            GraphemeWidthEffect::Narrow => {
+                                if prev.wide() == CellWide::Wide && target_x + 1 < self.cols {
+                                    let mut updated = prev;
+                                    updated.set_wide(CellWide::Narrow);
+                                    self.pages[pidx].clear_cell_extras(target_x + 1, ly);
+                                    let cells = self.pages[pidx].row_cells_mut(ly);
+                                    cells[usize::from(target_x)] = updated;
+                                    cells[usize::from(target_x + 1)] = PackedCell::EMPTY;
+                                    if effective_left == 2 && self.cursor_x > 0 {
+                                        self.cursor_x -= 1;
+                                        self.pending_wrap = false;
+                                    }
+                                }
+                            }
+                            GraphemeWidthEffect::NoChange => {}
+                        }
+                        if self.pages[pidx].append_grapheme(target_x, ly, cp) {
+                            self.pages[pidx].row_mut(ly).expect("row").set_dirty(true);
+                            self.mark_active_dirty(self.cursor_y);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+
         let width = codepoint_width(cp);
         if width == 0 {
             // Attach zero-width combining marks to the preceding cell (Ghostty Terminal.print).
@@ -5932,7 +6097,8 @@ impl Terminal {
                     })
                     .collect();
                 let cap = PAGE_ROWS.max(self.rows);
-                let mut fresh = Page::new(self.cols, cap);
+                let serial = self.alloc_page_serial();
+                let mut fresh = Page::with_serial(self.cols, cap, serial);
                 for ActiveRowSnapshot {
                     row: old_row,
                     cells: old_cells,
