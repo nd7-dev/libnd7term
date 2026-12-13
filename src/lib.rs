@@ -14,6 +14,7 @@ pub mod charsets;
 pub mod clipboard;
 pub mod color;
 pub mod focus;
+pub mod formatter;
 pub mod grid;
 pub mod key;
 mod key_table;

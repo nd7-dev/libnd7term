@@ -192,6 +192,21 @@ impl PackedCell {
     }
 
     #[inline]
+    pub const fn bg_palette_index(self) -> u8 {
+        ((self.0 >> 2) & 0xFF) as u8
+    }
+
+    #[inline]
+    pub const fn bg_rgb_components(self) -> (u8, u8, u8) {
+        let rgb = (self.0 >> 2) & 0xFF_FFFF;
+        (
+            (rgb & 0xFF) as u8,
+            ((rgb >> 8) & 0xFF) as u8,
+            ((rgb >> 16) & 0xFF) as u8,
+        )
+    }
+
+    #[inline]
     pub const fn style_id(self) -> u16 {
         ((self.0 >> 26) & 0xFFFF) as u16
     }
@@ -2955,6 +2970,36 @@ impl Terminal {
     #[inline]
     pub fn colors(&self) -> &TerminalColors {
         &self.colors
+    }
+
+    #[inline]
+    pub fn modes_state(&self) -> &ModeState {
+        &self.modes
+    }
+
+    #[inline]
+    pub fn tabstop_at(&self, col: usize) -> bool {
+        self.tabstops.get(col)
+    }
+
+    #[inline]
+    pub fn cursor_style_full(&self) -> Style {
+        self.cursor_style
+    }
+
+    #[inline]
+    pub fn active_hyperlink(&self) -> Option<&HyperlinkEntry> {
+        self.active_hyperlink.as_ref()
+    }
+
+    #[inline]
+    pub fn cursor_protected(&self) -> bool {
+        self.cursor_protected
+    }
+
+    #[inline]
+    pub fn charset_state(&self) -> &CharsetState {
+        &self.charset
     }
 
     /// Set or clear the configured default foreground color (marks colors dirty).

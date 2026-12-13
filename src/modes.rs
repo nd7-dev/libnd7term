@@ -6,6 +6,54 @@
 
 use crate::action::Mode;
 
+/// All supported terminal modes in declaration order (matching Ghostty `modes.zig`).
+pub const ALL_MODES: &[Mode] = &[
+    Mode::DisableKeyboard,
+    Mode::Insert,
+    Mode::SendReceiveMode,
+    Mode::Linefeed,
+    Mode::CursorKeys,
+    Mode::Column132,
+    Mode::SlowScroll,
+    Mode::ReverseColors,
+    Mode::Origin,
+    Mode::Wraparound,
+    Mode::Autorepeat,
+    Mode::MouseEventX10,
+    Mode::CursorBlinking,
+    Mode::CursorVisible,
+    Mode::EnableMode3,
+    Mode::ReverseWrap,
+    Mode::AltScreenLegacy,
+    Mode::KeypadKeys,
+    Mode::BackarrowKeyMode,
+    Mode::EnableLeftAndRightMargin,
+    Mode::MouseEventNormal,
+    Mode::MouseEventButton,
+    Mode::MouseEventAny,
+    Mode::FocusEvent,
+    Mode::MouseFormatUtf8,
+    Mode::MouseFormatSgr,
+    Mode::MouseAlternateScroll,
+    Mode::MouseFormatUrxvt,
+    Mode::MouseFormatSgrPixels,
+    Mode::IgnoreKeypadWithNumlock,
+    Mode::AltEscPrefix,
+    Mode::AltSendsEscape,
+    Mode::ReverseWrapExtended,
+    Mode::AltScreen,
+    Mode::SaveCursor,
+    Mode::AltScreenSaveCursorClearEnter,
+    Mode::BracketedPaste,
+    Mode::SynchronizedOutput,
+    Mode::GraphemeCluster,
+    Mode::ReportColorScheme,
+    Mode::ReportVisibility,
+    Mode::InBandSizeReports,
+    Mode::KittyPasteEvents,
+    Mode::Win32Input,
+];
+
 /// Compact 64-bit bitset storing one boolean per supported [`Mode`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModePacked(u64);

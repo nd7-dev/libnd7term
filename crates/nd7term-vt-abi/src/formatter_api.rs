@@ -7,7 +7,11 @@
 use core::ffi::c_void;
 use core::ptr;
 
+use nd7term::formatter::{Format, FormatterOptions, format_terminal};
+use nd7term::selection::Selection;
+
 use crate::core_api::ghostty_alloc;
+use crate::selection_api::{selection_from_c, selection_to_c};
 use crate::terminal_api::TerminalHandle;
 use crate::types::*;
 
@@ -16,17 +20,31 @@ struct FormatterHandle {
     emit: GhosttyFormatterFormat,
     unwrap: bool,
     trim: bool,
+    selection: Option<Selection>,
     extras: GhosttyFormatterExtras,
 }
 
 impl FormatterHandle {
     fn render_bytes(&self) -> Result<Vec<u8>, GhosttyResult> {
-        if self.emit != GHOSTTY_FORMATTER_FORMAT_PLAIN {
-            return Err(GHOSTTY_UNSUPPORTED);
-        }
+        let emit = match self.emit {
+            GHOSTTY_FORMATTER_FORMAT_PLAIN => Format::Plain,
+            GHOSTTY_FORMATTER_FORMAT_VT => Format::Vt,
+            GHOSTTY_FORMATTER_FORMAT_HTML => Format::Html,
+            _ => return Err(GHOSTTY_INVALID_VALUE),
+        };
         // SAFETY: `ghostty_formatter_terminal_new` requires the terminal to outlive the formatter.
         let handle = unsafe { &*self.terminal };
-        Ok(handle.term.format_plain(self.trim, self.unwrap))
+        let opts = FormatterOptions {
+            emit,
+            unwrap: self.unwrap,
+            trim: self.trim,
+            selection: self.selection,
+            extras: self.extras,
+            foreground: None,
+            background: None,
+            palette: None,
+        };
+        Ok(format_terminal(&handle.term, &opts))
     }
 }
 
@@ -48,6 +66,7 @@ pub unsafe extern "C" fn ghostty_formatter_terminal_new(
         emit: GHOSTTY_FORMATTER_FORMAT_PLAIN,
         unwrap: false,
         trim: true,
+        selection: None,
         extras: GHOSTTY_FORMATTER_EXTRAS_DEFAULT,
     });
     let raw = Box::into_raw(boxed).cast::<GhosttyFormatterImpl>();
@@ -124,8 +143,15 @@ pub unsafe extern "C" fn ghostty_formatter_set(
                 }
             }
             GHOSTTY_FORMATTER_OPT_SELECTION => {
-                if !value.is_null() {
-                    return GHOSTTY_UNSUPPORTED;
+                if value.is_null() {
+                    f.selection = None;
+                } else {
+                    let c_sel = &*value.cast::<GhosttySelection>();
+                    let term_handle = &*f.terminal;
+                    let Some(sel) = selection_from_c(&term_handle.term, c_sel) else {
+                        return GHOSTTY_INVALID_VALUE;
+                    };
+                    f.selection = Some(sel);
                 }
             }
             _ => return GHOSTTY_UNSUPPORTED,
@@ -166,7 +192,16 @@ pub unsafe extern "C" fn ghostty_formatter_get(
             GHOSTTY_FORMATTER_OPT_UNWRAP => *out.cast::<bool>() = f.unwrap,
             GHOSTTY_FORMATTER_OPT_TRIM => *out.cast::<bool>() = f.trim,
             GHOSTTY_FORMATTER_OPT_EXTRAS => *out.cast::<GhosttyFormatterExtras>() = f.extras,
-            GHOSTTY_FORMATTER_OPT_SELECTION => return GHOSTTY_NO_VALUE,
+            GHOSTTY_FORMATTER_OPT_SELECTION => {
+                let Some(sel) = f.selection else {
+                    return GHOSTTY_NO_VALUE;
+                };
+                let term_handle = &*f.terminal;
+                let Some(c_sel) = selection_to_c(&term_handle.term, sel) else {
+                    return GHOSTTY_NO_VALUE;
+                };
+                *out.cast::<GhosttySelection>() = c_sel;
+            }
             _ => return GHOSTTY_UNSUPPORTED,
         }
     }
