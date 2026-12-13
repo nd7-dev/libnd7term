@@ -144,7 +144,7 @@ Ghostty is MIT-licensed.
 
 ## 10. Open questions
 
-1. Build our own parser tables from scratch vs. reusing `vte`'s table generator?
-2. What should the default scrollback byte cap be?
+1. ~~Build our own parser tables from scratch vs. reusing `vte`'s table generator?~~ **Settled (S1):** own const 14-state table modelled on Ghostty's `parse_table.zig` (`src/parser.rs`) for native `:` sub-parameter support and exact Ghostty transition parity.
+2. ~~What should the default scrollback byte cap be?~~ **Settled (S1):** `10_000_000` bytes (~10 MiB) per terminal, matching Ghostty's default and configurable via `Config.scrollback_bytes` / `GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES`.
 3. ~~How strictly should `libnd7term` match Ghostty in edge cases where Ghostty and `xterm` disagree?~~ **Settled ([ADR-0002](DECISIONS.md)):** match Ghostty at the pinned commit, recording any deliberate exception in the exceptions manifest.
 4. Should `nd7-core`'s F1 be allowed to start against an interim `alacritty_terminal` backend while `libnd7term` reaches T3, or wait for T3 directly?
