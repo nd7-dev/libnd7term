@@ -1313,12 +1313,3 @@ pub unsafe extern "C" fn ghostty_tracked_grid_ref_snapshot(
 ) -> GhosttyResult {
     GHOSTTY_UNSUPPORTED
 }
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_unicode_grapheme_width(
-    _cps: *const u32,
-    _len: usize,
-    _width: *mut u8,
-) -> usize {
-    0
-}

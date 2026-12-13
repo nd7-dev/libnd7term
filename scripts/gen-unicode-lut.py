@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Offline generator for src/unicode_table.rs (ADR-0006).
+
+Reads Ghostty's offline-generated 3-stage Unicode properties table
+(`third_party/zig-cache/local/o/*/props.zig`) produced when building the
+pinned Ghostty vt-1.1.0 oracle (`58deb5fb92503433c9da25047f9e7932b0ef1a2c`),
+emits a compact safe-Rust 3-stage lookup table (`src/unicode_table.rs`), and
+optionally verifies all 1,114,112 Unicode codepoints against `libghostty-vt`.
+
+Never invoked by `cargo build`, `cargo test`, or CI.
+"""
+
+import ctypes
+import glob
+import os
+import re
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+OUT_PATH = os.path.join(ROOT, "src", "unicode_table.rs")
+
+GB_VARIANTS = {
+    "other": "Other",
+    "prepend": "Prepend",
+    "regional_indicator": "RegionalIndicator",
+    "spacing_mark": "SpacingMark",
+    "l": "L",
+    "v": "V",
+    "t": "T",
+    "lv": "Lv",
+    "lvt": "Lvt",
+    "zwj": "Zwj",
+    "zwnj": "Zwnj",
+    "extended_pictographic": "ExtendedPictographic",
+    "emoji_modifier_base": "EmojiModifierBase",
+    "emoji_modifier": "EmojiModifier",
+    "indic_conjunct_break_extend": "IndicConjunctBreakExtend",
+    "indic_conjunct_break_linker_extend": "IndicConjunctBreakLinkerExtend",
+    "indic_conjunct_break_linker_other": "IndicConjunctBreakLinkerOther",
+    "indic_conjunct_break_consonant": "IndicConjunctBreakConsonant",
+}
+
+
+def find_props_zig() -> str:
+    matches = sorted(
+        glob.glob(os.path.join(ROOT, "third_party/zig-cache/local/o/*/props.zig"))
+    )
+    if not matches:
+        sys.exit(
+            "error: could not find third_party/zig-cache/local/o/*/props.zig; "
+            "build the offline Ghostty oracle first."
+        )
+    return matches[0]
+
+
+def parse_props_zig(path: str):
+    src = open(path, "r", encoding="utf-8").read()
+
+    m1 = re.search(r"pub const stage1:\s*\[(\d+)\]u16\s*=\s*\.\{([^}]+)\};", src)
+    m2 = re.search(r"pub const stage2:\s*\[(\d+)\]u16\s*=\s*\.\{([^}]+)\};", src)
+    m3 = re.search(r"pub const stage3:\s*\[(\d+)\]Elem\s*=\s*\.\{(.*)\};\s*\};", src, re.S)
+    if not (m1 and m2 and m3):
+        sys.exit(f"error: failed to parse stage1/stage2/stage3 in {path}")
+
+    stage1 = [int(x) for x in m1.group(2).split(",") if x.strip()]
+    stage2 = [int(x) for x in m2.group(2).split(",") if x.strip()]
+    assert len(stage1) == int(m1.group(1)), (len(stage1), m1.group(1))
+    assert len(stage2) == int(m2.group(1)), (len(stage2), m2.group(1))
+
+    elem_re = re.compile(
+        r"\.\{\s*"
+        r"\.width=\s*(\d+),\s*"
+        r"\.width_zero_in_grapheme=\s*(true|false),\s*"
+        r"\.grapheme_break=\s*\.([a-z_]+),\s*"
+        r"\.emoji_vs_base=\s*(true|false),\s*"
+        r"\}",
+        re.S,
+    )
+    stage3 = []
+    for m in elem_re.finditer(m3.group(2)):
+        width = int(m.group(1))
+        wz = m.group(2) == "true"
+        gb = m.group(3)
+        evs = m.group(4) == "true"
+        assert gb in GB_VARIANTS, f"unknown grapheme_break: {gb}"
+        stage3.append((width, wz, GB_VARIANTS[gb], evs))
+
+    assert len(stage3) == int(m3.group(1)), (len(stage3), m3.group(1))
+    assert len(stage3) <= 256, f"stage3 too large for u8 stage2: {len(stage3)}"
+    assert max(stage2) < len(stage3)
+    return stage1, stage2, stage3
+
+
+def verify_against_oracle(stage1, stage2, stage3):
+    dylib = os.path.join(ROOT, "third_party/ghostty-out-nokitty/lib/libghostty-vt.dylib")
+    if not os.path.exists(dylib):
+        print(f"note: skipping live oracle check ({dylib} not found)")
+        return
+    lib = ctypes.CDLL(dylib)
+    fn = lib.ghostty_unicode_codepoint_width
+    fn.argtypes = [ctypes.c_uint32]
+    fn.restype = ctypes.c_uint8
+
+    mismatches = 0
+    for cp in range(0x110000):
+        hi = cp >> 8
+        lo = cp & 0xFF
+        w_lut = stage3[stage2[stage1[hi] + lo]][0]
+        w_ora = fn(cp)
+        if w_lut != w_ora:
+            print(f"MISMATCH U+{cp:04X}: lut={w_lut} oracle={w_ora}", file=sys.stderr)
+            mismatches += 1
+            if mismatches >= 20:
+                break
+    if mismatches:
+        sys.exit(f"error: {mismatches} codepoint width mismatches against libghostty-vt")
+    print("OK: verified 1,114,112 / 1,114,112 codepoint widths against libghostty-vt 1.1.0")
+
+
+def format_int_array(values, per_line: int) -> str:
+    lines = []
+    for i in range(0, len(values), per_line):
+        chunk = ", ".join(str(v) for v in values[i : i + per_line])
+        lines.append(f"    {chunk},")
+    return "\n".join(lines)
+
+
+def write_rust(stage1, stage2, stage3):
+    # Stage1 only needs 0x110000 >> 8 = 4352 entries (the rest of u21 > 0x10FFFF
+    # is handled by bounds check in `properties()`, saving ~7.5 KiB).
+    stage1_trimmed = stage1[:4352]
+    max_s2_end = max(stage1_trimmed) + 256
+    stage2_trimmed = stage2[:max_s2_end]
+
+    out = []
+    out.append(
+        """//! Auto-generated 3-stage Unicode width and grapheme property table (ADR-0006).
+//!
+//! Generated by `scripts/gen-unicode-lut.py` from Ghostty `vt-1.1.0`
+//! (commit `58deb5fb92503433c9da25047f9e7932b0ef1a2c`, MIT, using `uucode` 0.2.0, MIT).
+//! Do not edit by hand. See `THIRD_PARTY_NOTICES`.
+
+use crate::unicode::{GraphemeBreak, Properties};
+
+"""
+    )
+    out.append(
+        f"pub(crate) static STAGE1: [u16; {len(stage1_trimmed)}] = [\n"
+        + format_int_array(stage1_trimmed, 16)
+        + "\n];\n\n"
+    )
+    out.append(
+        f"pub(crate) static STAGE2: [u8; {len(stage2_trimmed)}] = [\n"
+        + format_int_array(stage2_trimmed, 24)
+        + "\n];\n\n"
+    )
+    out.append(f"pub(crate) static STAGE3: [Properties; {len(stage3)}] = [\n")
+    for width, wz, gb, evs in stage3:
+        out.append(
+            f"    Properties::new({width}, {str(wz).lower()}, GraphemeBreak::{gb}, {str(evs).lower()}),\n"
+        )
+    out.append("];\n")
+
+    with open(OUT_PATH, "w", encoding="utf-8") as f:
+        f.write("".join(out))
+    print(
+        f"Wrote {OUT_PATH}: stage1={len(stage1_trimmed)}x2B "
+        f"stage2={len(stage2_trimmed)}x1B stage3={len(stage3)}x2B "
+        f"(total {(len(stage1_trimmed)*2 + len(stage2_trimmed) + len(stage3)*2)/1024:.1f} KiB)"
+    )
+
+
+def main():
+    props_path = find_props_zig()
+    stage1, stage2, stage3 = parse_props_zig(props_path)
+    verify_against_oracle(stage1, stage2, stage3)
+    write_rust(stage1, stage2, stage3)
+
+
+if __name__ == "__main__":
+    main()

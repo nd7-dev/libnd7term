@@ -16,6 +16,8 @@ pub mod parser;
 pub mod sgr;
 pub mod stream;
 pub mod stream_continuation;
+pub mod unicode;
+mod unicode_table;
 pub mod width;
 
 /// The crate version.

@@ -310,7 +310,3 @@ c_abi::terminal::vt_write_until_result_contract
 c_abi::terminal::write_pty_receives_decrqss_response
 c_abi::terminal::write_pty_receives_osc_color_query_response
 c_abi::terminal::xtversion_without_callback_reports_default
-c_abi::unicode::grapheme_width_emoji_sequence
-c_abi::unicode::grapheme_width_empty
-c_abi::unicode::grapheme_width_null_width
-c_abi::unicode::grapheme_width_out_of_range

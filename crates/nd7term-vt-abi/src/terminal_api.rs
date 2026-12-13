@@ -517,10 +517,38 @@ pub unsafe extern "C" fn ghostty_grid_ref_style(
     GHOSTTY_SUCCESS
 }
 
-/// Return the terminal display width of a Unicode codepoint (provisional in S1).
+/// Return the terminal display width of a Unicode codepoint (3-stage LUT, ADR-0006).
 #[unsafe(no_mangle)]
 pub extern "C" fn ghostty_unicode_codepoint_width(cp: u32) -> u8 {
-    nd7term::width::codepoint_width(cp)
+    nd7term::unicode::codepoint_width(cp)
+}
+
+/// Measure the first grapheme cluster in `cps[0..len]` and optionally write its display width.
+///
+/// # Safety
+/// When `len > 0` and `cps` is non-null, `cps` must point to `len` readable `u32` elements.
+/// When `width` is non-null, it must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_unicode_grapheme_width(
+    cps: *const u32,
+    len: usize,
+    width: *mut u8,
+) -> usize {
+    if len == 0 || cps.is_null() {
+        if !width.is_null() {
+            // SAFETY: caller guarantees `width` is writable when non-null.
+            unsafe { *width = 0 };
+        }
+        return 0;
+    }
+    // SAFETY: caller guarantees `cps` points to `len` readable `u32` values.
+    let slice = unsafe { core::slice::from_raw_parts(cps, len) };
+    let res = nd7term::unicode::grapheme_width(slice);
+    if !width.is_null() {
+        // SAFETY: caller guarantees `width` is writable when non-null.
+        unsafe { *width = res.width };
+    }
+    res.len
 }
 
 /// Set a terminal option (`NULL` value restores the option's default).
