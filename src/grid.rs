@@ -259,6 +259,11 @@ impl PackedCell {
     }
 
     #[inline]
+    pub const fn with_semantic_content(self, v: u8) -> Self {
+        Self((self.0 & !Self::SEMANTIC_MASK) | (((v & 0x3) as u64) << Self::SEMANTIC_SHIFT))
+    }
+
+    #[inline]
     pub const fn has_text(self) -> bool {
         self.content_tag() <= 1 && self.cp() != 0
     }
@@ -1453,6 +1458,43 @@ fn resize_screen_pages(
     *pending_wrap = new_pw;
 }
 
+/// Cell semantic content markers matching `GhosttyCellSemanticContent`.
+pub const CELL_SEMANTIC_OUTPUT: u8 = 0;
+pub const CELL_SEMANTIC_INPUT: u8 = 1;
+pub const CELL_SEMANTIC_PROMPT: u8 = 2;
+
+/// Row semantic prompt markers matching `GhosttyRowSemanticPrompt`.
+pub const ROW_SEMANTIC_NONE: u8 = 0;
+pub const ROW_SEMANTIC_PROMPT: u8 = 1;
+pub const ROW_SEMANTIC_PROMPT_CONTINUATION: u8 = 2;
+
+/// Viewport scroll request (matches `GhosttyTerminalScrollViewport` / Ghostty `Terminal.ScrollViewport`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollViewport {
+    Top,
+    Bottom,
+    Delta(isize),
+    Row(usize),
+    DeltaPrompt(isize),
+}
+
+/// Scrollbar geometry (matches `GhosttyTerminalScrollbar` / Ghostty `PageList.Scrollbar`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Scrollbar {
+    pub total: usize,
+    pub offset: usize,
+    pub len: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ViewportState {
+    #[default]
+    Active,
+    Top,
+    /// Screen-absolute row offset `< scrollback_rows`.
+    Row(usize),
+}
+
 /// Active terminal screen buffer (matching `GhosttyTerminalScreen`).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1559,11 +1601,15 @@ impl KittyKeyboardStack {
 struct InactiveScreen {
     pages: VecDeque<Box<Page>>,
     total_rows: usize,
+    viewport: ViewportState,
     cursor_x: u16,
     cursor_y: u16,
     pending_wrap: bool,
     cursor_style: Style,
     cursor_protected: bool,
+    cursor_semantic_content: u8,
+    cursor_semantic_clear_eol: bool,
+    semantic_prompt_seen: bool,
     protected_mode: ProtectedMode,
     charset: CharsetState,
     saved_cursor: Option<SavedCursor>,
@@ -1585,11 +1631,15 @@ impl InactiveScreen {
         Box::new(Self {
             pages,
             total_rows: usize::from(rows),
+            viewport: ViewportState::Active,
             cursor_x: 0,
             cursor_y: 0,
             pending_wrap: false,
             cursor_style: Style::default(),
             cursor_protected: false,
+            cursor_semantic_content: CELL_SEMANTIC_OUTPUT,
+            cursor_semantic_clear_eol: false,
+            semantic_prompt_seen: false,
             protected_mode: ProtectedMode::Off,
             charset: CharsetState::new(),
             saved_cursor: None,
@@ -1615,12 +1665,16 @@ pub struct Terminal {
     inactive_screen: Option<Box<InactiveScreen>>,
     pages: VecDeque<Box<Page>>,
     total_rows: usize,
+    viewport: ViewportState,
     cursor_x: u16,
     cursor_y: u16,
     pending_wrap: bool,
     cursor_style: Style,
     cursor_shape: CursorStyle,
     cursor_protected: bool,
+    cursor_semantic_content: u8,
+    cursor_semantic_clear_eol: bool,
+    semantic_prompt_seen: bool,
     protected_mode: ProtectedMode,
     charset: CharsetState,
     saved_cursor: Option<SavedCursor>,
@@ -1663,12 +1717,16 @@ impl Terminal {
             inactive_screen: None,
             pages,
             total_rows: usize::from(rows),
+            viewport: ViewportState::Active,
             cursor_x: 0,
             cursor_y: 0,
             pending_wrap: false,
             cursor_style: Style::default(),
             cursor_shape: CursorStyle::Default,
             cursor_protected: false,
+            cursor_semantic_content: CELL_SEMANTIC_OUTPUT,
+            cursor_semantic_clear_eol: false,
+            semantic_prompt_seen: false,
             protected_mode: ProtectedMode::Off,
             charset: CharsetState::new(),
             saved_cursor: None,
@@ -1743,6 +1801,11 @@ impl Terminal {
         self.scrollback_max_bytes != Some(0) && self.scrollback_max_lines != Some(0)
     }
 
+    #[inline]
+    fn screen_allows_scrollback(&self) -> bool {
+        self.active_screen == ScreenId::Primary && self.primary_allows_scrollback()
+    }
+
     /// Prune oldest scrollback rows on the primary screen to respect configured byte/line/page caps.
     fn prune_primary_scrollback(&mut self) {
         let cols = usize::from(self.cols);
@@ -1750,10 +1813,11 @@ impl Terminal {
         let max_bytes = self.scrollback_max_bytes;
         let max_lines = self.scrollback_max_lines;
         let max_pages = self.max_scrollback_pages;
-        let (pages, total_rows) = if self.active_screen == ScreenId::Primary {
-            (&mut self.pages, &mut self.total_rows)
+        let allows_sb = self.primary_allows_scrollback();
+        let (pages, total_rows, viewport) = if self.active_screen == ScreenId::Primary {
+            (&mut self.pages, &mut self.total_rows, &mut self.viewport)
         } else if let Some(other) = self.inactive_screen.as_deref_mut() {
-            (&mut other.pages, &mut other.total_rows)
+            (&mut other.pages, &mut other.total_rows, &mut other.viewport)
         } else {
             return;
         };
@@ -1767,6 +1831,7 @@ impl Terminal {
             allowed_sb = allowed_sb.min(l);
         }
 
+        let mut total_dropped = 0usize;
         let current_sb = total_rows.saturating_sub(rows);
         if current_sb > allowed_sb {
             let mut to_drop = current_sb - allowed_sb;
@@ -1779,10 +1844,12 @@ impl Terminal {
                 if flen <= to_drop && page_count > 1 {
                     pages.pop_front();
                     *total_rows -= flen;
+                    total_dropped += flen;
                     to_drop -= flen;
                 } else {
                     front.drop_front_rows(to_drop);
                     *total_rows -= to_drop;
+                    total_dropped += to_drop;
                     let empty = front.rows_len() == 0;
                     if empty && page_count > 1 {
                         pages.pop_front();
@@ -1801,6 +1868,27 @@ impl Terminal {
                 }
                 pages.pop_front();
                 *total_rows -= front_rows;
+                total_dropped += front_rows;
+            }
+        }
+
+        if !allows_sb {
+            *viewport = ViewportState::Active;
+        } else if total_dropped > 0 {
+            let new_sb = total_rows.saturating_sub(rows);
+            if let ViewportState::Row(r) = *viewport {
+                if new_sb == 0 {
+                    *viewport = ViewportState::Active;
+                } else if r <= total_dropped {
+                    *viewport = ViewportState::Top;
+                } else {
+                    let shifted = r - total_dropped;
+                    if shifted >= new_sb {
+                        *viewport = ViewportState::Active;
+                    } else {
+                        *viewport = ViewportState::Row(shifted);
+                    }
+                }
             }
         }
     }
@@ -1917,11 +2005,24 @@ impl Terminal {
 
         core::mem::swap(&mut self.pages, &mut other.pages);
         core::mem::swap(&mut self.total_rows, &mut other.total_rows);
+        core::mem::swap(&mut self.viewport, &mut other.viewport);
         core::mem::swap(&mut self.cursor_x, &mut other.cursor_x);
         core::mem::swap(&mut self.cursor_y, &mut other.cursor_y);
         core::mem::swap(&mut self.pending_wrap, &mut other.pending_wrap);
         core::mem::swap(&mut self.cursor_style, &mut other.cursor_style);
         core::mem::swap(&mut self.cursor_protected, &mut other.cursor_protected);
+        core::mem::swap(
+            &mut self.cursor_semantic_content,
+            &mut other.cursor_semantic_content,
+        );
+        core::mem::swap(
+            &mut self.cursor_semantic_clear_eol,
+            &mut other.cursor_semantic_clear_eol,
+        );
+        core::mem::swap(
+            &mut self.semantic_prompt_seen,
+            &mut other.semantic_prompt_seen,
+        );
         core::mem::swap(&mut self.protected_mode, &mut other.protected_mode);
         core::mem::swap(&mut self.charset, &mut other.charset);
         core::mem::swap(&mut self.saved_cursor, &mut other.saved_cursor);
@@ -2099,6 +2200,26 @@ impl Terminal {
         for y in 0..new_rows {
             self.mark_active_dirty(y);
         }
+        // Clamp viewport state against new scrollback geometry.
+        let new_sb = self.scrollback_rows();
+        if !self.screen_allows_scrollback() || new_sb == 0 {
+            self.viewport = ViewportState::Active;
+        } else if let ViewportState::Row(r) = self.viewport
+            && r >= new_sb
+        {
+            self.viewport = ViewportState::Active;
+        }
+        let primary_allows_sb = self.primary_allows_scrollback();
+        if let Some(other) = self.inactive_screen.as_deref_mut() {
+            let other_sb = other.total_rows.saturating_sub(usize::from(new_rows));
+            if active_is_primary || !primary_allows_sb || other_sb == 0 {
+                other.viewport = ViewportState::Active;
+            } else if let ViewportState::Row(r) = other.viewport
+                && r >= other_sb
+            {
+                other.viewport = ViewportState::Active;
+            }
+        }
         self.prune_primary_scrollback();
         Ok(())
     }
@@ -2147,12 +2268,16 @@ impl Terminal {
         self.pages.clear();
         self.pages.push_back(page);
         self.total_rows = usize::from(self.rows);
+        self.viewport = ViewportState::Active;
         self.cursor_x = 0;
         self.cursor_y = 0;
         self.pending_wrap = false;
         self.cursor_style = Style::default();
         self.cursor_shape = CursorStyle::Default;
         self.cursor_protected = false;
+        self.cursor_semantic_content = CELL_SEMANTIC_OUTPUT;
+        self.cursor_semantic_clear_eol = false;
+        self.semantic_prompt_seen = false;
         self.protected_mode = ProtectedMode::Off;
         self.charset = CharsetState::new();
         self.saved_cursor = None;
@@ -2319,6 +2444,366 @@ impl Terminal {
         }
         let screen_y = self.scrollback_rows() + usize::from(active_y);
         self.resolve_screen_page(screen_y)
+    }
+
+    /// Return whether the viewport is pinned to the active area (`true` when not scrolled back).
+    #[inline]
+    pub fn viewport_active(&self) -> bool {
+        !self.screen_allows_scrollback() || self.viewport == ViewportState::Active
+    }
+
+    /// Screen-absolute row offset of the top of the current viewport.
+    #[inline]
+    pub fn viewport_row_offset(&self) -> usize {
+        if !self.screen_allows_scrollback() {
+            return 0;
+        }
+        match self.viewport {
+            ViewportState::Active => self.scrollback_rows(),
+            ViewportState::Top => 0,
+            ViewportState::Row(r) => r.min(self.scrollback_rows()),
+        }
+    }
+
+    /// Resolve a viewport row `0..self.rows` to `(&Page, page_local_y)`.
+    pub fn resolve_viewport_page(&self, viewport_y: u16) -> Option<(&Page, u16)> {
+        if viewport_y >= self.rows {
+            return None;
+        }
+        let screen_y = self.viewport_row_offset() + usize::from(viewport_y);
+        self.resolve_screen_page(screen_y)
+    }
+
+    /// Return current scrollbar geometry (matching Ghostty `PageList.scrollbar`).
+    #[inline]
+    pub fn scrollbar(&self) -> Scrollbar {
+        let len = usize::from(self.rows);
+        if !self.screen_allows_scrollback() {
+            return Scrollbar {
+                total: len,
+                offset: 0,
+                len,
+            };
+        }
+        Scrollbar {
+            total: self.total_rows,
+            offset: self.viewport_row_offset(),
+            len,
+        }
+    }
+
+    #[inline]
+    fn row_semantic_prompt_at_screen(&self, screen_y: usize) -> u8 {
+        let Some((pidx, ly)) = self.locate_screen_row(screen_y) else {
+            return ROW_SEMANTIC_NONE;
+        };
+        self.pages[pidx]
+            .row(ly)
+            .map_or(ROW_SEMANTIC_NONE, PackedRow::semantic_prompt)
+    }
+
+    /// Scroll the viewport (translated from Ghostty `PageList.scroll` & `scrollPrompt`).
+    pub fn scroll_viewport(&mut self, behavior: ScrollViewport) {
+        if !self.screen_allows_scrollback() {
+            self.viewport = ViewportState::Active;
+            return;
+        }
+        let sb = self.scrollback_rows();
+        match behavior {
+            ScrollViewport::Bottom => {
+                self.viewport = ViewportState::Active;
+            }
+            ScrollViewport::Top => {
+                self.viewport = ViewportState::Top;
+            }
+            ScrollViewport::Row(n) => {
+                if n == 0 {
+                    self.viewport = ViewportState::Top;
+                } else if n >= sb {
+                    self.viewport = ViewportState::Active;
+                } else {
+                    self.viewport = ViewportState::Row(n);
+                }
+            }
+            ScrollViewport::Delta(delta) => {
+                if delta == 0 {
+                    return;
+                }
+                let cur = self.viewport_row_offset();
+                if delta < 0 {
+                    let mag = delta.unsigned_abs();
+                    if mag >= cur {
+                        self.viewport = if sb == 0 {
+                            ViewportState::Active
+                        } else {
+                            ViewportState::Top
+                        };
+                    } else {
+                        let target = cur - mag;
+                        if target >= sb {
+                            self.viewport = ViewportState::Active;
+                        } else if target == 0 {
+                            self.viewport = ViewportState::Top;
+                        } else {
+                            self.viewport = ViewportState::Row(target);
+                        }
+                    }
+                } else {
+                    let mag = delta as usize;
+                    let target = cur.saturating_add(mag);
+                    if target >= sb {
+                        self.viewport = ViewportState::Active;
+                    } else {
+                        self.viewport = ViewportState::Row(target);
+                    }
+                }
+            }
+            ScrollViewport::DeltaPrompt(delta) => {
+                self.scroll_viewport_prompt(delta);
+            }
+        }
+    }
+
+    fn scroll_viewport_prompt(&mut self, delta: isize) {
+        if delta == 0 {
+            return;
+        }
+        let sb = self.scrollback_rows();
+        let total = self.total_rows;
+        let tl = self.viewport_row_offset();
+        let mut rem = delta.unsigned_abs();
+        let mut found: Option<usize> = None;
+
+        if delta < 0 {
+            let mut cur_opt = tl.checked_sub(1);
+            while rem > 0 {
+                let Some(mut y) = cur_opt else { break };
+                let mut hit: Option<usize> = None;
+                loop {
+                    match self.row_semantic_prompt_at_screen(y) {
+                        ROW_SEMANTIC_NONE => {}
+                        ROW_SEMANTIC_PROMPT => {
+                            cur_opt = y.checked_sub(1);
+                            hit = Some(y);
+                            break;
+                        }
+                        _ => {
+                            // Prompt continuation: walk up to find prompt start or non-prompt.
+                            let mut end = y;
+                            let mut resolved = None;
+                            while let Some(prior) = end.checked_sub(1) {
+                                match self.row_semantic_prompt_at_screen(prior) {
+                                    ROW_SEMANTIC_NONE => {
+                                        cur_opt = Some(prior);
+                                        resolved = Some(end);
+                                        break;
+                                    }
+                                    ROW_SEMANTIC_PROMPT => {
+                                        cur_opt = prior.checked_sub(1);
+                                        resolved = Some(prior);
+                                        break;
+                                    }
+                                    _ => {
+                                        end = prior;
+                                    }
+                                }
+                            }
+                            if let Some(r) = resolved {
+                                hit = Some(r);
+                            } else {
+                                cur_opt = None;
+                                hit = Some(y);
+                            }
+                            break;
+                        }
+                    }
+                    let Some(prev) = y.checked_sub(1) else {
+                        cur_opt = None;
+                        break;
+                    };
+                    y = prev;
+                }
+                let Some(p) = hit else { break };
+                found = Some(p);
+                rem -= 1;
+            }
+        } else {
+            if tl + 1 >= total {
+                return;
+            }
+            let mut adjusted = tl + 1;
+            if self.row_semantic_prompt_at_screen(tl) != ROW_SEMANTIC_NONE {
+                while self.row_semantic_prompt_at_screen(adjusted)
+                    == ROW_SEMANTIC_PROMPT_CONTINUATION
+                {
+                    if adjusted + 1 < total {
+                        adjusted += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            let mut cur_opt = Some(adjusted);
+            while rem > 0 {
+                let Some(mut y) = cur_opt else { break };
+                let mut hit: Option<usize> = None;
+                while y < total {
+                    match self.row_semantic_prompt_at_screen(y) {
+                        ROW_SEMANTIC_NONE => {
+                            y += 1;
+                        }
+                        _ => {
+                            let mut next = y + 1;
+                            while next < total
+                                && self.row_semantic_prompt_at_screen(next)
+                                    == ROW_SEMANTIC_PROMPT_CONTINUATION
+                            {
+                                next += 1;
+                            }
+                            cur_opt = if next < total { Some(next) } else { None };
+                            hit = Some(y);
+                            break;
+                        }
+                    }
+                }
+                if hit.is_none() {
+                    break;
+                }
+                found = hit;
+                rem -= 1;
+            }
+        }
+
+        if let Some(p) = found {
+            if p >= sb {
+                self.viewport = ViewportState::Active;
+            } else {
+                self.viewport = ViewportState::Row(p);
+            }
+        }
+    }
+
+    /// Return whether the cursor is currently at a shell prompt (OSC 133),
+    /// matching Ghostty `Terminal.cursorIsAtPrompt`.
+    pub fn cursor_is_at_prompt(&self) -> bool {
+        if self.active_screen == ScreenId::Alternate {
+            return false;
+        }
+        let (pidx, ly) = self.locate_active_row(self.cursor_y);
+        if self.pages[pidx]
+            .row(ly)
+            .is_some_and(|r| r.semantic_prompt() != ROW_SEMANTIC_NONE)
+        {
+            return true;
+        }
+        self.cursor_semantic_content != CELL_SEMANTIC_OUTPUT
+    }
+
+    fn semantic_prompt_fresh_line(&mut self) {
+        let left_margin = if self.cursor_x < self.scrolling_region.left {
+            0
+        } else {
+            self.scrolling_region.left
+        };
+        if self.cursor_x == left_margin {
+            return;
+        }
+        self.carriage_return();
+        self.index();
+    }
+
+    fn cursor_set_semantic_prompt(&mut self, kind: u8) {
+        self.semantic_prompt_seen = true;
+        self.cursor_semantic_content = CELL_SEMANTIC_PROMPT;
+        self.cursor_semantic_clear_eol = false;
+        let row_marker = match kind {
+            b'c' | b's' => ROW_SEMANTIC_PROMPT_CONTINUATION,
+            _ => ROW_SEMANTIC_PROMPT,
+        };
+        let (pidx, ly) = self.locate_active_row(self.cursor_y);
+        self.pages[pidx]
+            .row_mut(ly)
+            .expect("row")
+            .set_semantic_prompt(row_marker);
+    }
+
+    fn parse_semantic_prompt_kind(opts: &[u8]) -> u8 {
+        for part in opts.split(|&b| b == b';') {
+            if let Some(val) = part.strip_prefix(b"k=")
+                && val.len() == 1
+                && matches!(val[0], b'i' | b'r' | b'c' | b's')
+            {
+                return val[0];
+            }
+        }
+        b'i'
+    }
+
+    /// Apply an OSC 133 semantic prompt command payload (translated from Ghostty
+    /// `Terminal.semanticPrompt`, `Terminal.zig:2788-2914`).
+    fn semantic_prompt(&mut self, payload: &[u8]) {
+        if payload.is_empty() {
+            return;
+        }
+        if payload.len() > 1 && payload[1] != b';' {
+            return;
+        }
+        let opts = if payload.len() > 2 {
+            &payload[2..]
+        } else {
+            b""
+        };
+        match payload[0] {
+            b'L' => self.semantic_prompt_fresh_line(),
+            b'A' | b'N' => {
+                self.semantic_prompt_fresh_line();
+                if self.cursor_x == 0 {
+                    let (pidx, ly) = self.locate_active_row(self.cursor_y);
+                    let is_cont = self.pages[pidx]
+                        .row(ly)
+                        .is_some_and(PackedRow::wrap_continuation);
+                    if is_cont {
+                        self.row_clear_wrap_continuation(self.cursor_y);
+                        let cur_screen = self.scrollback_rows() + usize::from(self.cursor_y);
+                        if let Some(prev) = cur_screen.checked_sub(1) {
+                            self.row_clear_wrap_screen(prev);
+                        }
+                    }
+                }
+                let kind = Self::parse_semantic_prompt_kind(opts);
+                self.cursor_set_semantic_prompt(kind);
+            }
+            b'P' => {
+                let kind = Self::parse_semantic_prompt_kind(opts);
+                self.cursor_set_semantic_prompt(kind);
+            }
+            b'B' => {
+                self.semantic_prompt_seen = true;
+                self.cursor_semantic_content = CELL_SEMANTIC_INPUT;
+                self.cursor_semantic_clear_eol = false;
+            }
+            b'I' => {
+                self.semantic_prompt_seen = true;
+                self.cursor_semantic_content = CELL_SEMANTIC_INPUT;
+                self.cursor_semantic_clear_eol = true;
+            }
+            b'C' => {
+                self.cursor_semantic_content = CELL_SEMANTIC_OUTPUT;
+                self.cursor_semantic_clear_eol = false;
+                if self.cursor_x == 0 {
+                    let (pidx, ly) = self.locate_active_row(self.cursor_y);
+                    let row = self.pages[pidx].row_mut(ly).expect("row");
+                    if row.semantic_prompt() != ROW_SEMANTIC_NONE {
+                        row.set_semantic_prompt(ROW_SEMANTIC_NONE);
+                    }
+                }
+            }
+            b'D' => {
+                self.cursor_semantic_content = CELL_SEMANTIC_OUTPUT;
+                self.cursor_semantic_clear_eol = false;
+            }
+            _ => {}
+        }
     }
 
     /// Convert a `Page` address and `page_local_y` back into a screen-absolute row index.
@@ -3180,9 +3665,7 @@ impl Terminal {
             if self.cursor_y + 1 < self.rows {
                 self.cursor_y += 1;
             }
-            return;
-        }
-        if self.cursor_y == region.bottom
+        } else if self.cursor_y == region.bottom
             && self.cursor_x >= region.left
             && self.cursor_x <= region.right
         {
@@ -3202,10 +3685,21 @@ impl Terminal {
             } else {
                 self.scroll_region_up_one_in_place(region.top, region.bottom);
             }
-            return;
-        }
-        if self.cursor_y < region.bottom {
+        } else if self.cursor_y < region.bottom {
             self.cursor_y += 1;
+        }
+
+        if self.cursor_semantic_content != CELL_SEMANTIC_OUTPUT {
+            if self.cursor_semantic_clear_eol {
+                self.cursor_semantic_content = CELL_SEMANTIC_OUTPUT;
+                self.cursor_semantic_clear_eol = false;
+            } else {
+                let (pidx, ly) = self.locate_active_row(self.cursor_y);
+                self.pages[pidx]
+                    .row_mut(ly)
+                    .expect("row")
+                    .set_semantic_prompt(ROW_SEMANTIC_PROMPT_CONTINUATION);
+            }
         }
     }
 
@@ -3483,7 +3977,8 @@ impl Terminal {
                 let cells = self.pages[pidx].row_cells_mut(ly);
                 let clear_prev = Self::fixup_wide_overwrite(cells, x, CellWide::Narrow, blank);
                 cells[x] = PackedCell::codepoint(0, style_id, CellWide::Narrow)
-                    .with_protected(self.cursor_protected);
+                    .with_protected(self.cursor_protected)
+                    .with_semantic_content(self.cursor_semantic_content);
                 let row = self.pages[pidx].row_mut(ly).expect("row");
                 if style_id != 0 || blank != PackedCell::EMPTY {
                     row.set_styled(true);
@@ -3551,8 +4046,11 @@ impl Terminal {
             let clear_prev_1 =
                 Self::fixup_wide_overwrite(cells, x + 1, CellWide::SpacerTail, blank);
             cells[x] = PackedCell::codepoint(mapped_cp, style_id, CellWide::Wide)
-                .with_protected(self.cursor_protected);
-            cells[x + 1] = PackedCell::spacer_tail(style_id).with_protected(self.cursor_protected);
+                .with_protected(self.cursor_protected)
+                .with_semantic_content(self.cursor_semantic_content);
+            cells[x + 1] = PackedCell::spacer_tail(style_id)
+                .with_protected(self.cursor_protected)
+                .with_semantic_content(self.cursor_semantic_content);
             if link_id != 0 {
                 self.pages[pidx].set_cell_hyperlink(self.cursor_x, ly, link_id);
                 self.pages[pidx].set_cell_hyperlink(self.cursor_x + 1, ly, link_id);
@@ -3577,7 +4075,8 @@ impl Terminal {
             let cells = self.pages[pidx].row_cells_mut(ly);
             let clear_prev = Self::fixup_wide_overwrite(cells, x, CellWide::Narrow, blank);
             cells[x] = PackedCell::codepoint(mapped_cp, style_id, CellWide::Narrow)
-                .with_protected(self.cursor_protected);
+                .with_protected(self.cursor_protected)
+                .with_semantic_content(self.cursor_semantic_content);
             if link_id != 0 {
                 self.pages[pidx].set_cell_hyperlink(self.cursor_x, ly, link_id);
             }
@@ -3785,6 +4284,7 @@ impl Terminal {
                 self.pages.clear();
                 self.pages.push_back(fresh);
                 self.total_rows = usize::from(self.rows);
+                self.viewport = ViewportState::Active;
             }
             _ => {}
         }
@@ -3974,7 +4474,8 @@ impl Terminal {
             PackedCell::PROTECTED_BIT
         } else {
             0
-        };
+        } | ((u64::from(self.cursor_semantic_content & 0x3))
+            << PackedCell::SEMANTIC_SHIFT);
 
         while offset < bytes.len() {
             if self.pending_wrap {
@@ -4513,6 +5014,7 @@ impl ActionHandler for Terminal {
             Action::EndHyperlink => {
                 self.active_hyperlink = None;
             }
+            Action::SemanticPrompt(payload) => self.semantic_prompt(payload),
             _ => {}
         }
     }

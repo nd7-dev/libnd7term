@@ -1145,14 +1145,6 @@ pub unsafe extern "C" fn ghostty_terminal_paste(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_terminal_scroll_viewport(
-    _terminal: GhosttyTerminal,
-    _behavior: GhosttyTerminalScrollViewport,
-) -> GhosttyResult {
-    GHOSTTY_UNSUPPORTED
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ghostty_terminal_select_all(
     _terminal: GhosttyTerminal,
     _out_selection: *mut GhosttySelection,

@@ -11,7 +11,7 @@ use core::ptr;
 use nd7term::action::{Mode, ResizeWindow};
 use nd7term::grid::{
     ColorScheme, Config, DEFAULT_MAX_SCROLLBACK_BYTES, DeviceAttributes, Effects, Page, ScreenId,
-    Style, StyleColor, Terminal,
+    ScrollViewport, Style, StyleColor, Terminal,
 };
 use nd7term::modes::{ModeTag, default_configurable};
 use nd7term::size_report::{self, Size as SizeReportSize, Style as SizeReportStyle};
@@ -355,6 +355,41 @@ pub unsafe extern "C" fn ghostty_terminal_resize(
     }
 }
 
+/// Scroll the terminal's viewport (top, bottom, delta, absolute row, or delta prompt).
+///
+/// # Safety
+/// `terminal` must be a live handle from `ghostty_terminal_new` (or NULL).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_terminal_scroll_viewport(
+    terminal: GhosttyTerminal,
+    behavior: GhosttyTerminalScrollViewport,
+) -> GhosttyResult {
+    let scroll = match behavior.tag {
+        GHOSTTY_TERMINAL_SCROLL_VIEWPORT_TOP => ScrollViewport::Top,
+        GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM => ScrollViewport::Bottom,
+        GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA => {
+            // SAFETY: Tag is `DELTA`, so `value.delta` is active.
+            ScrollViewport::Delta(unsafe { behavior.value.delta })
+        }
+        GHOSTTY_TERMINAL_SCROLL_VIEWPORT_ROW => {
+            // SAFETY: Tag is `ROW`, so `value.row` is active.
+            ScrollViewport::Row(unsafe { behavior.value.row })
+        }
+        GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA_PROMPT => {
+            // SAFETY: Tag is `DELTA_PROMPT`, so `value.delta_prompt` is active.
+            ScrollViewport::DeltaPrompt(unsafe { behavior.value.delta_prompt })
+        }
+        _ => return GHOSTTY_INVALID_VALUE,
+    };
+    if terminal.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    // SAFETY: Caller guarantees `terminal` is a live `TerminalHandle`.
+    let handle = unsafe { &mut *terminal.cast::<TerminalHandle>() };
+    handle.term.scroll_viewport(scroll);
+    GHOSTTY_SUCCESS
+}
+
 /// Reset the terminal to its initial state (matching `RIS` / `ghostty_terminal_reset`).
 ///
 /// # Safety
@@ -430,6 +465,20 @@ pub unsafe extern "C" fn ghostty_terminal_get(
             GHOSTTY_TERMINAL_DATA_TOTAL_ROWS => *out.cast::<usize>() = term.total_rows(),
             GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS => {
                 *out.cast::<usize>() = term.scrollback_rows();
+            }
+            GHOSTTY_TERMINAL_DATA_SCROLLBAR => {
+                let sb = term.scrollbar();
+                *out.cast::<GhosttyTerminalScrollbar>() = GhosttyTerminalScrollbar {
+                    total: sb.total as u64,
+                    offset: sb.offset as u64,
+                    len: sb.len as u64,
+                };
+            }
+            GHOSTTY_TERMINAL_DATA_VIEWPORT_ACTIVE => {
+                *out.cast::<bool>() = term.viewport_active();
+            }
+            GHOSTTY_TERMINAL_DATA_CURSOR_AT_PROMPT => {
+                *out.cast::<bool>() = term.cursor_is_at_prompt();
             }
             GHOSTTY_TERMINAL_DATA_WIDTH_PX => *out.cast::<u32>() = term.width_px(),
             GHOSTTY_TERMINAL_DATA_HEIGHT_PX => *out.cast::<u32>() = term.height_px(),
@@ -576,11 +625,17 @@ pub unsafe extern "C" fn ghostty_terminal_grid_ref(
     }
 
     let resolved = match point.tag {
-        GHOSTTY_POINT_TAG_ACTIVE | GHOSTTY_POINT_TAG_VIEWPORT => {
+        GHOSTTY_POINT_TAG_ACTIVE => {
             if coord.y >= u32::from(term.rows()) {
                 return GHOSTTY_INVALID_VALUE;
             }
             term.resolve_active_page(coord.y as u16)
+        }
+        GHOSTTY_POINT_TAG_VIEWPORT => {
+            if coord.y >= u32::from(term.rows()) {
+                return GHOSTTY_INVALID_VALUE;
+            }
+            term.resolve_viewport_page(coord.y as u16)
         }
         GHOSTTY_POINT_TAG_SCREEN => term.resolve_screen_page(coord.y as usize),
         GHOSTTY_POINT_TAG_HISTORY => {
@@ -638,11 +693,18 @@ pub unsafe extern "C" fn ghostty_terminal_point_from_grid_ref(
     let scrollback = term.scrollback_rows();
 
     let y = match tag {
-        GHOSTTY_POINT_TAG_ACTIVE | GHOSTTY_POINT_TAG_VIEWPORT => {
+        GHOSTTY_POINT_TAG_ACTIVE => {
             if screen_y < scrollback {
                 return GHOSTTY_NO_VALUE;
             }
             (screen_y - scrollback) as u32
+        }
+        GHOSTTY_POINT_TAG_VIEWPORT => {
+            let vp_off = term.viewport_row_offset();
+            if screen_y < vp_off {
+                return GHOSTTY_NO_VALUE;
+            }
+            (screen_y - vp_off) as u32
         }
         GHOSTTY_POINT_TAG_SCREEN => screen_y as u32,
         GHOSTTY_POINT_TAG_HISTORY => {

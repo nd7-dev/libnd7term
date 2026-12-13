@@ -203,7 +203,6 @@ c_abi::terminal::continuation_runtime_reconfiguration_recovers_safely
 c_abi::terminal::get_color_default_returns_no_value_when_unset
 c_abi::terminal::get_color_default_vs_effective_with_override
 c_abi::terminal::get_color_palette_default_vs_current
-c_abi::terminal::get_cursor_at_prompt
 c_abi::terminal::get_memory_usage
 c_abi::terminal::get_memory_usage_size_rule
 c_abi::terminal::get_mouse_shape
@@ -212,14 +211,6 @@ c_abi::terminal::get_title_set_via_vt_write
 c_abi::terminal::get_vt_processing_error
 c_abi::terminal::kitty_clipboard_write_via_c_effects
 c_abi::terminal::pwd_changed_without_callback_is_silent
-c_abi::terminal::scroll_viewport
-c_abi::terminal::scroll_viewport_delta_prompt
-c_abi::terminal::scroll_viewport_delta_prompt_continuation
-c_abi::terminal::scroll_viewport_delta_prompt_final_continuation_snaps_to_active
-c_abi::terminal::scroll_viewport_delta_prompt_no_markers_and_alternate_screen
-c_abi::terminal::scroll_viewport_invalid_arguments
-c_abi::terminal::scroll_viewport_row
-c_abi::terminal::scroll_viewport_row_alt_screen
 c_abi::terminal::selection_adjust_mutates_snapshot_end
 c_abi::terminal::selection_contains
 c_abi::terminal::selection_derivation_helpers
