@@ -2003,16 +2003,30 @@ impl Terminal {
     fn fast_width_and_gb(cp: u32) -> (u8, GraphemeBreak) {
         if cp < 0x80 {
             (1, GraphemeBreak::Other)
-        } else if (0x3400..=0x9FFF).contains(&cp)
-            || (0x309B..=0x30FF).contains(&cp)
-            || (0x3041..=0x3096).contains(&cp)
-            || (0x3000..=0x3029).contains(&cp)
+        } else if cp <= 0x9FFF
+            && ((0x3400..=0x9FFF).contains(&cp)
+                || (0x309B..=0x30FF).contains(&cp)
+                || (0x3041..=0x3096).contains(&cp)
+                || (0x3000..=0x3029).contains(&cp))
         {
             (2, GraphemeBreak::Other)
         } else {
             let props = unicode_properties(cp);
             (props.width(), props.grapheme_break())
         }
+    }
+
+    /// Fast O(1) proof that `grapheme_break(prev_gb, next_gb, DEFAULT)` is guaranteed `true`
+    /// without touching `GRAPHEME_BREAK_TABLE`.
+    #[inline(always)]
+    const fn fast_always_breaks(prev_gb: GraphemeBreak, next_gb: GraphemeBreak) -> bool {
+        matches!(
+            (prev_gb, next_gb),
+            (
+                _,
+                GraphemeBreak::Other | GraphemeBreak::ExtendedPictographic
+            ) if !matches!(prev_gb, GraphemeBreak::Prepend | GraphemeBreak::Zwj)
+        )
     }
 
     /// Single-pass UTF-8 run fast path: validates, decodes, classifies width/grapheme-break,
@@ -2194,7 +2208,10 @@ impl Terminal {
                 // CJK/Hiragana/Katakana/Punctuation (`0xE3..=0xE9` -> U+3000..=U+3029,
                 // U+3041..=U+3096, U+309B..=U+30FF, U+3400..=U+9FFF; 100% uniform
                 // width=2, GraphemeBreak=Other; breaks after any non-Prepend previous char).
-                if prev_gb != GraphemeBreak::Prepend {
+                if prev_gb != GraphemeBreak::Prepend
+                    && pos + 3 <= bytes.len()
+                    && bytes[pos].wrapping_sub(0xE3) <= 6
+                {
                     let max_chars = ((cols_len - x) / 2).min((bytes.len() - pos) / 3);
                     if max_chars > 0 {
                         if x >= prev_dirty {
@@ -2319,7 +2336,7 @@ impl Terminal {
                     || (nw == 2 && x + 2 > cols_len)
                     || (ncp > 0xFF
                         && grapheme_cluster
-                        && !(ngb == GraphemeBreak::Other && prev_gb != GraphemeBreak::Prepend)
+                        && !Self::fast_always_breaks(prev_gb, ngb)
                         && {
                             let mut st = BreakState::DEFAULT;
                             !grapheme_break(prev_gb, ngb, &mut st)
@@ -2339,6 +2356,210 @@ impl Terminal {
             self.pending_wrap = pwrap;
             self.previous_char = char::from_u32(cur_cp);
             self.finish_written_row(pidx, ly, style_id, blank, clear_prev_row);
+        }
+
+        if pos + 2 < bytes.len()
+            && bytes[pos] == b'\r'
+            && bytes[pos + 1] == b'\n'
+            && bytes[pos + 2] >= 0x80
+            && self.cursor_y + 1 == self.rows
+            && self.scrolling_region.top == 0
+            && self.scrolling_region.bottom + 1 == self.rows
+            && self.scrolling_region.left == 0
+            && self.scrolling_region.right + 1 == self.cols
+            && self.active_screen == ScreenId::Primary
+            && self.cached_allowed_sb > 0
+            && self.cursor_style.is_default()
+            && !self.cursor_protected
+            && self.cursor_semantic_content == CELL_SEMANTIC_OUTPUT
+            && !self.modes.get(Mode::Linefeed)
+            && !self.modes.get(Mode::Origin)
+        {
+            pos += self.print_utf8_lines_tail(&bytes[pos..], grapheme_cluster);
+        }
+
+        pos
+    }
+
+    /// Batch consecutive `\r\n`-separated UTF-8 lines directly into the tail page,
+    /// avoiding per-line `Stream::feed` / `scroll_up_one` / `bzero` round-trips.
+    fn print_utf8_lines_tail(&mut self, bytes: &[u8], grapheme_cluster: bool) -> usize {
+        let cols = usize::from(self.cols);
+        let wide_bits = ((CellWide::Wide as u8) as u64) << 42;
+        let spacer_tail = PackedCell::spacer_tail(0);
+        let mut pos = 0usize;
+
+        while pos + 2 < bytes.len()
+            && bytes[pos] == b'\r'
+            && bytes[pos + 1] == b'\n'
+            && bytes[pos + 2] >= 0x80
+        {
+            if self.pages.back().is_none_or(|p| !p.has_capacity()) {
+                self.push_new_page_for_scroll();
+            }
+            let page_budget = self.pages.back().map_or(0, |p| p.remaining_capacity());
+            let sb_budget =
+                if self.scrollback_max_bytes.is_some() || self.scrollback_max_lines.is_some() {
+                    let cap_total = self
+                        .cached_allowed_sb
+                        .saturating_add(usize::from(self.rows));
+                    cap_total.saturating_sub(self.total_rows)
+                } else if self.pages.len() > self.max_scrollback_pages + 1 {
+                    0
+                } else {
+                    page_budget
+                };
+            let batch_limit = page_budget.min(sb_budget);
+            if batch_limit == 0 {
+                pos += 2;
+                self.cursor_x = 0;
+                self.pending_wrap = false;
+                self.scroll_up_one();
+                break;
+            }
+
+            let tail = self.pages.back_mut().expect("tail page exists");
+            let mut rows_pushed = 0usize;
+            let mut last_cp = 0u32;
+            let mut new_cx = 0u16;
+            let mut new_pw = false;
+            let mut stop_outer = false;
+
+            while rows_pushed < batch_limit
+                && pos + 2 < bytes.len()
+                && bytes[pos] == b'\r'
+                && bytes[pos + 1] == b'\n'
+                && bytes[pos + 2] >= 0x80
+            {
+                let (cells, slot_dirty) = tail.push_row_for_overwrite();
+                let prev_dirty = usize::from(*slot_dirty);
+                let mut x = 0usize;
+                let mut prev_gb = GraphemeBreak::Other;
+                let mut line_pos = pos + 2;
+                let mut line_last_cp = 0u32;
+                let mut hit_special = false;
+
+                loop {
+                    if prev_gb != GraphemeBreak::Prepend
+                        && line_pos + 3 <= bytes.len()
+                        && bytes[line_pos].wrapping_sub(0xE3) <= 6
+                    {
+                        let max_chars = ((cols - x) / 2).min((bytes.len() - line_pos) / 3);
+                        if max_chars > 0 {
+                            let src = &bytes[line_pos..line_pos + max_chars * 3];
+                            let dst = &mut cells[x..x + max_chars * 2];
+                            let mut consumed = 0usize;
+                            for (chunk, pair) in src.chunks_exact(3).zip(dst.chunks_exact_mut(2)) {
+                                let b0 = chunk[0];
+                                let b1 = chunk[1];
+                                let b2 = chunk[2];
+                                let bad_lead = b0.wrapping_sub(0xE3) > 6;
+                                let bad_cont = (((b1 & 0xC0) ^ 0x80) | ((b2 & 0xC0) ^ 0x80)) != 0;
+                                if bad_lead | bad_cont {
+                                    break;
+                                }
+                                let cp = ((u32::from(b0 & 0x0F)) << 12)
+                                    | ((u32::from(b1 & 0x3F)) << 6)
+                                    | u32::from(b2 & 0x3F);
+                                let ok = (cp >= 0x3400)
+                                    | ((cp <= 0x30FF)
+                                        & (cp.wrapping_sub(0x302A) > (0x3040 - 0x302A))
+                                        & (cp.wrapping_sub(0x3097) > (0x309A - 0x3097)));
+                                if !ok {
+                                    break;
+                                }
+                                line_last_cp = cp;
+                                pair[0] = PackedCell(((cp as u64) << 2) | wide_bits);
+                                pair[1] = spacer_tail;
+                                consumed += 1;
+                            }
+                            if consumed > 0 {
+                                line_pos += consumed * 3;
+                                x += consumed * 2;
+                                prev_gb = GraphemeBreak::Other;
+                                if x >= cols {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    let Some((ncp, next_pos)) = Self::decode_next_utf8(bytes, line_pos) else {
+                        break;
+                    };
+                    if (0x80..=0x9F).contains(&ncp) {
+                        line_pos = next_pos;
+                        continue;
+                    }
+                    let (nw, ngb) = Self::fast_width_and_gb(ncp);
+                    if nw == 0
+                        || x + usize::from(nw) > cols
+                        || (ncp > 0xFF
+                            && grapheme_cluster
+                            && x > 0
+                            && !Self::fast_always_breaks(prev_gb, ngb)
+                            && {
+                                let mut st = BreakState::DEFAULT;
+                                !grapheme_break(prev_gb, ngb, &mut st)
+                            })
+                    {
+                        hit_special = true;
+                        break;
+                    }
+                    line_pos = next_pos;
+                    line_last_cp = ncp;
+                    if nw == 2 {
+                        cells[x] = PackedCell(((ncp as u64) << 2) | wide_bits);
+                        cells[x + 1] = spacer_tail;
+                        x += 2;
+                    } else {
+                        cells[x] = PackedCell((ncp as u64) << 2);
+                        x += 1;
+                    }
+                    prev_gb = ngb;
+                    if x >= cols {
+                        break;
+                    }
+                }
+
+                if prev_dirty > x {
+                    cells[x..prev_dirty].fill(PackedCell::EMPTY);
+                }
+                *slot_dirty = x as u16;
+                rows_pushed += 1;
+                pos = line_pos;
+                if line_last_cp != 0 {
+                    last_cp = line_last_cp;
+                }
+                if x >= cols {
+                    new_cx = (cols - 1) as u16;
+                    new_pw = true;
+                    stop_outer = true;
+                    break;
+                } else {
+                    new_cx = x as u16;
+                    new_pw = false;
+                }
+                if hit_special {
+                    stop_outer = true;
+                    break;
+                }
+            }
+
+            if rows_pushed > 0 {
+                self.total_rows += rows_pushed;
+                self.compression_activity =
+                    self.compression_activity.wrapping_add(rows_pushed as u64);
+                self.cursor_x = new_cx;
+                self.pending_wrap = new_pw;
+                if last_cp != 0 {
+                    self.previous_char = char::from_u32(last_cp);
+                }
+                self.mark_all_active_dirty();
+            }
+            if stop_outer {
+                break;
+            }
         }
 
         pos
