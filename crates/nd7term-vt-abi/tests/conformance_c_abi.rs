@@ -18,6 +18,8 @@ mod foundation;
 mod input_color_sys;
 #[path = "conformance_c_abi/post_t6.rs"]
 mod post_t6;
+#[path = "conformance_c_abi/terminal_c.rs"]
+mod terminal_c;
 #[path = "conformance_c_abi/vt_api.rs"]
 mod vt_api;
 
@@ -34,6 +36,7 @@ fn c_abi_conformance_ratchet() {
     cases.extend(vt_api::cases());
     cases.extend(input_color_sys::cases());
     cases.extend(post_t6::cases());
+    cases.extend(terminal_c::cases());
 
     ratchet::run_suite("c_abi::", &expected, &cases);
 }
