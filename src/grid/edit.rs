@@ -30,21 +30,27 @@ impl Terminal {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn push_new_page_for_scroll(&mut self) {
+        let cap = PAGE_ROWS.max(self.rows);
+        let serial = self.alloc_page_serial();
+        let page = match self.spare_page.take() {
+            Some(mut spare) if spare.cols() == self.cols && spare.rows_cap() == cap => {
+                spare.reset_for_reuse(serial);
+                spare
+            }
+            _ => Page::with_serial(self.cols, cap, serial),
+        };
+        self.pages.push_back(page);
+    }
+
     /// Append one blank row to the bottom of the terminal, scrolling the active area up by 1
     /// and pruning oldest scrollback pages if `max_scrollback_pages` is exceeded.
+    #[inline]
     pub(super) fn scroll_up_one(&mut self) {
-        let needs_new_page = self.pages.back().is_none_or(|p| !p.has_capacity());
-        if needs_new_page {
-            let cap = PAGE_ROWS.max(self.rows);
-            let serial = self.alloc_page_serial();
-            let page = match self.spare_page.take() {
-                Some(mut spare) if spare.cols() == self.cols && spare.rows_cap() == cap => {
-                    spare.reset_for_reuse(serial);
-                    spare
-                }
-                _ => Page::with_serial(self.cols, cap, serial),
-            };
-            self.pages.push_back(page);
+        if self.pages.back().is_none_or(|p| !p.has_capacity()) {
+            self.push_new_page_for_scroll();
         }
         let blank = self.blank_cell();
         let tail = self.pages.back_mut().expect("tail page exists");
@@ -862,8 +868,26 @@ impl Terminal {
     }
 
     /// `IND`: move cursor down one line within the scrolling region, scrolling if at bottom margin.
+    #[inline(always)]
     pub(super) fn index(&mut self) {
         self.pending_wrap = false;
+        let region = self.scrolling_region;
+        if self.cursor_y == region.bottom
+            && region.top == 0
+            && region.bottom + 1 == self.rows
+            && region.left == 0
+            && region.right + 1 == self.cols
+            && self.active_screen == ScreenId::Primary
+            && self.cached_allowed_sb > 0
+            && self.cursor_semantic_content == CELL_SEMANTIC_OUTPUT
+        {
+            self.scroll_up_one();
+            return;
+        }
+        self.index_slow();
+    }
+
+    fn index_slow(&mut self) {
         let region = self.scrolling_region;
         if self.cursor_y < region.top || self.cursor_y > region.bottom {
             if self.cursor_y + 1 < self.rows {
@@ -2118,109 +2142,113 @@ impl Terminal {
                     }
                 }
 
-                // Tight 3-byte uniform wide-character loop for CJK/Hiragana/Katakana/Punctuation
-                // (`0xE3..=0xE9` -> U+3000..=U+3029, U+3041..=U+3096, U+309B..=U+30FF, U+3400..=U+9FFF;
-                // verified 100% uniform width=2, GraphemeBreak=Other with no LUT or grapheme check).
-                if prev_gb == GraphemeBreak::Other {
-                    if x >= prev_dirty {
-                        while x + 2 <= cols_len && pos + 3 <= bytes.len() {
-                            let b0 = bytes[pos];
-                            if !(0xE3..=0xE9).contains(&b0) {
-                                break;
-                            }
-                            let b1 = bytes[pos + 1];
-                            let b2 = bytes[pos + 2];
-                            if (((b1 & 0xC0) ^ 0x80) | ((b2 & 0xC0) ^ 0x80)) != 0 {
-                                break;
-                            }
-                            let cp = ((u32::from(b0 & 0x0F)) << 12)
-                                | ((u32::from(b1 & 0x3F)) << 6)
-                                | u32::from(b2 & 0x3F);
-                            if b0 == 0xE3 {
-                                let lo = cp & 0x0FFF;
-                                if lo < 0x400
-                                    && (lo > 0x0FF
-                                        || (0x02A..=0x040).contains(&lo)
-                                        || (0x097..=0x09A).contains(&lo))
-                                {
+                // Tight bounds-check-free 3-byte uniform wide-character loop for
+                // CJK/Hiragana/Katakana/Punctuation (`0xE3..=0xE9` -> U+3000..=U+3029,
+                // U+3041..=U+3096, U+309B..=U+30FF, U+3400..=U+9FFF; 100% uniform
+                // width=2, GraphemeBreak=Other; breaks after any non-Prepend previous char).
+                if prev_gb != GraphemeBreak::Prepend {
+                    let max_chars = ((cols_len - x) / 2).min((bytes.len() - pos) / 3);
+                    if max_chars > 0 {
+                        if x >= prev_dirty {
+                            let src = &bytes[pos..pos + max_chars * 3];
+                            let dst = &mut cells[x..x + max_chars * 2];
+                            let mut consumed = 0usize;
+                            for (chunk, pair) in src.chunks_exact(3).zip(dst.chunks_exact_mut(2)) {
+                                let b0 = chunk[0];
+                                let b1 = chunk[1];
+                                let b2 = chunk[2];
+                                let bad_lead = b0.wrapping_sub(0xE3) > 6;
+                                let bad_cont = (((b1 & 0xC0) ^ 0x80) | ((b2 & 0xC0) ^ 0x80)) != 0;
+                                if bad_lead | bad_cont {
                                     break;
                                 }
-                            }
-                            pos += 3;
-                            cur_cp = cp;
-                            let pair = &mut cells[x..x + 2];
-                            pair[0] = PackedCell(((cp as u64) << 2) | wide_bits);
-                            pair[1] = spacer_tail;
-                            x += 2;
-                            if x >= cols_len {
-                                x = cols_len - 1;
-                                pwrap = true;
-                                dirty_end = cols_len;
-                                break;
-                            }
-                        }
-                        if x > dirty_end {
-                            dirty_end = x;
-                        }
-                    } else {
-                        while x + 2 <= cols_len && pos + 3 <= bytes.len() {
-                            let b0 = bytes[pos];
-                            if !(0xE3..=0xE9).contains(&b0) {
-                                break;
-                            }
-                            let b1 = bytes[pos + 1];
-                            let b2 = bytes[pos + 2];
-                            if (((b1 & 0xC0) ^ 0x80) | ((b2 & 0xC0) ^ 0x80)) != 0 {
-                                break;
-                            }
-                            let cp = ((u32::from(b0 & 0x0F)) << 12)
-                                | ((u32::from(b1 & 0x3F)) << 6)
-                                | u32::from(b2 & 0x3F);
-                            if b0 == 0xE3 {
-                                let lo = cp & 0x0FFF;
-                                if lo < 0x400
-                                    && (lo > 0x0FF
-                                        || (0x02A..=0x040).contains(&lo)
-                                        || (0x097..=0x09A).contains(&lo))
-                                {
+                                let cp = ((u32::from(b0 & 0x0F)) << 12)
+                                    | ((u32::from(b1 & 0x3F)) << 6)
+                                    | u32::from(b2 & 0x3F);
+                                let ok = (cp >= 0x3400)
+                                    | ((cp <= 0x30FF)
+                                        & (cp.wrapping_sub(0x302A) > (0x3040 - 0x302A))
+                                        & (cp.wrapping_sub(0x3097) > (0x309A - 0x3097)));
+                                if !ok {
                                     break;
                                 }
-                            }
-                            pos += 3;
-                            cur_cp = cp;
-                            let pair = &mut cells[x..x + 2];
-                            if ((pair[0].0 | pair[1].0) & WIDE_MASK) != 0 {
-                                let cp0 =
-                                    Self::fixup_wide_overwrite(cells, x, CellWide::Wide, blank);
-                                let cp1 = Self::fixup_wide_overwrite(
-                                    cells,
-                                    x + 1,
-                                    CellWide::SpacerTail,
-                                    blank,
-                                );
-                                if cp0 || cp1 {
-                                    clear_prev_row = true;
-                                }
-                                dirty_end = cols_len;
-                                cells[x] = PackedCell(((cp as u64) << 2) | wide_bits);
-                                cells[x + 1] = spacer_tail;
-                            } else {
+                                cur_cp = cp;
                                 pair[0] = PackedCell(((cp as u64) << 2) | wide_bits);
                                 pair[1] = spacer_tail;
+                                consumed += 1;
                             }
-                            x += 2;
-                            if x > dirty_end {
-                                dirty_end = x;
+                            if consumed > 0 {
+                                pos += consumed * 3;
+                                x += consumed * 2;
+                                prev_gb = GraphemeBreak::Other;
+                                if x > dirty_end {
+                                    dirty_end = x;
+                                }
+                                if x >= cols_len {
+                                    x = cols_len - 1;
+                                    pwrap = true;
+                                    break;
+                                }
                             }
-                            if x >= cols_len {
-                                x = cols_len - 1;
-                                pwrap = true;
-                                break;
+                        } else {
+                            let src = &bytes[pos..pos + max_chars * 3];
+                            let mut consumed = 0usize;
+                            for chunk in src.chunks_exact(3) {
+                                let b0 = chunk[0];
+                                let b1 = chunk[1];
+                                let b2 = chunk[2];
+                                let bad_lead = b0.wrapping_sub(0xE3) > 6;
+                                let bad_cont = (((b1 & 0xC0) ^ 0x80) | ((b2 & 0xC0) ^ 0x80)) != 0;
+                                if bad_lead | bad_cont {
+                                    break;
+                                }
+                                let cp = ((u32::from(b0 & 0x0F)) << 12)
+                                    | ((u32::from(b1 & 0x3F)) << 6)
+                                    | u32::from(b2 & 0x3F);
+                                let ok = (cp >= 0x3400)
+                                    | ((cp <= 0x30FF)
+                                        & (cp.wrapping_sub(0x302A) > (0x3040 - 0x302A))
+                                        & (cp.wrapping_sub(0x3097) > (0x309A - 0x3097)));
+                                if !ok {
+                                    break;
+                                }
+                                cur_cp = cp;
+                                let pair = &mut cells[x..x + 2];
+                                if ((pair[0].0 | pair[1].0) & WIDE_MASK) != 0 {
+                                    let cp0 =
+                                        Self::fixup_wide_overwrite(cells, x, CellWide::Wide, blank);
+                                    let cp1 = Self::fixup_wide_overwrite(
+                                        cells,
+                                        x + 1,
+                                        CellWide::SpacerTail,
+                                        blank,
+                                    );
+                                    if cp0 || cp1 {
+                                        clear_prev_row = true;
+                                    }
+                                    dirty_end = cols_len;
+                                    cells[x] = PackedCell(((cp as u64) << 2) | wide_bits);
+                                    cells[x + 1] = spacer_tail;
+                                } else {
+                                    pair[0] = PackedCell(((cp as u64) << 2) | wide_bits);
+                                    pair[1] = spacer_tail;
+                                }
+                                x += 2;
+                                consumed += 1;
+                            }
+                            if consumed > 0 {
+                                pos += consumed * 3;
+                                prev_gb = GraphemeBreak::Other;
+                                if x > dirty_end {
+                                    dirty_end = x;
+                                }
+                                if x >= cols_len {
+                                    x = cols_len - 1;
+                                    pwrap = true;
+                                    break;
+                                }
                             }
                         }
-                    }
-                    if pwrap {
-                        break;
                     }
                 }
 
@@ -2243,7 +2271,7 @@ impl Terminal {
                     || (nw == 2 && x + 2 > cols_len)
                     || (ncp > 0xFF
                         && grapheme_cluster
-                        && !(prev_gb == GraphemeBreak::Other && ngb == GraphemeBreak::Other)
+                        && !(ngb == GraphemeBreak::Other && prev_gb != GraphemeBreak::Prepend)
                         && {
                             let mut st = BreakState::DEFAULT;
                             !grapheme_break(prev_gb, ngb, &mut st)

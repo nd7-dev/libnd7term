@@ -327,6 +327,7 @@ impl Terminal {
     }
 
     /// Prune oldest scrollback rows on the primary screen to respect configured byte/line/page caps.
+    #[cold]
     fn prune_primary_scrollback(&mut self) {
         let rows = usize::from(self.rows);
         let max_bytes = self.scrollback_max_bytes;
@@ -1305,9 +1306,13 @@ impl Terminal {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn mark_all_active_dirty(&mut self) {
         let rows = usize::from(self.rows);
+        if rows < 64 {
+            self.dirty_rows[0] = (1u64 << rows) - 1;
+            return;
+        }
         let full_words = rows / 64;
         for w in &mut self.dirty_rows[..full_words] {
             *w = u64::MAX;
