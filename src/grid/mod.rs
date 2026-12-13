@@ -1276,6 +1276,24 @@ impl Terminal {
         out
     }
 
+    /// Return whether any active row has been marked dirty since the last clear.
+    #[inline]
+    pub fn has_dirty_active(&self) -> bool {
+        self.dirty_rows.iter().any(|&w| w != 0)
+    }
+
+    /// Clear the active-row dirty bitset in place without allocating.
+    #[inline]
+    pub fn clear_dirty_active(&mut self) {
+        self.dirty_rows.fill(0);
+    }
+
+    /// Borrow the active-row dirty bitset words (bit `y % 64` of word `y / 64`).
+    #[inline]
+    pub fn dirty_active_words(&self) -> &[u64] {
+        &self.dirty_rows
+    }
+
     #[inline]
     fn mark_active_dirty(&mut self, y: u16) {
         let yi = usize::from(y);

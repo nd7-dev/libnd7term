@@ -7,6 +7,7 @@
 use crate::action::{CursorStyle, Mode};
 use crate::color::{DEFAULT_PALETTE, Palette, Rgb};
 use crate::grid::{CellWide, PackedCell, PackedRow, ScreenId, Style, StyleColor, Terminal};
+use crate::selection::Selection;
 
 /// Global dirty state of a [`RenderState`] snapshot.
 #[repr(u8)]
@@ -96,6 +97,7 @@ pub struct RenderRow {
     pub graphemes: Vec<Vec<u32>>,
     pub selection: Option<(u16, u16)>,
     pub dirty: bool,
+    has_graphemes: bool,
 }
 
 impl RenderRow {
@@ -139,14 +141,17 @@ impl RenderRow {
 #[derive(Debug, Clone)]
 pub struct RenderState {
     initialized: bool,
+    last_term_addr: usize,
     cols: u16,
     rows: u16,
+    reverse_colors: bool,
     colors: RenderColors,
     cursor: RenderCursor,
     dirty: RenderDirty,
     screen: ScreenId,
     screen_generation: u64,
     viewport_top_id: Option<[u64; 2]>,
+    last_selection: Option<Selection>,
     overscan_request: RenderOverscan,
     overscan: RenderOverscan,
     row_data: Vec<RenderRow>,
@@ -162,14 +167,17 @@ impl RenderState {
     pub fn new() -> Self {
         Self {
             initialized: false,
+            last_term_addr: 0,
             cols: 0,
             rows: 0,
+            reverse_colors: false,
             colors: RenderColors::default(),
             cursor: RenderCursor::default(),
             dirty: RenderDirty::False,
             screen: ScreenId::Primary,
             screen_generation: 0,
             viewport_top_id: None,
+            last_selection: None,
             overscan_request: RenderOverscan::default(),
             overscan: RenderOverscan::default(),
             row_data: Vec::new(),
@@ -252,29 +260,43 @@ impl RenderState {
 
     /// Phase 1: capture terminal viewport, overscan rows, colors, cursor, and selection.
     pub fn begin_update(&mut self, term: &mut Terminal) {
+        let term_addr = (term as *const Terminal) as usize;
         let cols = term.cols();
         let rows = term.rows();
         let total = term.total_rows();
         let vp_off = term.viewport_row_offset();
         let sb = term.scrollback_rows();
 
-        // Colors (with DECSCNM reverse-video applied).
-        let mut fg = term
-            .colors()
-            .foreground
-            .get()
-            .unwrap_or(Rgb::new(0xFF, 0xFF, 0xFF));
-        let mut bg = term.colors().background.get().unwrap_or(Rgb::new(0, 0, 0));
-        if term.get_mode(Mode::ReverseColors) {
-            core::mem::swap(&mut fg, &mut bg);
-        }
-        let new_colors = RenderColors {
-            background: bg,
-            foreground: fg,
-            cursor: term.colors().cursor.get(),
-            palette: term.colors().palette.current,
+        // Colors (with DECSCNM reverse-video applied). Avoid copying/comparing the
+        // 768-byte palette when terminal colors and DECSCNM have not changed.
+        let reverse_colors = term.get_mode(Mode::ReverseColors);
+        let raw_colors_dirty = !self.initialized
+            || term.take_colors_dirty()
+            || self.reverse_colors != reverse_colors
+            || self.last_term_addr != term_addr;
+        let colors_dirty = if raw_colors_dirty {
+            let mut fg = term
+                .colors()
+                .foreground
+                .get()
+                .unwrap_or(Rgb::new(0xFF, 0xFF, 0xFF));
+            let mut bg = term.colors().background.get().unwrap_or(Rgb::new(0, 0, 0));
+            if reverse_colors {
+                core::mem::swap(&mut fg, &mut bg);
+            }
+            let new_colors = RenderColors {
+                background: bg,
+                foreground: fg,
+                cursor: term.colors().cursor.get(),
+                palette: term.colors().palette.current,
+            };
+            let changed = !self.initialized || new_colors != self.colors || raw_colors_dirty;
+            self.colors = new_colors;
+            self.reverse_colors = reverse_colors;
+            changed
+        } else {
+            false
         };
-        let colors_dirty = term.take_colors_dirty() || new_colors != self.colors;
 
         // Cursor snapshot.
         let cursor_sy = sb + usize::from(term.cursor_y());
@@ -282,7 +304,7 @@ impl RenderState {
             let cx = term.cursor_x();
             let cy = (cursor_sy - vp_off) as u16;
             let wide_tail = term
-                .screen_cell(cursor_sy, cx)
+                .active_cell(cx, term.cursor_y())
                 .is_some_and(|c| c.wide() == CellWide::SpacerTail);
             Some(RenderCursorViewport {
                 x: cx,
@@ -323,83 +345,116 @@ impl RenderState {
         let captured_len =
             usize::from(actual_above) + usize::from(rows) + usize::from(actual_below);
         let new_vp_top_id = term.row_id_at(vp_off);
+        let active_screen = term.active_screen();
+        let active_gen = term.active_screen_generation();
+        let active_sel = term.selection();
 
         let full_redraw = !self.initialized
+            || self.last_term_addr != term_addr
             || self.cols != cols
             || self.rows != rows
-            || self.screen != term.active_screen()
-            || self.screen_generation != term.active_screen_generation()
+            || self.screen != active_screen
+            || self.screen_generation != active_gen
             || self.overscan != new_overscan
             || self.viewport_top_id != new_vp_top_id
             || colors_dirty;
 
-        let active_sel = term.selection();
-        let _ = term.take_dirty();
+        // O(1) clean-frame fast path: nothing in the terminal changed since the previous capture.
+        if !full_redraw
+            && !term.has_dirty_active()
+            && self.last_selection == active_sel
+            && self.row_data.len() == captured_len
+        {
+            if cursor_changed {
+                self.cursor = new_cursor;
+                if self.dirty == RenderDirty::False {
+                    self.dirty = RenderDirty::Partial;
+                }
+            }
+            return;
+        }
 
-        let mut new_rows = Vec::with_capacity(captured_len);
+        let cols_usize = usize::from(cols);
+
+        if self.row_data.len() > captured_len {
+            self.row_data.truncate(captured_len);
+        }
+        while self.row_data.len() < captured_len {
+            self.row_data.push(RenderRow {
+                id: [0, 0],
+                raw: PackedRow::default(),
+                raws: Vec::new(),
+                styles: Vec::new(),
+                graphemes: Vec::new(),
+                selection: None,
+                dirty: true,
+                has_graphemes: false,
+            });
+        }
+
         let mut any_row_dirty = false;
+
+        // Fast incremental path: active viewport with no overscan and unchanged selection.
+        // Only visit rows whose bit is set in `term.dirty_active_words()`.
+        if !full_redraw
+            && actual_above == 0
+            && actual_below == 0
+            && vp_off == sb
+            && self.last_selection == active_sel
+        {
+            let words_len = term.dirty_active_words().len();
+            let mut dirty_indices = [0u16; 64];
+            let mut dirty_count = 0usize;
+            let mut overflow = false;
+            for widx in 0..words_len {
+                let mut w = term.dirty_active_words()[widx];
+                while w != 0 {
+                    let tz = w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    let y = widx * 64 + tz;
+                    if y < captured_len {
+                        if dirty_count < dirty_indices.len() {
+                            dirty_indices[dirty_count] = y as u16;
+                            dirty_count += 1;
+                        } else {
+                            overflow = true;
+                            break;
+                        }
+                    }
+                }
+                if overflow {
+                    break;
+                }
+            }
+
+            if !overflow {
+                term.clear_dirty_active();
+                for &yi in &dirty_indices[..dirty_count] {
+                    let i = usize::from(yi);
+                    let sy = start_sy + i;
+                    let row_sel = active_sel.and_then(|s| s.row_bounds(cols, sy));
+                    let dst = &mut self.row_data[i];
+                    if Self::capture_row_into(term, sy, cols_usize, row_sel, dst, true) {
+                        any_row_dirty = true;
+                    }
+                }
+                if (any_row_dirty || cursor_changed) && self.dirty == RenderDirty::False {
+                    self.dirty = RenderDirty::Partial;
+                }
+                self.cursor = new_cursor;
+                return;
+            }
+        }
+
+        term.clear_dirty_active();
 
         for i in 0..captured_len {
             let sy = start_sy + i;
-            let id = term.row_id_at(sy).unwrap_or([1, (sy as u64) + 1]);
-            let mut raw_row = term.screen_row(sy).unwrap_or_default();
-            let term_row_dirty = raw_row.dirty();
-            raw_row.set_dirty(false);
             let row_sel = active_sel.and_then(|s| s.row_bounds(cols, sy));
-
-            let mut raws = Vec::with_capacity(usize::from(cols));
-            let mut styles = Vec::with_capacity(usize::from(cols));
-            let mut graphemes = Vec::with_capacity(usize::from(cols));
-
-            for x in 0..cols {
-                let cell = term.screen_cell(sy, x).unwrap_or(PackedCell::EMPTY);
-                let style = if cell.style_id() != 0 {
-                    term.screen_cell_style(sy, x).unwrap_or_default()
-                } else {
-                    Style::default()
-                };
-                let graph = if cell.has_grapheme() {
-                    term.screen_cell_graphemes(sy, x)
-                        .map(|s| s.to_vec())
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                raws.push(cell);
-                styles.push(style);
-                graphemes.push(graph);
-            }
-
-            term.clear_screen_row_dirty(sy);
-
-            let row_dirty = if full_redraw {
-                true
-            } else if let Some(prev) = self.row_data.get(i) {
-                prev.dirty
-                    || term_row_dirty
-                    || prev.id != id
-                    || prev.raw.raw() != raw_row.raw()
-                    || prev.selection != row_sel
-                    || prev.raws != raws
-                    || prev.styles != styles
-                    || prev.graphemes != graphemes
-            } else {
-                true
-            };
-
-            if row_dirty {
+            let dst = &mut self.row_data[i];
+            if Self::capture_row_into(term, sy, cols_usize, row_sel, dst, full_redraw) {
                 any_row_dirty = true;
             }
-
-            new_rows.push(RenderRow {
-                id,
-                raw: raw_row,
-                raws,
-                styles,
-                graphemes,
-                selection: row_sel,
-                dirty: row_dirty,
-            });
         }
 
         if full_redraw {
@@ -409,15 +464,119 @@ impl RenderState {
         }
 
         self.initialized = true;
+        self.last_term_addr = term_addr;
         self.cols = cols;
         self.rows = rows;
-        self.colors = new_colors;
         self.cursor = new_cursor;
-        self.screen = term.active_screen();
-        self.screen_generation = term.active_screen_generation();
+        self.screen = active_screen;
+        self.screen_generation = active_gen;
         self.viewport_top_id = new_vp_top_id;
+        self.last_selection = active_sel;
         self.overscan = new_overscan;
-        self.row_data = new_rows;
+    }
+
+    #[inline]
+    fn capture_row_into(
+        term: &mut Terminal,
+        sy: usize,
+        cols_usize: usize,
+        row_sel: Option<(u16, u16)>,
+        dst: &mut RenderRow,
+        force: bool,
+    ) -> bool {
+        let (id, mut raw_row, term_row_dirty) = if let Some((page, ly)) =
+            term.resolve_screen_page(sy)
+        {
+            let prow = page.row(ly).unwrap_or_default();
+            let pcols = usize::from(page.cols()).max(1);
+            let slot = (prow.cell_start() / pcols) as u64;
+            let rid = [page.serial(), slot + 1];
+            let dirty_bit = prow.dirty();
+            let mut clean_prow = prow;
+            clean_prow.set_dirty(false);
+            if !force
+                && !dirty_bit
+                && dst.id == rid
+                && dst.raw.raw() == clean_prow.raw()
+                && dst.selection == row_sel
+                && dst.raws.len() == cols_usize
+            {
+                return dst.dirty;
+            }
+
+            let src_cells = page.row_cells(ly);
+            dst.raws.clear();
+            dst.raws.extend_from_slice(src_cells);
+
+            dst.styles.clear();
+            if clean_prow.styled() {
+                dst.styles.reserve(cols_usize);
+                for &cell in src_cells {
+                    let sid = cell.style_id();
+                    dst.styles.push(if sid != 0 {
+                        page.style(sid)
+                    } else {
+                        Style::default()
+                    });
+                }
+            } else {
+                dst.styles.resize(cols_usize, Style::default());
+            }
+
+            if dst.graphemes.len() != cols_usize {
+                dst.graphemes.resize_with(cols_usize, Vec::new);
+            }
+            if clean_prow.grapheme() {
+                let mut any_g = false;
+                for (x, (&cell, gbuf)) in src_cells.iter().zip(dst.graphemes.iter_mut()).enumerate()
+                {
+                    gbuf.clear();
+                    if cell.has_grapheme()
+                        && let Some(suffix) = page.cell_graphemes(x as u16, ly)
+                    {
+                        gbuf.extend_from_slice(suffix);
+                        any_g = true;
+                    }
+                }
+                dst.has_graphemes = any_g;
+            } else if dst.has_graphemes {
+                for gbuf in &mut dst.graphemes {
+                    if !gbuf.is_empty() {
+                        gbuf.clear();
+                    }
+                }
+                dst.has_graphemes = false;
+            }
+
+            (rid, clean_prow, dirty_bit)
+        } else {
+            let rid = [1, (sy as u64) + 1];
+            dst.raws.clear();
+            dst.raws.resize(cols_usize, PackedCell::EMPTY);
+            dst.styles.clear();
+            dst.styles.resize(cols_usize, Style::default());
+            dst.graphemes.resize_with(cols_usize, Vec::new);
+            if dst.has_graphemes {
+                for gbuf in &mut dst.graphemes {
+                    if !gbuf.is_empty() {
+                        gbuf.clear();
+                    }
+                }
+                dst.has_graphemes = false;
+            }
+            (rid, PackedRow::default(), false)
+        };
+
+        raw_row.set_dirty(false);
+        if term_row_dirty {
+            term.clear_screen_row_dirty(sy);
+        }
+
+        dst.id = id;
+        dst.raw = raw_row;
+        dst.selection = row_sel;
+        dst.dirty = true;
+        true
     }
 
     /// Phase 2: finalize deferred render-state work without accessing the terminal.

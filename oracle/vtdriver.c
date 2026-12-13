@@ -210,14 +210,13 @@ int main(int argc, char **argv) {
         GhosttyRenderState rs = NULL;
         ghostty_render_state_new(NULL, &rs);
         ghostty_render_state_update(rs, term);
-        GhosttyRenderStateDirty clean = GHOSTTY_RENDER_STATE_DIRTY_FALSE;
-        ghostty_render_state_set(rs, GHOSTTY_RENDER_STATE_OPT_DIRTY, &clean);
+        ghostty_render_state_clean(rs);
 
         int r_iters = bench_ops_iters * 200;
         double t0 = now_secs();
         for (int i = 0; i < r_iters; i++) {
             ghostty_render_state_update(rs, term);
-            ghostty_render_state_set(rs, GHOSTTY_RENDER_STATE_OPT_DIRTY, &clean);
+            ghostty_render_state_clean(rs);
         }
         double render_clean_us = (now_secs() - t0) * 1e6 / (double)r_iters;
 
@@ -226,7 +225,7 @@ int main(int argc, char **argv) {
         for (int i = 0; i < r_iters; i++) {
             ghostty_terminal_vt_write(term, tick_line, sizeof(tick_line) - 1);
             ghostty_render_state_update(rs, term);
-            ghostty_render_state_set(rs, GHOSTTY_RENDER_STATE_OPT_DIRTY, &clean);
+            ghostty_render_state_clean(rs);
         }
         double render_dirty_us = (now_secs() - t0) * 1e6 / (double)r_iters;
         ghostty_render_state_free(rs);
