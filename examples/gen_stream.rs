@@ -131,8 +131,8 @@ fn gen_fuzz_stream(seed: u64, target_len: usize) -> Vec<u8> {
                 }
                 out.push(b'm');
             }
-            // Cursor motion, erase, scroll regions, and T1 insert/delete CSI
-            79..=91 => match rng.range(24) {
+            // Cursor motion, erase, scroll regions, T1 edit ops, and T2 modes/tabs/queries
+            79..=91 => match rng.range(27) {
                 0 => {
                     let r = rng.range(10);
                     let c = rng.range(25);
@@ -248,10 +248,72 @@ fn gen_fuzz_stream(seed: u64, target_len: usize) -> Vec<u8> {
                     out.extend_from_slice(SEQS[rng.range(SEQS.len())]);
                 }
                 22 => {
-                    // IRM / DECOM / DECSTR
-                    const MODES: &[&[u8]] =
-                        &[b"\x1b[4h", b"\x1b[4l", b"\x1b[?6h", b"\x1b[?6l", b"\x1b[!p"];
+                    // IRM / DECOM / DECSTR / DECTCEM / reverse wrap / LNM
+                    const MODES: &[&[u8]] = &[
+                        b"\x1b[4h",
+                        b"\x1b[4l",
+                        b"\x1b[20h",
+                        b"\x1b[20l",
+                        b"\x1b[?6h",
+                        b"\x1b[?6l",
+                        b"\x1b[?25h",
+                        b"\x1b[?25l",
+                        b"\x1b[?45h",
+                        b"\x1b[?45l",
+                        b"\x1b[?1045h",
+                        b"\x1b[?1045l",
+                        b"\x1b[!p",
+                    ];
                     out.extend_from_slice(MODES[rng.range(MODES.len())]);
+                }
+                23 => {
+                    // Alt screen modes 47 / 1047 / 1049 + XTSAVE / XTRESTORE
+                    const ALT: &[&[u8]] = &[
+                        b"\x1b[?47h",
+                        b"\x1b[?47l",
+                        b"\x1b[?1047h",
+                        b"\x1b[?1047l",
+                        b"\x1b[?1049h",
+                        b"\x1b[?1049l",
+                        b"\x1b[?7s",
+                        b"\x1b[?7r",
+                        b"\x1b[?25s",
+                        b"\x1b[?25r",
+                    ];
+                    out.extend_from_slice(ALT[rng.range(ALT.len())]);
+                }
+                24 => {
+                    // Tabstops (TBC / CHT / CBT) + Kitty keyboard stack
+                    const TABS_KITTY: &[&[u8]] = &[
+                        b"\x1b[0g",
+                        b"\x1b[3g",
+                        b"\x1b[1I",
+                        b"\x1b[2Z",
+                        b"\x1b[>1u",
+                        b"\x1b[>5u",
+                        b"\x1b[<1u",
+                        b"\x1b[=3;2u",
+                        b"\x1b[=1;3u",
+                        b"\x1b[?u",
+                    ];
+                    out.extend_from_slice(TABS_KITTY[rng.range(TABS_KITTY.len())]);
+                }
+                25 => {
+                    // Queries: DA1/2/3, DSR 5/6/?6, DECRQM, XTVERSION
+                    const QUERIES: &[&[u8]] = &[
+                        b"\x1b[c",
+                        b"\x1b[>c",
+                        b"\x1b[=c",
+                        b"\x1b[5n",
+                        b"\x1b[6n",
+                        b"\x1b[?6n",
+                        b"\x1b[?7$p",
+                        b"\x1b[4$p",
+                        b"\x1b[?117$p",
+                        b"\x1b[?9999$p",
+                        b"\x1b[>q",
+                    ];
+                    out.extend_from_slice(QUERIES[rng.range(QUERIES.len())]);
                 }
                 _ => {
                     // SCOSC / SCORC
@@ -262,10 +324,12 @@ fn gen_fuzz_stream(seed: u64, target_len: usize) -> Vec<u8> {
                     }
                 }
             },
-            // ESC IND / NEL / RI / DECSC / DECRC / DECBI / DECFI / DECALN
+            // ESC IND / NEL / RI / DECSC / DECRC / DECBI / DECFI / DECALN / HTS / charsets
             92..=95 => {
                 const ESCS: &[&[u8]] = &[
-                    b"\x1bD", b"\x1bE", b"\x1bM", b"\x1b7", b"\x1b8", b"\x1b6", b"\x1b9", b"\x1b#8",
+                    b"\x1bD", b"\x1bE", b"\x1bM", b"\x1b7", b"\x1b8", b"\x1b6", b"\x1b9",
+                    b"\x1b#8", b"\x1bH", b"\x1b(0", b"\x1b(A", b"\x1b(B", b"\x1b)0", b"\x1b*0",
+                    b"\x1bN", b"\x0e", b"\x0f",
                 ];
                 out.extend_from_slice(ESCS[rng.range(ESCS.len())]);
             }

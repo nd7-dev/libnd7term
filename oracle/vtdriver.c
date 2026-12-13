@@ -80,6 +80,42 @@ static void print_color(GhosttyStyleColor c) {
     }
 }
 
+typedef struct {
+    uint8_t *data;
+    size_t len;
+    size_t cap;
+} PtyBuf;
+
+static void on_write_pty(GhosttyTerminal term, void *ud, const uint8_t *data, size_t len) {
+    (void)term;
+    PtyBuf *b = (PtyBuf *)ud;
+    if (!b || !data || len == 0) return;
+    if (b->len + len > b->cap) {
+        size_t ncap = b->cap ? b->cap * 2 : 1024;
+        while (ncap < b->len + len) ncap *= 2;
+        uint8_t *next = realloc(b->data, ncap);
+        if (!next) return;
+        b->data = next;
+        b->cap = ncap;
+    }
+    memcpy(b->data + b->len, data, len);
+    b->len += len;
+}
+
+static void print_escaped_pty(const uint8_t *data, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        uint8_t c = data[i];
+        if (c == 0x1B) {
+            printf("\\x1b");
+        } else if (c >= 0x20 && c <= 0x7E && c != '\\') {
+            putchar((int)c);
+        } else {
+            printf("\\x%02x", (unsigned)c);
+        }
+    }
+    putchar('\n');
+}
+
 static double now_secs(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -150,11 +186,17 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    PtyBuf pty = {0};
+    ghostty_terminal_set(term, GHOSTTY_TERMINAL_OPT_USERDATA, &pty);
+    ghostty_terminal_set(term, GHOSTTY_TERMINAL_OPT_WRITE_PTY, (const void *)on_write_pty);
+
     ghostty_terminal_vt_write(term, input, len);
     free(input);
 
     uint16_t cx = 0, cy = 0, got_cols = 0, got_rows = 0;
-    bool pending_wrap = false;
+    bool pending_wrap = false, cursor_vis = true;
+    uint8_t kitty_flags = 0;
+    GhosttyTerminalScreen active_screen = GHOSTTY_TERMINAL_SCREEN_PRIMARY;
     size_t sb_rows = 0;
     ghostty_terminal_get(term, GHOSTTY_TERMINAL_DATA_COLS, &got_cols);
     ghostty_terminal_get(term, GHOSTTY_TERMINAL_DATA_ROWS, &got_rows);
@@ -162,17 +204,27 @@ int main(int argc, char **argv) {
     ghostty_terminal_get(term, GHOSTTY_TERMINAL_DATA_CURSOR_Y, &cy);
     ghostty_terminal_get(term, GHOSTTY_TERMINAL_DATA_CURSOR_PENDING_WRAP, &pending_wrap);
     ghostty_terminal_get(term, GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS, &sb_rows);
+    ghostty_terminal_get(term, GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, &active_screen);
+    ghostty_terminal_get(term, GHOSTTY_TERMINAL_DATA_CURSOR_VISIBLE, &cursor_vis);
+    ghostty_terminal_get(term, GHOSTTY_TERMINAL_DATA_KITTY_KEYBOARD_FLAGS, &kitty_flags);
 
-    printf("cols=%u rows=%u cursor=%u,%u pending_wrap=%d scrollback=%zu\n",
+    printf("cols=%u rows=%u cursor=%u,%u pending_wrap=%d scrollback=%zu screen=%d vis=%d kitty=%u\n",
            (unsigned)got_cols, (unsigned)got_rows,
            (unsigned)cx, (unsigned)cy,
-           pending_wrap ? 1 : 0, sb_rows);
+           pending_wrap ? 1 : 0, sb_rows,
+           (int)active_screen, cursor_vis ? 1 : 0, (unsigned)kitty_flags);
 
     GhosttyFormatter fmt = NULL;
     rc = ghostty_formatter_terminal_new(NULL, &fmt, term);
     if (rc != GHOSTTY_SUCCESS) {
         fprintf(stderr, "error: ghostty_formatter_terminal_new returned %d\n", (int)rc);
-        ghostty_terminal_free(term);
+        if (pty.len > 0) {
+        printf("--- PTY ---\n");
+        print_escaped_pty(pty.data, pty.len);
+    }
+    free(pty.data);
+
+    ghostty_terminal_free(term);
         return 1;
     }
 
@@ -182,7 +234,13 @@ int main(int argc, char **argv) {
     if (rc != GHOSTTY_SUCCESS) {
         fprintf(stderr, "error: ghostty_formatter_format_alloc returned %d\n", (int)rc);
         ghostty_formatter_free(fmt);
-        ghostty_terminal_free(term);
+        if (pty.len > 0) {
+        printf("--- PTY ---\n");
+        print_escaped_pty(pty.data, pty.len);
+    }
+    free(pty.data);
+
+    ghostty_terminal_free(term);
         return 1;
     }
     printf("--- PLAIN ---\n");
@@ -249,6 +307,12 @@ int main(int argc, char **argv) {
             }
         }
     }
+
+    if (pty.len > 0) {
+        printf("--- PTY ---\n");
+        print_escaped_pty(pty.data, pty.len);
+    }
+    free(pty.data);
 
     ghostty_terminal_free(term);
     return 0;
