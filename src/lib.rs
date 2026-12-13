@@ -11,6 +11,7 @@
 
 pub mod action;
 pub mod charsets;
+pub mod color;
 pub mod grid;
 pub mod modes;
 pub mod osc;
@@ -23,6 +24,7 @@ pub mod tabstops;
 pub mod unicode;
 mod unicode_table;
 pub mod width;
+mod x11_color_table;
 
 /// The crate version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

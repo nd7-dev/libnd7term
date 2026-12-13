@@ -8,34 +8,6 @@
 #   2. A test that PASSES and IS listed here fails `cargo test` (remove it to ratchet down).
 #   3. An entry listed here that matches no registered test fails `cargo test` (stale entry).
 
-c_abi::color::contrast
-c_abi::color::luminance
-c_abi::color::palette_default
-c_abi::color::palette_generate_base16_preserved
-c_abi::color::palette_generate_cube_corners
-c_abi::color::palette_generate_dark_harmonious_no_op
-c_abi::color::palette_generate_grayscale_monotonic
-c_abi::color::palette_generate_in_place
-c_abi::color::palette_generate_light_harmonious_ramp
-c_abi::color::palette_generate_light_theme_harmonious_false
-c_abi::color::palette_generate_matches_generate256_color
-c_abi::color::palette_generate_null_base_uses_default
-c_abi::color::palette_generate_null_skip
-c_abi::color::palette_generate_skip_mask
-c_abi::color::parse_invalid
-c_abi::color::parse_palette_entry_invalid
-c_abi::color::parse_palette_entry_valid
-c_abi::color::parse_valid
-c_abi::color::parse_x11_invalid
-c_abi::color::parse_x11_valid
-c_abi::color::perceived_luminance
-c_abi::color::x11_names
-c_abi::color::x11_names_static
-c_abi::color_scheme::encode_dark
-c_abi::color_scheme::encode_exact_buffer
-c_abi::color_scheme::encode_insufficient_buffer
-c_abi::color_scheme::encode_light
-c_abi::color_scheme::encode_null_buffer
 c_abi::focus::encode_gained
 c_abi::focus::encode_insufficient_buffer
 c_abi::focus::encode_lost

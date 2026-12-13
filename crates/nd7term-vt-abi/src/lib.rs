@@ -8,6 +8,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(clippy::undocumented_unsafe_blocks)]
 
+pub mod color_api;
 pub mod core_api;
 pub mod formatter_api;
 mod manifest;
