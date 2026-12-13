@@ -8,6 +8,9 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(clippy::undocumented_unsafe_blocks)]
 
+pub mod core_api;
+mod manifest;
+mod stubs;
 pub mod types;
 
 /// The `libghostty-vt` ABI version this shim targets.
