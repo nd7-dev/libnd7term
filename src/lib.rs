@@ -16,6 +16,7 @@ pub mod modes;
 pub mod osc;
 pub mod parser;
 pub mod sgr;
+pub mod size_report;
 pub mod stream;
 pub mod stream_continuation;
 pub mod tabstops;

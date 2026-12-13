@@ -1013,17 +1013,6 @@ pub unsafe extern "C" fn ghostty_selection_gesture_reset(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_size_report_encode(
-    _style: GhosttySizeReportStyle,
-    _size: *const GhosttySizeReportSize,
-    _buf: *mut u8,
-    _buf_len: usize,
-    _out_written: *mut usize,
-) -> GhosttyResult {
-    GHOSTTY_UNSUPPORTED
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ghostty_snapshot_decoder_decode(
     _decoder: GhosttySnapshotDecoder,
     _terminal: *mut GhosttyTerminal,

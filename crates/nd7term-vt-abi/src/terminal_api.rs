@@ -8,11 +8,12 @@ use core::ffi::c_void;
 use core::mem::size_of;
 use core::ptr;
 
-use nd7term::action::Mode;
+use nd7term::action::{Mode, ResizeWindow};
 use nd7term::grid::{
     ColorScheme, Config, DeviceAttributes, Effects, Page, ScreenId, Style, StyleColor, Terminal,
 };
 use nd7term::modes::{ModeTag, default_configurable};
+use nd7term::size_report::{self, Size as SizeReportSize, Style as SizeReportStyle};
 use nd7term::stream::{BoundarySet, EndReason, Introducer, StringKind};
 
 use crate::core_api::ghostty_alloc;
@@ -28,6 +29,9 @@ pub(crate) struct CCallbacks {
     xtversion: Option<GhosttyTerminalXtversionFn>,
     device_attributes: Option<GhosttyTerminalDeviceAttributesFn>,
     color_scheme: Option<GhosttyTerminalColorSchemeFn>,
+    size: Option<GhosttyTerminalSizeFn>,
+    render_hold: Option<GhosttyTerminalRenderHoldFn>,
+    resize_window: Option<GhosttyTerminalResizeWindowFn>,
     clipboard_read: Option<GhosttyTerminalClipboardReadFn>,
 }
 
@@ -41,6 +45,9 @@ impl Default for CCallbacks {
             xtversion: None,
             device_attributes: None,
             color_scheme: None,
+            size: None,
+            render_hold: None,
+            resize_window: None,
             clipboard_read: None,
         }
     }
@@ -55,6 +62,9 @@ impl CCallbacks {
             || self.xtversion.is_some()
             || self.device_attributes.is_some()
             || self.color_scheme.is_some()
+            || self.size.is_some()
+            || self.render_hold.is_some()
+            || self.resize_window.is_some()
             || self.clipboard_read.is_some()
     }
 }
@@ -148,6 +158,50 @@ impl Effects for CAbiEffects {
         if let Some(cb) = self.cbs.bell {
             // SAFETY: Invoking caller-registered C callback.
             unsafe { cb(self.terminal, self.cbs.userdata) };
+        }
+    }
+
+    fn size(&mut self) -> Option<SizeReportSize> {
+        let cb = self.cbs.size?;
+        let mut raw = GhosttySizeReportSize {
+            rows: 0,
+            columns: 0,
+            cell_width: 0,
+            cell_height: 0,
+        };
+        // SAFETY: Invoking caller-registered C callback with writable `raw`.
+        let ok = unsafe { cb(self.terminal, self.cbs.userdata, &mut raw) };
+        if !ok {
+            return None;
+        }
+        Some(SizeReportSize {
+            rows: raw.rows,
+            columns: raw.columns,
+            cell_width: raw.cell_width,
+            cell_height: raw.cell_height,
+        })
+    }
+
+    fn render_hold(&mut self, held: bool) {
+        if let Some(cb) = self.cbs.render_hold {
+            // SAFETY: Invoking caller-registered C callback.
+            unsafe { cb(self.terminal, self.cbs.userdata, held) };
+        }
+    }
+
+    fn resize_window(&mut self, req: ResizeWindow) {
+        if let Some(cb) = self.cbs.resize_window {
+            let c_req = GhosttyTerminalResizeWindow {
+                tag: GHOSTTY_TERMINAL_RESIZE_WINDOW_GRID,
+                value: GhosttyTerminalResizeWindowValue {
+                    grid: GhosttyTerminalResizeWindowGrid {
+                        rows: req.rows,
+                        columns: req.columns,
+                    },
+                },
+            };
+            // SAFETY: Invoking caller-registered C callback with borrowed `c_req`.
+            unsafe { cb(self.terminal, self.cbs.userdata, &c_req) };
         }
     }
 
@@ -800,6 +854,51 @@ pub unsafe extern "C" fn ghostty_mode_report_encode(
     GHOSTTY_SUCCESS
 }
 
+/// Encode a terminal size report (`mode_2048` or `CSI 14/16/18/19 t`) into `buf`.
+///
+/// # Safety
+/// `size` must be readable when non-null; `out_written` must be writable when non-null;
+/// `buf` must be writable for at least `buf_len` bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_size_report_encode(
+    style: GhosttySizeReportStyle,
+    size: *const GhosttySizeReportSize,
+    buf: *mut u8,
+    buf_len: usize,
+    out_written: *mut usize,
+) -> GhosttyResult {
+    if out_written.is_null() || size.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    let Some(report_style) = SizeReportStyle::from_i32(style.0) else {
+        return GHOSTTY_INVALID_VALUE;
+    };
+    // SAFETY: Caller guarantees `size` is readable.
+    let sz = unsafe { *size };
+    let encoded = size_report::encode_string(
+        report_style,
+        SizeReportSize {
+            rows: sz.rows,
+            columns: sz.columns,
+            cell_width: sz.cell_width,
+            cell_height: sz.cell_height,
+        },
+    );
+    let bytes = encoded.as_bytes();
+    if buf.is_null() || buf_len < bytes.len() {
+        // SAFETY: Caller guarantees `out_written` is writable.
+        unsafe { *out_written = bytes.len() };
+        return GHOSTTY_OUT_OF_SPACE;
+    }
+    // SAFETY: Caller guarantees `buf` has space for at least `bytes.len()` bytes
+    // and `out_written` is writable.
+    unsafe {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
+        *out_written = bytes.len();
+    }
+    GHOSTTY_SUCCESS
+}
+
 /// Set a terminal option (`NULL` value restores the option's default).
 ///
 /// # Safety
@@ -890,6 +989,41 @@ pub unsafe extern "C" fn ghostty_terminal_set(
                 // SAFETY: Caller passes a `GhosttyTerminalColorSchemeFn` function pointer.
                 let cb = unsafe {
                     core::mem::transmute::<*const c_void, GhosttyTerminalColorSchemeFn>(value)
+                };
+                Some(cb)
+            };
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_TERMINAL_OPT_SIZE => {
+            handle.cbs.size = if value.is_null() {
+                None
+            } else {
+                // SAFETY: Caller passes a `GhosttyTerminalSizeFn` function pointer.
+                let cb =
+                    unsafe { core::mem::transmute::<*const c_void, GhosttyTerminalSizeFn>(value) };
+                Some(cb)
+            };
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_TERMINAL_OPT_RENDER_HOLD => {
+            handle.cbs.render_hold = if value.is_null() {
+                None
+            } else {
+                // SAFETY: Caller passes a `GhosttyTerminalRenderHoldFn` function pointer.
+                let cb = unsafe {
+                    core::mem::transmute::<*const c_void, GhosttyTerminalRenderHoldFn>(value)
+                };
+                Some(cb)
+            };
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_TERMINAL_OPT_RESIZE_WINDOW => {
+            handle.cbs.resize_window = if value.is_null() {
+                None
+            } else {
+                // SAFETY: Caller passes a `GhosttyTerminalResizeWindowFn` function pointer.
+                let cb = unsafe {
+                    core::mem::transmute::<*const c_void, GhosttyTerminalResizeWindowFn>(value)
                 };
                 Some(cb)
             };

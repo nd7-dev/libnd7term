@@ -10,11 +10,13 @@ use std::collections::{HashMap, VecDeque};
 
 use crate::action::{
     Action, ActionHandler, ActionStream, CursorStyle, DeviceAttributesReq, DeviceStatus,
-    DeviceStatusRequest, Margin, Mode, ModifyKeyFormat, ProtectedMode, SetAttributes,
+    DeviceStatusRequest, Margin, Mode, ModifyKeyFormat, ProtectedMode, ResizeWindow, SetAttributes,
+    SizeReportStyle as ActionSizeReportStyle,
 };
 use crate::charsets::{CharsetState, map_codepoint};
 use crate::modes::{ModeReport, ModeReportState, ModeState, ModeTag};
 use crate::sgr::{Attribute as SgrAttribute, Rgb as SgrRgb};
+use crate::size_report::{self, Size as SizeReportSize, Style as SizeReportStyle};
 use crate::stream::{BoundarySet, Stop};
 use crate::tabstops::{DEFAULT_INTERVAL as TABSTOP_INTERVAL, Tabstops};
 use crate::unicode::{GraphemeBreak, codepoint_width, properties as unicode_properties};
@@ -926,6 +928,17 @@ pub trait Effects {
     /// Notify embedder of `BEL` (`0x07`).
     fn bell(&mut self) {}
 
+    /// Return current terminal cell/pixel size for mode 2048 and `CSI 14/16/18/19 t`.
+    fn size(&mut self) -> Option<SizeReportSize> {
+        None
+    }
+
+    /// Notify embedder when synchronized output (mode 2026) begins or ends.
+    fn render_hold(&mut self, _held: bool) {}
+
+    /// Notify embedder of XTWINOPS window resize request (`CSI 8 ; rows ; cols t`).
+    fn resize_window(&mut self, _req: ResizeWindow) {}
+
     /// True if a clipboard-read effect is installed (controls DECRQM for DEC mode 5522).
     fn has_clipboard_read(&self) -> bool {
         false
@@ -941,6 +954,9 @@ pub struct ReplyCollector {
     pub device_attributes: Option<DeviceAttributes>,
     pub enquiry: Option<Vec<u8>>,
     pub color_scheme: Option<ColorScheme>,
+    pub size: Option<SizeReportSize>,
+    pub render_holds: Vec<bool>,
+    pub resize_windows: Vec<ResizeWindow>,
 }
 
 impl Effects for ReplyCollector {
@@ -972,6 +988,18 @@ impl Effects for ReplyCollector {
 
     fn bell(&mut self) {
         self.bells += 1;
+    }
+
+    fn size(&mut self) -> Option<SizeReportSize> {
+        self.size
+    }
+
+    fn render_hold(&mut self, held: bool) {
+        self.render_holds.push(held);
+    }
+
+    fn resize_window(&mut self, req: ResizeWindow) {
+        self.resize_windows.push(req);
     }
 }
 
@@ -3427,9 +3455,59 @@ impl Terminal {
         }
     }
 
+    fn set_mode_with_effects(&mut self, mode: Mode, enabled: bool, effects: &mut dyn Effects) {
+        if mode == Mode::SynchronizedOutput {
+            if self.modes.get(mode) == enabled {
+                return;
+            }
+            self.modes.set(mode, enabled);
+            effects.render_hold(enabled);
+            return;
+        }
+        self.set_mode(mode, enabled);
+        if mode == Mode::InBandSizeReports
+            && enabled
+            && let Some(sz) = effects.size()
+        {
+            let reply = size_report::encode_string(SizeReportStyle::Mode2048, sz);
+            effects.write_pty(reply.as_bytes());
+        }
+    }
+
     fn handle_query_action(&mut self, action: Action<'_>, effects: &mut dyn Effects) {
         match action {
             Action::Bell => effects.bell(),
+            Action::SetMode(m) => self.set_mode_with_effects(m, true, effects),
+            Action::ResetMode(m) => self.set_mode_with_effects(m, false, effects),
+            Action::RestoreMode(m) => {
+                let prev = self.modes.get(m);
+                let v = self.modes.restore(m);
+                if m == Mode::SynchronizedOutput {
+                    self.modes.set(m, prev);
+                }
+                self.set_mode_with_effects(m, v, effects);
+            }
+            Action::FullReset => {
+                let was_sync = self.modes.get(Mode::SynchronizedOutput);
+                self.full_reset();
+                if was_sync {
+                    effects.render_hold(false);
+                }
+            }
+            Action::ResizeWindow(req) => effects.resize_window(req),
+            Action::SizeReport(style) => {
+                let report_style = match style {
+                    ActionSizeReportStyle::Csi14T => SizeReportStyle::Csi14T,
+                    ActionSizeReportStyle::Csi16T => SizeReportStyle::Csi16T,
+                    ActionSizeReportStyle::Csi18T => SizeReportStyle::Csi18T,
+                    ActionSizeReportStyle::Csi19T => SizeReportStyle::Csi19T,
+                    ActionSizeReportStyle::Csi21T => return,
+                };
+                if let Some(sz) = effects.size() {
+                    let reply = size_report::encode_string(report_style, sz);
+                    effects.write_pty(reply.as_bytes());
+                }
+            }
             Action::Enquiry => {
                 if let Some(resp) = effects.enquiry()
                     && !resp.is_empty()
@@ -3552,6 +3630,12 @@ impl ActionHandler for EffectDispatch<'_> {
             Action::PrintAscii(bytes) => self.term.print_ascii_run(bytes),
             Action::Bell
             | Action::Enquiry
+            | Action::SetMode(_)
+            | Action::ResetMode(_)
+            | Action::RestoreMode(_)
+            | Action::FullReset
+            | Action::SizeReport(_)
+            | Action::ResizeWindow(_)
             | Action::RequestMode(_)
             | Action::RequestModeUnknown(_)
             | Action::DeviceAttributes(_)

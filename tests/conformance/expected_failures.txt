@@ -186,11 +186,6 @@ c_abi::selection_gesture::get_multi
 c_abi::selection_gesture::get_multi_returns_first_failing_index
 c_abi::selection_gesture::lifecycle_and_get
 c_abi::selection_gesture::release_without_ref_marks_dragged
-c_abi::size_report::csi_14_t
-c_abi::size_report::insufficient_buffer
-c_abi::size_report::mode_2048
-c_abi::size_report::null_buffer
-c_abi::size_report::null_size
 c_abi::snapshot::callbacks_stop_at_finish_and_map_io_failures
 c_abi::snapshot::decoder_compresses_history_when_requested
 c_abi::snapshot::decoder_option_and_empty_source
@@ -217,8 +212,6 @@ c_abi::terminal::get_mouse_shift_capture
 c_abi::terminal::get_title_set_via_vt_write
 c_abi::terminal::get_vt_processing_error
 c_abi::terminal::kitty_clipboard_write_via_c_effects
-c_abi::terminal::mode_2048_enable_and_disable_use_c_callbacks
-c_abi::terminal::mode_2048_enable_tolerates_missing_c_callbacks
 c_abi::terminal::pwd_changed_without_callback_is_silent
 c_abi::terminal::resize
 c_abi::terminal::resize_disables_synchronized_output
@@ -268,10 +261,8 @@ c_abi::terminal::set_pwd_changed_callback
 c_abi::terminal::set_render_hold_callback
 c_abi::terminal::set_reset_callback
 c_abi::terminal::set_resize_pull_scrollback
-c_abi::terminal::set_resize_window_callback
 c_abi::terminal::set_scrollback_limits
 c_abi::terminal::set_semantic_prompt_callback
-c_abi::terminal::set_size_callback
 c_abi::terminal::set_terminfo_name_option
 c_abi::terminal::set_title_changed_callback
 c_abi::terminal::set_unknown_sequence_callback
