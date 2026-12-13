@@ -203,7 +203,6 @@ c_abi::terminal::continuation_runtime_reconfiguration_recovers_safely
 c_abi::terminal::get_color_default_returns_no_value_when_unset
 c_abi::terminal::get_color_default_vs_effective_with_override
 c_abi::terminal::get_color_palette_default_vs_current
-c_abi::terminal::get_configured_scrollback_limits
 c_abi::terminal::get_cursor_at_prompt
 c_abi::terminal::get_memory_usage
 c_abi::terminal::get_memory_usage_size_rule
@@ -261,7 +260,6 @@ c_abi::terminal::set_pwd_changed_callback
 c_abi::terminal::set_render_hold_callback
 c_abi::terminal::set_reset_callback
 c_abi::terminal::set_resize_pull_scrollback
-c_abi::terminal::set_scrollback_limits
 c_abi::terminal::set_semantic_prompt_callback
 c_abi::terminal::set_terminfo_name_option
 c_abi::terminal::set_title_changed_callback

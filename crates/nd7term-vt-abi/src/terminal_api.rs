@@ -10,7 +10,8 @@ use core::ptr;
 
 use nd7term::action::{Mode, ResizeWindow};
 use nd7term::grid::{
-    ColorScheme, Config, DeviceAttributes, Effects, Page, ScreenId, Style, StyleColor, Terminal,
+    ColorScheme, Config, DEFAULT_MAX_SCROLLBACK_BYTES, DeviceAttributes, Effects, Page, ScreenId,
+    Style, StyleColor, Terminal,
 };
 use nd7term::modes::{ModeTag, default_configurable};
 use nd7term::size_report::{self, Size as SizeReportSize, Style as SizeReportStyle};
@@ -326,7 +327,12 @@ pub unsafe extern "C" fn ghostty_terminal_reset(terminal: GhosttyTerminal) {
     }
     // SAFETY: Caller guarantees `terminal` is a live `TerminalHandle`.
     let handle = unsafe { &mut *terminal.cast::<TerminalHandle>() };
+    let was_sync = handle.term.get_mode(Mode::SynchronizedOutput);
     handle.term.full_reset();
+    if was_sync && let Some(cb) = handle.cbs.render_hold {
+        // SAFETY: Invoking caller-registered C callback.
+        unsafe { cb(terminal, handle.cbs.userdata, false) };
+    }
 }
 
 /// Read a single data field from a terminal.
@@ -385,6 +391,20 @@ pub unsafe extern "C" fn ghostty_terminal_get(
             GHOSTTY_TERMINAL_DATA_TOTAL_ROWS => *out.cast::<usize>() = term.total_rows(),
             GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS => {
                 *out.cast::<usize>() = term.scrollback_rows();
+            }
+            GHOSTTY_TERMINAL_DATA_WIDTH_PX => *out.cast::<u32>() = term.width_px(),
+            GHOSTTY_TERMINAL_DATA_HEIGHT_PX => *out.cast::<u32>() = term.height_px(),
+            GHOSTTY_TERMINAL_DATA_SCROLLBACK_MAX_BYTES => {
+                let Some(max) = term.scrollback_max_bytes() else {
+                    return GHOSTTY_NO_VALUE;
+                };
+                *out.cast::<usize>() = max;
+            }
+            GHOSTTY_TERMINAL_DATA_SCROLLBACK_MAX_LINES => {
+                let Some(max) = term.scrollback_max_lines() else {
+                    return GHOSTTY_NO_VALUE;
+                };
+                *out.cast::<usize>() = max;
             }
             GHOSTTY_TERMINAL_DATA_VT_GROUND => *out.cast::<bool>() = term.is_vt_ground(),
             GHOSTTY_TERMINAL_DATA_CONTINUATION_MAX_BYTES => {
@@ -1054,6 +1074,38 @@ pub unsafe extern "C" fn ghostty_terminal_set(
                 return GHOSTTY_INVALID_VALUE;
             }
             handle.term.set_mode_default(mode, cfg.value);
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES => {
+            let max_bytes = if value.is_null() {
+                Some(DEFAULT_MAX_SCROLLBACK_BYTES)
+            } else {
+                // SAFETY: `SCROLLBACK_MAX_BYTES` takes `*const usize`.
+                let v = unsafe { *value.cast::<usize>() };
+                if v == usize::MAX { None } else { Some(v) }
+            };
+            handle.term.set_scrollback_max_bytes(max_bytes);
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES => {
+            let max_lines = if value.is_null() {
+                None
+            } else {
+                // SAFETY: `SCROLLBACK_MAX_LINES` takes `*const usize`.
+                let v = unsafe { *value.cast::<usize>() };
+                if v == usize::MAX { None } else { Some(v) }
+            };
+            handle.term.set_scrollback_max_lines(max_lines);
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_TERMINAL_OPT_RESIZE_PULL_SCROLLBACK => {
+            let pull = if value.is_null() {
+                true
+            } else {
+                // SAFETY: `RESIZE_PULL_SCROLLBACK` takes `*const bool`.
+                unsafe { *value.cast::<bool>() }
+            };
+            handle.term.set_resize_pull_scrollback(pull);
             GHOSTTY_SUCCESS
         }
         GHOSTTY_TERMINAL_OPT_CONTINUATION_MAX_BYTES => {

@@ -24,7 +24,10 @@ use crate::unicode::{GraphemeBreak, codepoint_width, properties as unicode_prope
 /// Default rows allocated per standard page.
 pub const PAGE_ROWS: u16 = 256;
 
-/// Default maximum scrollback pages in the S1 prototype (byte cap lands in T3).
+/// Default maximum scrollback bytes (matching Ghostty `Terminal.Options.max_scrollback_bytes`).
+pub const DEFAULT_MAX_SCROLLBACK_BYTES: usize = 10_000;
+
+/// Default maximum scrollback pages cap when `scrollback_max_bytes` is unset.
 pub const DEFAULT_MAX_SCROLLBACK_PAGES: usize = 64;
 
 /// Maximum suffix codepoints stored per cell in a grapheme cluster (matching Ghostty's cap).
@@ -459,6 +462,7 @@ pub struct HyperlinkEntry {
 pub struct Page {
     cols: u16,
     rows_cap: u16,
+    next_cell_row: u16,
     rows: Vec<PackedRow>,
     cells: Vec<PackedCell>,
     styles: StyleSet,
@@ -479,6 +483,7 @@ impl Page {
         Box::new(Self {
             cols,
             rows_cap,
+            next_cell_row: 0,
             rows: Vec::with_capacity(usize::from(rows_cap)),
             cells: vec![PackedCell::EMPTY; total_cells],
             styles: StyleSet::new(),
@@ -501,16 +506,42 @@ impl Page {
 
     #[inline]
     pub fn has_capacity(&self) -> bool {
-        self.rows.len() < usize::from(self.rows_cap)
+        self.next_cell_row < self.rows_cap
     }
 
     /// Push a blank row onto the page, returning its page-local row index.
     #[inline]
     pub fn push_blank_row(&mut self) -> u16 {
-        let idx = self.rows.len() as u16;
-        let start = usize::from(idx) * usize::from(self.cols);
+        let slot = self.next_cell_row;
+        self.next_cell_row += 1;
+        let start = usize::from(slot) * usize::from(self.cols);
+        let y = self.rows.len() as u16;
         self.rows.push(PackedRow::new(start as u32));
-        idx
+        y
+    }
+
+    /// Drop `count` oldest rows from the front of this page, freeing their grapheme/hyperlink entries.
+    pub fn drop_front_rows(&mut self, count: usize) {
+        let n = count.min(self.rows.len());
+        if n == 0 {
+            return;
+        }
+        for y in 0..n {
+            let row = self.rows[y];
+            if row.grapheme() || row.hyperlink() {
+                let start = row.cell_start();
+                for col in 0..usize::from(self.cols) {
+                    let idx = start + col;
+                    if row.grapheme() {
+                        self.graphemes.remove(&idx);
+                    }
+                    if row.hyperlink() {
+                        self.cell_hyperlinks.remove(&idx);
+                    }
+                }
+            }
+        }
+        self.rows.drain(0..n);
     }
 
     #[inline]
@@ -1155,7 +1186,12 @@ impl InactiveScreen {
 pub struct Terminal {
     cols: u16,
     rows: u16,
+    width_px: u32,
+    height_px: u32,
     max_scrollback_pages: usize,
+    scrollback_max_bytes: Option<usize>,
+    scrollback_max_lines: Option<usize>,
+    resize_pull_scrollback: bool,
     active_screen: ScreenId,
     inactive_screen: Option<Box<InactiveScreen>>,
     pages: VecDeque<Box<Page>>,
@@ -1198,7 +1234,12 @@ impl Terminal {
         Self {
             cols,
             rows,
+            width_px: 0,
+            height_px: 0,
             max_scrollback_pages: config.max_scrollback_pages,
+            scrollback_max_bytes: Some(DEFAULT_MAX_SCROLLBACK_BYTES),
+            scrollback_max_lines: None,
+            resize_pull_scrollback: true,
             active_screen: ScreenId::Primary,
             inactive_screen: None,
             pages,
@@ -1234,6 +1275,115 @@ impl Terminal {
     #[inline]
     pub fn rows(&self) -> u16 {
         self.rows
+    }
+
+    #[inline]
+    pub fn width_px(&self) -> u32 {
+        self.width_px
+    }
+
+    #[inline]
+    pub fn height_px(&self) -> u32 {
+        self.height_px
+    }
+
+    #[inline]
+    pub fn scrollback_max_bytes(&self) -> Option<usize> {
+        self.scrollback_max_bytes
+    }
+
+    #[inline]
+    pub fn scrollback_max_lines(&self) -> Option<usize> {
+        self.scrollback_max_lines
+    }
+
+    #[inline]
+    pub fn resize_pull_scrollback(&self) -> bool {
+        self.resize_pull_scrollback
+    }
+
+    #[inline]
+    pub fn set_resize_pull_scrollback(&mut self, pull: bool) {
+        self.resize_pull_scrollback = pull;
+    }
+
+    /// Set the primary screen's maximum scrollback bytes (`None` = unlimited).
+    pub fn set_scrollback_max_bytes(&mut self, max_bytes: Option<usize>) {
+        self.scrollback_max_bytes = max_bytes;
+        self.prune_primary_scrollback();
+    }
+
+    /// Set the primary screen's maximum scrollback line count (`None` = unlimited).
+    pub fn set_scrollback_max_lines(&mut self, max_lines: Option<usize>) {
+        self.scrollback_max_lines = max_lines;
+        self.prune_primary_scrollback();
+    }
+
+    #[inline]
+    fn primary_allows_scrollback(&self) -> bool {
+        self.scrollback_max_bytes != Some(0) && self.scrollback_max_lines != Some(0)
+    }
+
+    /// Prune oldest scrollback rows on the primary screen to respect configured byte/line/page caps.
+    fn prune_primary_scrollback(&mut self) {
+        let cols = usize::from(self.cols);
+        let rows = usize::from(self.rows);
+        let max_bytes = self.scrollback_max_bytes;
+        let max_lines = self.scrollback_max_lines;
+        let max_pages = self.max_scrollback_pages;
+        let (pages, total_rows) = if self.active_screen == ScreenId::Primary {
+            (&mut self.pages, &mut self.total_rows)
+        } else if let Some(other) = self.inactive_screen.as_deref_mut() {
+            (&mut other.pages, &mut other.total_rows)
+        } else {
+            return;
+        };
+
+        let row_bytes = cols.saturating_mul(8).saturating_add(8).max(1);
+        let mut allowed_sb = usize::MAX;
+        if let Some(b) = max_bytes {
+            allowed_sb = allowed_sb.min(b / row_bytes);
+        }
+        if let Some(l) = max_lines {
+            allowed_sb = allowed_sb.min(l);
+        }
+
+        let current_sb = total_rows.saturating_sub(rows);
+        if current_sb > allowed_sb {
+            let mut to_drop = current_sb - allowed_sb;
+            while to_drop > 0 {
+                let page_count = pages.len();
+                let Some(front) = pages.front_mut() else {
+                    break;
+                };
+                let flen = usize::from(front.rows_len());
+                if flen <= to_drop && page_count > 1 {
+                    pages.pop_front();
+                    *total_rows -= flen;
+                    to_drop -= flen;
+                } else {
+                    front.drop_front_rows(to_drop);
+                    *total_rows -= to_drop;
+                    let empty = front.rows_len() == 0;
+                    if empty && page_count > 1 {
+                        pages.pop_front();
+                    }
+                    break;
+                }
+            }
+        }
+
+        // Also enforce legacy page cap when byte limit is unlimited.
+        if max_bytes.is_none() && max_lines.is_none() {
+            while pages.len() > max_pages + 1 {
+                let front_rows = usize::from(pages.front().map_or(0, |p| p.rows_len()));
+                if total_rows.saturating_sub(front_rows) < rows {
+                    break;
+                }
+                pages.pop_front();
+                *total_rows -= front_rows;
+            }
+        }
     }
 
     #[inline]
@@ -1672,15 +1822,7 @@ impl Terminal {
         tail.row_mut(ly).expect("row exists").set_dirty(true);
         self.total_rows += 1;
 
-        // Prune oldest scrollback pages beyond page cap (always keep active rows intact).
-        while self.pages.len() > self.max_scrollback_pages + 1 {
-            let front_rows = usize::from(self.pages.front().map_or(0, |p| p.rows_len()));
-            if self.total_rows.saturating_sub(front_rows) < usize::from(self.rows) {
-                break;
-            }
-            self.pages.pop_front();
-            self.total_rows -= front_rows;
-        }
+        self.prune_primary_scrollback();
 
         // All active rows shifted visually.
         for y in 0..self.rows {
@@ -2028,6 +2170,7 @@ impl Terminal {
         }
         let region = self.scrolling_region;
         if self.active_screen == ScreenId::Primary
+            && self.primary_allows_scrollback()
             && region.top == 0
             && !region.has_left_right(self.cols)
         {
@@ -2491,9 +2634,10 @@ impl Terminal {
         {
             if region.top == 0
                 && !region.has_left_right(self.cols)
-                && (self.active_screen == ScreenId::Primary || region.bottom == 0)
+                && ((self.active_screen == ScreenId::Primary && self.primary_allows_scrollback())
+                    || region.bottom == 0)
             {
-                if self.active_screen == ScreenId::Primary {
+                if self.active_screen == ScreenId::Primary && self.primary_allows_scrollback() {
                     self.scroll_above_into_scrollback(region.bottom);
                 } else {
                     let blank = self.blank_cell();
