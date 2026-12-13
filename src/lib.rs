@@ -11,6 +11,7 @@
 
 pub mod grid;
 pub mod parser;
+pub mod sgr;
 pub mod stream;
 pub mod width;
 

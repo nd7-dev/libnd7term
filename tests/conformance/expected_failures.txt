@@ -202,9 +202,6 @@ c_abi::selection_gesture::get_multi
 c_abi::selection_gesture::get_multi_returns_first_failing_index
 c_abi::selection_gesture::lifecycle_and_get
 c_abi::selection_gesture::release_without_ref_marks_dragged
-c_abi::sgr::alloc
-c_abi::sgr::attribute_tag
-c_abi::sgr::simple_params_no_seps
 c_abi::size_report::csi_14_t
 c_abi::size_report::insufficient_buffer
 c_abi::size_report::mode_2048
