@@ -1,0 +1,241 @@
+/*
+ * Offline ABI differential driver & throughput bench harness.
+ *
+ * Written solely against `<ghostty/vt.h>` so the exact same C source compiles
+ * and links against either `libghostty-vt` (offline oracle) or `nd7term-vt-abi`.
+ */
+
+#include <ghostty/vt.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static uint8_t *read_all_stdin(size_t *out_len) {
+    size_t cap = 65536;
+    size_t len = 0;
+    uint8_t *buf = malloc(cap);
+    if (!buf) return NULL;
+    for (;;) {
+        if (len == cap) {
+            cap *= 2;
+            uint8_t *next = realloc(buf, cap);
+            if (!next) {
+                free(buf);
+                return NULL;
+            }
+            buf = next;
+        }
+        size_t n = fread(buf + len, 1, cap - len, stdin);
+        len += n;
+        if (n == 0) break;
+    }
+    *out_len = len;
+    return buf;
+}
+
+static uint8_t *read_file(const char *path, size_t *out_len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return NULL;
+    }
+    long sz = ftell(f);
+    if (sz < 0) {
+        fclose(f);
+        return NULL;
+    }
+    rewind(f);
+    uint8_t *buf = malloc((size_t)sz + 1);
+    if (!buf) {
+        fclose(f);
+        return NULL;
+    }
+    size_t n = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    *out_len = n;
+    return buf;
+}
+
+static void print_color(GhosttyStyleColor c) {
+    switch (c.tag) {
+        case GHOSTTY_STYLE_COLOR_NONE:
+            printf("-");
+            break;
+        case GHOSTTY_STYLE_COLOR_PALETTE:
+            printf("p%u", (unsigned)c.value.palette);
+            break;
+        case GHOSTTY_STYLE_COLOR_RGB:
+            printf("#%02x%02x%02x",
+                   (unsigned)c.value.rgb.r,
+                   (unsigned)c.value.rgb.g,
+                   (unsigned)c.value.rgb.b);
+            break;
+        default:
+            printf("?%u", (unsigned)c.tag);
+            break;
+    }
+}
+
+static double now_secs(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+int main(int argc, char **argv) {
+    uint16_t cols = 80;
+    uint16_t rows = 24;
+    bool dump_styles = true;
+    int bench_iters = 0;
+    const char *input_path = NULL;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--cols") == 0 && i + 1 < argc) {
+            cols = (uint16_t)atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--rows") == 0 && i + 1 < argc) {
+            rows = (uint16_t)atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--no-styles") == 0) {
+            dump_styles = false;
+        } else if (strcmp(argv[i], "--bench") == 0 && i + 1 < argc) {
+            bench_iters = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--input") == 0 && i + 1 < argc) {
+            input_path = argv[++i];
+        } else {
+            fprintf(stderr, "usage: %s [--cols N] [--rows N] [--no-styles] [--bench ITERS] [--input FILE]\n", argv[0]);
+            return 2;
+        }
+    }
+
+    size_t len = 0;
+    uint8_t *input = input_path ? read_file(input_path, &len) : read_all_stdin(&len);
+    if (!input) {
+        fprintf(stderr, "error: failed to read input\n");
+        return 1;
+    }
+
+    if (bench_iters > 0) {
+        double best = 1e9;
+        double total = 0.0;
+        for (int it = 0; it < bench_iters; it++) {
+            GhosttyTerminal term = NULL;
+            if (ghostty_terminal_new(NULL, &term, cols, rows) != GHOSTTY_SUCCESS) {
+                fprintf(stderr, "error: ghostty_terminal_new failed\n");
+                free(input);
+                return 1;
+            }
+            double t0 = now_secs();
+            ghostty_terminal_vt_write(term, input, len);
+            double dt = now_secs() - t0;
+            if (dt < best) best = dt;
+            total += dt;
+            ghostty_terminal_free(term);
+        }
+        double mean = total / (double)bench_iters;
+        double mib = (double)len / (1024.0 * 1024.0);
+        printf("bytes=%zu iters=%d best_s=%.6f mean_s=%.6f best_mib_s=%.2f mean_mib_s=%.2f\n",
+               len, bench_iters, best, mean, mib / best, mib / mean);
+        free(input);
+        return 0;
+    }
+
+    GhosttyTerminal term = NULL;
+    GhosttyResult rc = ghostty_terminal_new(NULL, &term, cols, rows);
+    if (rc != GHOSTTY_SUCCESS) {
+        fprintf(stderr, "error: ghostty_terminal_new returned %d\n", (int)rc);
+        free(input);
+        return 1;
+    }
+
+    ghostty_terminal_vt_write(term, input, len);
+    free(input);
+
+    uint16_t cx = 0, cy = 0, got_cols = 0, got_rows = 0;
+    bool pending_wrap = false;
+    size_t sb_rows = 0;
+    ghostty_terminal_get(term, GHOSTTY_TERMINAL_DATA_COLS, &got_cols);
+    ghostty_terminal_get(term, GHOSTTY_TERMINAL_DATA_ROWS, &got_rows);
+    ghostty_terminal_get(term, GHOSTTY_TERMINAL_DATA_CURSOR_X, &cx);
+    ghostty_terminal_get(term, GHOSTTY_TERMINAL_DATA_CURSOR_Y, &cy);
+    ghostty_terminal_get(term, GHOSTTY_TERMINAL_DATA_CURSOR_PENDING_WRAP, &pending_wrap);
+    ghostty_terminal_get(term, GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS, &sb_rows);
+
+    printf("cols=%u rows=%u cursor=%u,%u pending_wrap=%d scrollback=%zu\n",
+           (unsigned)got_cols, (unsigned)got_rows,
+           (unsigned)cx, (unsigned)cy,
+           pending_wrap ? 1 : 0, sb_rows);
+
+    GhosttyFormatter fmt = NULL;
+    rc = ghostty_formatter_terminal_new(NULL, &fmt, term);
+    if (rc != GHOSTTY_SUCCESS) {
+        fprintf(stderr, "error: ghostty_formatter_terminal_new returned %d\n", (int)rc);
+        ghostty_terminal_free(term);
+        return 1;
+    }
+
+    uint8_t *buf = NULL;
+    size_t out_len = 0;
+    rc = ghostty_formatter_format_alloc(fmt, NULL, &buf, &out_len);
+    if (rc != GHOSTTY_SUCCESS) {
+        fprintf(stderr, "error: ghostty_formatter_format_alloc returned %d\n", (int)rc);
+        ghostty_formatter_free(fmt);
+        ghostty_terminal_free(term);
+        return 1;
+    }
+    printf("--- PLAIN ---\n");
+    if (buf && out_len > 0) {
+        fwrite(buf, 1, out_len, stdout);
+    }
+    printf("\n--- META ---\n");
+    ghostty_free(NULL, buf, out_len);
+    ghostty_formatter_free(fmt);
+
+    if (dump_styles) {
+        for (uint16_t y = 0; y < got_rows; y++) {
+            GhosttyGridRef r0 = {0};
+            GhosttyPoint pt0 = {
+                .tag = GHOSTTY_POINT_TAG_ACTIVE,
+                .value = {.coordinate = {.x = 0, .y = y}},
+            };
+            if (ghostty_terminal_grid_ref(term, pt0, &r0) != GHOSTTY_SUCCESS) continue;
+            GhosttyRow row = 0;
+            bool wrap = false;
+            ghostty_grid_ref_row(&r0, &row);
+            ghostty_row_get(row, GHOSTTY_ROW_DATA_WRAP, &wrap);
+            if (wrap) {
+                printf("row %u: wrap=1\n", (unsigned)y);
+            }
+            for (uint16_t x = 0; x < got_cols; x++) {
+                GhosttyGridRef ref = {0};
+                GhosttyPoint pt = {
+                    .tag = GHOSTTY_POINT_TAG_ACTIVE,
+                    .value = {.coordinate = {.x = x, .y = y}},
+                };
+                if (ghostty_terminal_grid_ref(term, pt, &ref) != GHOSTTY_SUCCESS) continue;
+                GhosttyCell cell = 0;
+                ghostty_grid_ref_cell(&ref, &cell);
+                GhosttyCellWide wide = GHOSTTY_CELL_WIDE_NARROW;
+                ghostty_cell_get(cell, GHOSTTY_CELL_DATA_WIDE, &wide);
+                GhosttyStyle st;
+                ghostty_style_default(&st);
+                ghostty_grid_ref_style(&ref, &st);
+                bool non_default_style = !ghostty_style_is_default(&st);
+                if (non_default_style || wide != GHOSTTY_CELL_WIDE_NARROW) {
+                    printf("cell %u,%u: w=%d fg=", (unsigned)x, (unsigned)y, (int)wide);
+                    print_color(st.fg_color);
+                    printf(" bg=");
+                    print_color(st.bg_color);
+                    printf(" ul=");
+                    print_color(st.underline_color);
+                    printf(" flags=0x%04x\n", (unsigned)(st.flags & 0x07FF));
+                }
+            }
+        }
+    }
+
+    ghostty_terminal_free(term);
+    return 0;
+}
