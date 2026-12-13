@@ -11,6 +11,7 @@
 
 pub mod action;
 pub mod grid;
+pub mod modes;
 pub mod osc;
 pub mod parser;
 pub mod sgr;

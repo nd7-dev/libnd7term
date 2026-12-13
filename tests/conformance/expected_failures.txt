@@ -64,13 +64,6 @@ c_abi::key_event::set
 c_abi::key_event::win32
 c_abi::main::null_value_resets_encoder_options
 c_abi::main::out_of_range_enum_values_return_invalid_value
-c_abi::modes::encode_ansi
-c_abi::modes::encode_dec_reset
-c_abi::modes::encode_dec_set
-c_abi::modes::encode_insufficient_buffer
-c_abi::modes::encode_invalid_state
-c_abi::modes::encode_not_recognized
-c_abi::modes::encode_null_buffer
 c_abi::mouse_encode::alloc
 c_abi::mouse_encode::encode_motion_dedupe_and_reset
 c_abi::mouse_encode::encode_motion_dedupe_survives_unchanged_syncs

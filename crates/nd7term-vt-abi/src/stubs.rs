@@ -456,17 +456,6 @@ pub unsafe extern "C" fn ghostty_kitty_graphics_placement_viewport_pos(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_mode_report_encode(
-    _mode: GhosttyMode,
-    _state: GhosttyModeReportState,
-    _buf: *mut u8,
-    _buf_len: usize,
-    _out_written: *mut usize,
-) -> GhosttyResult {
-    GHOSTTY_UNSUPPORTED
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ghostty_mouse_encoder_encode(
     _encoder: GhosttyMouseEncoder,
     _event: GhosttyMouseEvent,

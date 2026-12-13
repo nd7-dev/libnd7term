@@ -588,6 +588,44 @@ pub unsafe extern "C" fn ghostty_unicode_grapheme_width(
     res.len
 }
 
+/// Encode a DECRPM mode report (`CSI [?] Ps ; Pm $ y`) into `buf`.
+///
+/// # Safety
+/// `out_written` must be writable when non-null; when `buf` is non-null, it must be writable
+/// for at least `buf_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_mode_report_encode(
+    mode: GhosttyMode,
+    state: GhosttyModeReportState,
+    buf: *mut u8,
+    buf_len: usize,
+    out_written: *mut usize,
+) -> GhosttyResult {
+    if out_written.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    let Some(report_state) = nd7term::modes::ModeReportState::from_i32(state.0) else {
+        return GHOSTTY_INVALID_VALUE;
+    };
+    let report = nd7term::modes::ModeReport {
+        tag: nd7term::modes::ModeTag::from_packed(mode),
+        state: report_state,
+    };
+    let (encoded, len) = report.encode_array();
+    if buf.is_null() || buf_len < len {
+        // SAFETY: Caller guarantees `out_written` is writable.
+        unsafe { *out_written = len };
+        return GHOSTTY_OUT_OF_SPACE;
+    }
+    // SAFETY: Caller guarantees `buf` is writable for at least `len` bytes and
+    // `out_written` is writable.
+    unsafe {
+        core::ptr::copy_nonoverlapping(encoded.as_ptr(), buf, len);
+        *out_written = len;
+    }
+    GHOSTTY_SUCCESS
+}
+
 /// Set a terminal option (`NULL` value restores the option's default).
 ///
 /// # Safety
