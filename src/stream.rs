@@ -158,6 +158,29 @@ pub trait Handler {
     /// Dispatch a CSI sequence.
     fn csi_dispatch(&mut self, csi: Csi<'_>);
 
+    /// Fast-path semicolon-only SGR (`CSI Ps ; ... m`, `params_sep == 0`).
+    #[inline]
+    fn csi_sgr_semi(&mut self, params: &[u16]) {
+        self.csi_dispatch(Csi {
+            intermediates: &[],
+            params,
+            params_sep: 0,
+            final_byte: b'm',
+        });
+    }
+
+    /// Fast-path cursor position (`CSI row ; col H` / `f`, 1-based raw params where `0` means `1`).
+    #[inline]
+    fn csi_cup(&mut self, row: u16, col: u16) {
+        let params = [row, col];
+        self.csi_dispatch(Csi {
+            intermediates: &[],
+            params: &params,
+            params_sep: 0,
+            final_byte: b'H',
+        });
+    }
+
     /// Dispatch an ESC sequence.
     fn esc_dispatch(&mut self, esc: Esc<'_>);
 
@@ -357,41 +380,62 @@ fn count_non_control(bytes: &[u8]) -> usize {
 /// Returns total bytes consumed (including `\x1b[`), or `0` to fall back to `Parser::advance`.
 #[inline]
 fn try_fast_csi(input: &[u8], handler: &mut impl Handler) -> usize {
-    if input.len() < 3 || input[1] != b'[' {
+    let len = input.len();
+    if len < 3 || input[1] != b'[' {
         return 0;
     }
+    // Ultra-common SGR reset shortcuts (`\x1b[m` and `\x1b[0m`) without touching `params`.
+    let b2 = input[2];
+    if b2 == b'm' {
+        handler.csi_sgr_semi(&[]);
+        return 3;
+    }
+    if b2 == b'0' && len >= 4 && input[3] == b'm' {
+        const ZERO: [u16; 1] = [0];
+        handler.csi_sgr_semi(&ZERO);
+        return 4;
+    }
+
     let mut params = [0u16; MAX_PARAMS];
     let mut nparams = 0usize;
-    let mut acc = 0u16;
+    let mut acc = 0u32;
     let mut has_digits = false;
     let mut j = 2usize;
-    let len = input.len();
     while j < len {
         let c = input[j];
-        if c.is_ascii_digit() {
-            acc = acc.saturating_mul(10).saturating_add(u16::from(c - b'0'));
+        let d = c.wrapping_sub(b'0');
+        if d <= 9 {
+            if acc <= u32::from(u16::MAX) {
+                acc = acc * 10 + u32::from(d);
+            }
             has_digits = true;
             j += 1;
         } else if c == b';' {
             if nparams + 1 >= MAX_PARAMS {
                 return 0;
             }
-            params[nparams] = acc;
+            params[nparams] = acc.min(u32::from(u16::MAX)) as u16;
             nparams += 1;
             acc = 0;
             has_digits = false;
             j += 1;
         } else if (0x40..=0x7E).contains(&c) {
             if has_digits || nparams > 0 {
-                params[nparams] = acc;
+                params[nparams] = acc.min(u32::from(u16::MAX)) as u16;
                 nparams += 1;
             }
-            handler.csi_dispatch(Csi {
-                intermediates: &[],
-                params: &params[..nparams],
-                params_sep: 0,
-                final_byte: c,
-            });
+            if c == b'm' {
+                handler.csi_sgr_semi(&params[..nparams]);
+            } else if c == b'H' && nparams == 2 {
+                handler.csi_cup(params[0], params[1]);
+            } else {
+                handler.csi_dispatch(Csi {
+                    intermediates: &[],
+                    params: &params[..nparams],
+                    params_sep: 0,
+                    final_byte: c,
+                });
+            }
             return j + 1;
         } else {
             return 0;
@@ -748,19 +792,35 @@ impl Stream {
             // 3. Ground state fast path: batch printable ASCII runs (0x20..=0x7E).
             let b0 = input[i];
             if (0x20..=0x7E).contains(&b0) {
-                let ascii_run = count_printable_ascii(&input[i..]);
-                let after = i + ascii_run;
-                if after + 1 < len && input[after] == b'\r' && input[after + 1] == b'\n' {
-                    let consumed = handler.print_ascii_lines(&input[i..], ascii_run);
-                    if consumed > 0 {
-                        i += consumed;
+                if i + 1 < len && !(0x20..=0x7E).contains(&input[i + 1]) {
+                    let next = input[i + 1];
+                    if next == b'\r' && i + 2 < len && input[i + 2] == b'\n' {
+                        let consumed = handler.print_ascii_lines(&input[i..], 1);
+                        if consumed > 0 {
+                            i += consumed;
+                        } else {
+                            handler.print_ascii(&input[i..i + 1]);
+                            i += 1;
+                        }
+                    } else {
+                        handler.print_ascii(&input[i..i + 1]);
+                        i += 1;
+                    }
+                } else {
+                    let ascii_run = count_printable_ascii(&input[i..]);
+                    let after = i + ascii_run;
+                    if after + 1 < len && input[after] == b'\r' && input[after + 1] == b'\n' {
+                        let consumed = handler.print_ascii_lines(&input[i..], ascii_run);
+                        if consumed > 0 {
+                            i += consumed;
+                        } else {
+                            handler.print_ascii(&input[i..after]);
+                            i = after;
+                        }
                     } else {
                         handler.print_ascii(&input[i..after]);
                         i = after;
                     }
-                } else {
-                    handler.print_ascii(&input[i..after]);
-                    i = after;
                 }
                 if i >= len {
                     break;
@@ -770,13 +830,19 @@ impl Stream {
             // 4. Handle the next non-printable-ASCII byte in Ground.
             let b = input[i];
             if b == 0x1B {
-                let consumed = try_fast_csi(&input[i..], handler);
-                if consumed > 0 {
-                    i += consumed;
-                } else {
+                loop {
+                    let consumed = try_fast_csi(&input[i..], handler);
+                    if consumed > 0 {
+                        i += consumed;
+                        if i < len && input[i] == 0x1B {
+                            continue;
+                        }
+                        break;
+                    }
                     let mut adapter = ParserAdapter { handler };
-                    self.parser.advance(b, &mut adapter);
+                    self.parser.advance(0x1B, &mut adapter);
                     i += 1;
+                    break;
                 }
             } else if b < 0x20 {
                 handler.execute(b);

@@ -440,16 +440,13 @@ impl PackedRow {
 
 /// Per-page interned style table (`id 0` is always `Style::default()`).
 ///
-/// Uses a compact power-of-two open-addressed index (zero SipHash overhead) plus
-/// a single-entry MRU cache so consecutive runs with the same style resolve in
-/// one comparison.
+/// Uses a low-load-factor (`<= 25%`) power-of-two open-addressed index so
+/// repeated style lookups resolve read-only on probe 0 without SipHash overhead.
 #[derive(Debug, Clone)]
 pub struct StyleSet {
     styles: Vec<Style>,
     /// Power-of-two open-addressed table storing `0` for empty or `style_id` (`1..`).
     buckets: Vec<u16>,
-    last_style: Style,
-    last_id: u16,
 }
 
 impl Default for StyleSet {
@@ -463,13 +460,13 @@ impl StyleSet {
         Self {
             styles: vec![Style::default()],
             buckets: Vec::new(),
-            last_style: Style::default(),
-            last_id: 0,
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn grow_buckets(&mut self) {
-        let new_cap = (self.buckets.len() * 2).max(32);
+        let new_cap = (self.buckets.len() * 2).max(64);
         let mask = new_cap - 1;
         let mut next = vec![0u16; new_cap];
         for (id_usize, &st) in self.styles.iter().enumerate().skip(1) {
@@ -487,52 +484,51 @@ impl StyleSet {
         self.styles.len()
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn intern(&mut self, style: Style) -> u16 {
-        if style == self.last_style {
-            return self.last_id;
-        }
         if style.is_default() {
-            self.last_style = style;
-            self.last_id = 0;
             return 0;
         }
         self.intern_non_default(style)
     }
 
+    #[inline]
     fn intern_non_default(&mut self, style: Style) -> u16 {
-        if self.buckets.is_empty() {
-            self.grow_buckets();
-        }
         let hash = style.fast_hash();
-        let mask = self.buckets.len() - 1;
-        let mut slot = hash & mask;
-        loop {
-            let id = self.buckets[slot];
-            if id == 0 {
-                break;
+        let blen = self.buckets.len();
+        if blen > 0 {
+            let mask = blen - 1;
+            let mut slot = hash & mask;
+            loop {
+                let id = self.buckets[slot];
+                if id == 0 {
+                    break;
+                }
+                if self.styles[usize::from(id)] == style {
+                    return id;
+                }
+                slot = (slot + 1) & mask;
             }
-            if self.styles[usize::from(id)] == style {
-                self.last_style = style;
-                self.last_id = id;
-                return id;
+            if self.styles.len() >= usize::from(u16::MAX) {
+                return 0;
             }
-            slot = (slot + 1) & mask;
+            let id = self.styles.len() as u16;
+            self.styles.push(style);
+            if self.styles.len() * 4 >= blen {
+                self.grow_buckets();
+            } else {
+                self.buckets[slot] = id;
+            }
+            return id;
         }
+        self.insert_first(style)
+    }
 
-        if self.styles.len() >= usize::from(u16::MAX) {
-            return 0;
-        }
-        let id = self.styles.len() as u16;
-        self.styles.push(style);
-        if self.styles.len() * 2 >= self.buckets.len() {
-            self.grow_buckets();
-        } else {
-            self.buckets[slot] = id;
-        }
-        self.last_style = style;
-        self.last_id = id;
-        id
+    #[cold]
+    #[inline(never)]
+    fn insert_first(&mut self, style: Style) -> u16 {
+        self.grow_buckets();
+        self.intern_non_default(style)
     }
 
     #[inline]
@@ -550,8 +546,6 @@ impl StyleSet {
         if !self.buckets.is_empty() {
             self.buckets.fill(0);
         }
-        self.last_style = Style::default();
-        self.last_id = 0;
     }
 }
 

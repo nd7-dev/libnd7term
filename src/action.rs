@@ -693,6 +693,24 @@ pub trait ActionHandler {
         dispatch_execute(byte, self);
     }
 
+    /// Handle a semicolon-only SGR sequence (`CSI Ps ; ... m`, `params_sep == 0`).
+    #[inline]
+    fn handle_sgr_semi(&mut self, params: &[u16]) {
+        self.handle(Action::SetAttributes(SetAttributes {
+            params,
+            params_sep: 0,
+        }));
+    }
+
+    /// Handle a two-parameter CUP sequence (`CSI row ; col H`, raw 1-based params where `0` means `1`).
+    #[inline]
+    fn handle_cup(&mut self, row: u16, col: u16) {
+        self.handle(Action::CursorPos {
+            row: row.max(1),
+            col: col.max(1),
+        });
+    }
+
     /// Consume a leading run of valid non-control UTF-8 bytes in a single pass,
     /// returning bytes consumed (`0` falls back to byte-by-byte decoding).
     #[inline]
@@ -843,6 +861,16 @@ impl<H: ActionHandler> Handler for ActionAdapter<'_, H> {
     #[inline]
     fn csi_dispatch(&mut self, csi: Csi<'_>) {
         dispatch_csi(csi, self.handler);
+    }
+
+    #[inline(always)]
+    fn csi_sgr_semi(&mut self, params: &[u16]) {
+        self.handler.handle_sgr_semi(params);
+    }
+
+    #[inline(always)]
+    fn csi_cup(&mut self, row: u16, col: u16) {
+        self.handler.handle_cup(row, col);
     }
 
     #[inline]

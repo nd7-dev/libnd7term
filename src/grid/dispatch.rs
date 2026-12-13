@@ -767,6 +767,16 @@ impl ActionHandler for EffectDispatch<'_> {
         self.term.print_utf8_bytes(bytes)
     }
 
+    #[inline(always)]
+    fn handle_sgr_semi(&mut self, params: &[u16]) {
+        self.term.apply_sgr_semi(params);
+    }
+
+    #[inline(always)]
+    fn handle_cup(&mut self, row: u16, col: u16) {
+        self.term.set_cursor_pos(row, col);
+    }
+
     #[inline]
     fn handle(&mut self, action: Action<'_>) {
         match action {
@@ -835,6 +845,16 @@ impl ActionHandler for Terminal {
     #[inline(always)]
     fn handle_utf8_bytes(&mut self, bytes: &[u8]) -> usize {
         self.print_utf8_bytes(bytes)
+    }
+
+    #[inline(always)]
+    fn handle_sgr_semi(&mut self, params: &[u16]) {
+        self.apply_sgr_semi(params);
+    }
+
+    #[inline(always)]
+    fn handle_cup(&mut self, row: u16, col: u16) {
+        self.set_cursor_pos(row, col);
     }
 
     #[inline]

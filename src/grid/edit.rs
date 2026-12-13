@@ -836,6 +836,7 @@ impl Terminal {
     }
 
     /// `CUP` / `HVP`: set cursor position (1-indexed, respecting origin mode).
+    #[inline]
     pub(super) fn set_cursor_pos(&mut self, row_req: u16, col_req: u16) {
         self.pending_wrap = false;
         let row = row_req.max(1);
@@ -1689,53 +1690,100 @@ impl Terminal {
         }
     }
 
+    #[inline]
+    pub(super) fn apply_sgr_semi(&mut self, params: &[u16]) {
+        if params.is_empty() {
+            self.cursor_style = Style::default();
+            return;
+        }
+        let mut idx = 0usize;
+        let len = params.len();
+        while idx < len {
+            let p = params[idx];
+            match p {
+                0 => self.cursor_style = Style::default(),
+                1 => self.cursor_style.flags |= style_flags::BOLD,
+                2 => self.cursor_style.flags |= style_flags::FAINT,
+                3 => self.cursor_style.flags |= style_flags::ITALIC,
+                4 => self.cursor_style.set_underline(1),
+                5 | 6 => self.cursor_style.flags |= style_flags::BLINK,
+                7 => self.cursor_style.flags |= style_flags::INVERSE,
+                8 => self.cursor_style.flags |= style_flags::INVISIBLE,
+                9 => self.cursor_style.flags |= style_flags::STRIKETHROUGH,
+                21 => self.cursor_style.set_underline(2),
+                22 => {
+                    self.cursor_style.flags &= !(style_flags::BOLD | style_flags::FAINT);
+                }
+                23 => self.cursor_style.flags &= !style_flags::ITALIC,
+                24 => self.cursor_style.set_underline(0),
+                25 => self.cursor_style.flags &= !style_flags::BLINK,
+                27 => self.cursor_style.flags &= !style_flags::INVERSE,
+                28 => self.cursor_style.flags &= !style_flags::INVISIBLE,
+                29 => self.cursor_style.flags &= !style_flags::STRIKETHROUGH,
+                30..=37 => self.cursor_style.fg = StyleColor::Palette((p - 30) as u8),
+                38 => {
+                    if idx + 2 < len && params[idx + 1] == 5 {
+                        self.cursor_style.fg = StyleColor::Palette(params[idx + 2] as u8);
+                        idx += 3;
+                        continue;
+                    } else if idx + 4 < len && params[idx + 1] == 2 {
+                        self.cursor_style.fg = StyleColor::Rgb(
+                            params[idx + 2] as u8,
+                            params[idx + 3] as u8,
+                            params[idx + 4] as u8,
+                        );
+                        idx += 5;
+                        continue;
+                    }
+                }
+                39 => self.cursor_style.fg = StyleColor::None,
+                40..=47 => self.cursor_style.bg = StyleColor::Palette((p - 40) as u8),
+                48 => {
+                    if idx + 2 < len && params[idx + 1] == 5 {
+                        self.cursor_style.bg = StyleColor::Palette(params[idx + 2] as u8);
+                        idx += 3;
+                        continue;
+                    } else if idx + 4 < len && params[idx + 1] == 2 {
+                        self.cursor_style.bg = StyleColor::Rgb(
+                            params[idx + 2] as u8,
+                            params[idx + 3] as u8,
+                            params[idx + 4] as u8,
+                        );
+                        idx += 5;
+                        continue;
+                    }
+                }
+                49 => self.cursor_style.bg = StyleColor::None,
+                53 => self.cursor_style.flags |= style_flags::OVERLINE,
+                55 => self.cursor_style.flags &= !style_flags::OVERLINE,
+                58 => {
+                    if idx + 2 < len && params[idx + 1] == 5 {
+                        self.cursor_style.underline_color =
+                            StyleColor::Palette(params[idx + 2] as u8);
+                        idx += 3;
+                        continue;
+                    } else if idx + 4 < len && params[idx + 1] == 2 {
+                        self.cursor_style.underline_color = StyleColor::Rgb(
+                            params[idx + 2] as u8,
+                            params[idx + 3] as u8,
+                            params[idx + 4] as u8,
+                        );
+                        idx += 5;
+                        continue;
+                    }
+                }
+                59 => self.cursor_style.underline_color = StyleColor::None,
+                90..=97 => self.cursor_style.fg = StyleColor::Palette((p - 82) as u8),
+                100..=107 => self.cursor_style.bg = StyleColor::Palette((p - 92) as u8),
+                _ => {}
+            }
+            idx += 1;
+        }
+    }
+
     pub(super) fn apply_sgr_attributes(&mut self, sgr: SetAttributes<'_>) {
         if sgr.params_sep == 0 {
-            let params = sgr.params;
-            if params.is_empty() {
-                self.cursor_style = Style::default();
-                return;
-            }
-            for (idx, &p) in params.iter().enumerate() {
-                match p {
-                    0 => self.cursor_style = Style::default(),
-                    1 => self.cursor_style.flags |= style_flags::BOLD,
-                    2 => self.cursor_style.flags |= style_flags::FAINT,
-                    3 => self.cursor_style.flags |= style_flags::ITALIC,
-                    4 => self.cursor_style.set_underline(1),
-                    5 | 6 => self.cursor_style.flags |= style_flags::BLINK,
-                    7 => self.cursor_style.flags |= style_flags::INVERSE,
-                    8 => self.cursor_style.flags |= style_flags::INVISIBLE,
-                    9 => self.cursor_style.flags |= style_flags::STRIKETHROUGH,
-                    21 => self.cursor_style.set_underline(2),
-                    22 => {
-                        self.cursor_style.flags &= !(style_flags::BOLD | style_flags::FAINT);
-                    }
-                    23 => self.cursor_style.flags &= !style_flags::ITALIC,
-                    24 => self.cursor_style.set_underline(0),
-                    25 => self.cursor_style.flags &= !style_flags::BLINK,
-                    27 => self.cursor_style.flags &= !style_flags::INVERSE,
-                    28 => self.cursor_style.flags &= !style_flags::INVISIBLE,
-                    29 => self.cursor_style.flags &= !style_flags::STRIKETHROUGH,
-                    30..=37 => self.cursor_style.fg = StyleColor::Palette((p - 30) as u8),
-                    39 => self.cursor_style.fg = StyleColor::None,
-                    40..=47 => self.cursor_style.bg = StyleColor::Palette((p - 40) as u8),
-                    49 => self.cursor_style.bg = StyleColor::None,
-                    53 => self.cursor_style.flags |= style_flags::OVERLINE,
-                    55 => self.cursor_style.flags &= !style_flags::OVERLINE,
-                    59 => self.cursor_style.underline_color = StyleColor::None,
-                    90..=97 => self.cursor_style.fg = StyleColor::Palette((p - 82) as u8),
-                    100..=107 => self.cursor_style.bg = StyleColor::Palette((p - 92) as u8),
-                    38 | 48 | 58 => {
-                        self.apply_sgr_parser(SetAttributes {
-                            params: &params[idx..],
-                            params_sep: 0,
-                        });
-                        return;
-                    }
-                    _ => {}
-                }
-            }
+            self.apply_sgr_semi(sgr.params);
             return;
         }
         self.apply_sgr_parser(sgr);
