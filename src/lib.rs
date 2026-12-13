@@ -28,6 +28,7 @@ pub mod search;
 pub mod selection;
 pub mod sgr;
 pub mod size_report;
+pub mod snapshot;
 pub mod stream;
 pub mod stream_continuation;
 pub mod tabstops;

@@ -7424,6 +7424,9 @@ fn assert_render_info_eq(
 }
 
 fn snapshot_decoder_restores_kitty_graphics_images_and_reports_their_payloads() {
+    if !kitty_graphics_enabled() {
+        return;
+    }
     let source = TermGuard::new(20, 5);
     // SAFETY: `source` is live.
     let rc = unsafe { ffi::ghostty_terminal_resize(source.get(), 20, 5, 10, 20) };

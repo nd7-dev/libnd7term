@@ -357,6 +357,22 @@ impl ModeState {
         v
     }
 
+    /// Raw packed `(values, saved, default)` bits for snapshot serialization.
+    #[inline]
+    pub(crate) const fn to_raw(self) -> [u64; 3] {
+        [self.values.0, self.saved.0, self.default.0]
+    }
+
+    /// Reconstruct `ModeState` from raw snapshot bits.
+    #[inline]
+    pub(crate) const fn from_raw(raw: [u64; 3]) -> Self {
+        Self {
+            values: ModePacked(raw[0]),
+            saved: ModePacked(raw[1]),
+            default: ModePacked(raw[2]),
+        }
+    }
+
     /// Compute the DECRPM report for `tag` (matching Ghostty `ModeState.getReport`).
     pub const fn get_report(&self, tag: ModeTag) -> ModeReport {
         // DEC private mode 117 (DECECM): permanently reset in Ghostty.

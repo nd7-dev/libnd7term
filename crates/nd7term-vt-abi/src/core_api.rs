@@ -150,8 +150,7 @@ pub unsafe extern "C" fn ghostty_build_info(
         match data {
             GHOSTTY_BUILD_INFO_SIMD
             | GHOSTTY_BUILD_INFO_KITTY_GRAPHICS
-            | GHOSTTY_BUILD_INFO_TMUX_CONTROL_MODE
-            | GHOSTTY_BUILD_INFO_FEATURE_SNAPSHOT => {
+            | GHOSTTY_BUILD_INFO_TMUX_CONTROL_MODE => {
                 *out.cast::<bool>() = false;
             }
             GHOSTTY_BUILD_INFO_FEATURE_INPUT_ENCODE
@@ -159,7 +158,8 @@ pub unsafe extern "C" fn ghostty_build_info(
             | GHOSTTY_BUILD_INFO_FEATURE_GLYPH_PROTOCOL
             | GHOSTTY_BUILD_INFO_FEATURE_SELECTION
             | GHOSTTY_BUILD_INFO_FEATURE_SEARCH
-            | GHOSTTY_BUILD_INFO_FEATURE_RENDER_STATE => {
+            | GHOSTTY_BUILD_INFO_FEATURE_RENDER_STATE
+            | GHOSTTY_BUILD_INFO_FEATURE_SNAPSHOT => {
                 *out.cast::<bool>() = true;
             }
             GHOSTTY_BUILD_INFO_FEATURE_FORMATTER

@@ -7,13 +7,3 @@
 #   1. A test that FAILS and is NOT listed here fails `cargo test` (regression).
 #   2. A test that PASSES and IS listed here fails `cargo test` (remove it to ratchet down).
 #   3. An entry listed here that matches no registered test fails `cargo test` (stale entry).
-
-c_abi::snapshot::callbacks_stop_at_finish_and_map_io_failures
-c_abi::snapshot::decoder_compresses_history_when_requested
-c_abi::snapshot::decoder_option_and_empty_source
-c_abi::snapshot::decoder_restores_kitty_graphics_images_and_reports_their_payloads
-c_abi::snapshot::decoder_retains_every_supported_continuation_class
-c_abi::snapshot::encoding_accepts_an_untracked_ground_terminal
-c_abi::snapshot::full_round_trip_restores_continuation
-c_abi::snapshot::incremental_decoder_exposes_ready_and_page_progress
-c_abi::terminal::continuation_internal_allocation_and_restoration

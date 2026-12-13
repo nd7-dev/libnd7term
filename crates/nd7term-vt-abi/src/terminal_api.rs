@@ -681,6 +681,22 @@ fn style_color_to_c(c: StyleColor) -> GhosttyStyleColor {
     }
 }
 
+/// Allocate a `GhosttyTerminal` handle wrapping an existing `Terminal`.
+pub(crate) fn alloc_terminal_handle(
+    term: Terminal,
+    allocator: Option<GhosttyAllocator>,
+) -> GhosttyTerminal {
+    let boxed = Box::new(TerminalHandle {
+        term,
+        cbs: CCallbacks::default(),
+        allocator,
+        vt_processing_error: false,
+        tracked_refs: Vec::new(),
+        searches: Vec::new(),
+    });
+    Box::into_raw(boxed).cast::<GhosttyTerminalImpl>()
+}
+
 /// Create a new terminal instance.
 ///
 /// # Safety

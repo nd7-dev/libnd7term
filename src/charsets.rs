@@ -103,6 +103,68 @@ impl CharsetState {
     pub const fn single_shift(&self) -> Option<CharsetSlot> {
         self.single_shift
     }
+
+    /// Raw byte representation `[g0, g1, g2, g3, gl, gr, single_shift]` for snapshots.
+    pub(crate) const fn to_raw(self) -> [u8; 7] {
+        const fn cs_u8(c: Charset) -> u8 {
+            match c {
+                Charset::Utf8 => 0,
+                Charset::Ascii => 1,
+                Charset::British => 2,
+                Charset::DecSpecial => 3,
+            }
+        }
+        const fn slot_u8(s: CharsetSlot) -> u8 {
+            match s {
+                CharsetSlot::G0 => 0,
+                CharsetSlot::G1 => 1,
+                CharsetSlot::G2 => 2,
+                CharsetSlot::G3 => 3,
+            }
+        }
+        [
+            cs_u8(self.slots[0]),
+            cs_u8(self.slots[1]),
+            cs_u8(self.slots[2]),
+            cs_u8(self.slots[3]),
+            slot_u8(self.gl),
+            slot_u8(self.gr),
+            match self.single_shift {
+                None => 0xFF,
+                Some(s) => slot_u8(s),
+            },
+        ]
+    }
+
+    /// Reconstruct `CharsetState` from raw snapshot bytes.
+    pub(crate) const fn from_raw(raw: [u8; 7]) -> Self {
+        const fn u8_cs(v: u8) -> Charset {
+            match v {
+                1 => Charset::Ascii,
+                2 => Charset::British,
+                3 => Charset::DecSpecial,
+                _ => Charset::Utf8,
+            }
+        }
+        const fn u8_slot(v: u8) -> CharsetSlot {
+            match v {
+                1 => CharsetSlot::G1,
+                2 => CharsetSlot::G2,
+                3 => CharsetSlot::G3,
+                _ => CharsetSlot::G0,
+            }
+        }
+        Self {
+            slots: [u8_cs(raw[0]), u8_cs(raw[1]), u8_cs(raw[2]), u8_cs(raw[3])],
+            gl: u8_slot(raw[4]),
+            gr: u8_slot(raw[5]),
+            single_shift: if raw[6] <= 3 {
+                Some(u8_slot(raw[6]))
+            } else {
+                None
+            },
+        }
+    }
 }
 
 /// Map a codepoint through `charset` (matching Ghostty `Terminal.printCell` + `charsets.zig`).
