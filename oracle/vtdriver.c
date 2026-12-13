@@ -128,12 +128,25 @@ int main(int argc, char **argv) {
     bool dump_styles = true;
     int bench_iters = 0;
     const char *input_path = NULL;
+    uint16_t resize_cols[16];
+    uint16_t resize_rows[16];
+    int num_resizes = 0;
+    const char *scroll_spec = NULL;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--cols") == 0 && i + 1 < argc) {
             cols = (uint16_t)atoi(argv[++i]);
         } else if (strcmp(argv[i], "--rows") == 0 && i + 1 < argc) {
             rows = (uint16_t)atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--resize") == 0 && i + 1 < argc && num_resizes < 16) {
+            unsigned rc = 0, rr = 0;
+            if (sscanf(argv[++i], "%ux%u", &rc, &rr) == 2) {
+                resize_cols[num_resizes] = (uint16_t)rc;
+                resize_rows[num_resizes] = (uint16_t)rr;
+                num_resizes++;
+            }
+        } else if (strcmp(argv[i], "--scroll") == 0 && i + 1 < argc) {
+            scroll_spec = argv[++i];
         } else if (strcmp(argv[i], "--no-styles") == 0) {
             dump_styles = false;
         } else if (strcmp(argv[i], "--bench") == 0 && i + 1 < argc) {
@@ -141,7 +154,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--input") == 0 && i + 1 < argc) {
             input_path = argv[++i];
         } else {
-            fprintf(stderr, "usage: %s [--cols N] [--rows N] [--no-styles] [--bench ITERS] [--input FILE]\n", argv[0]);
+            fprintf(stderr, "usage: %s [--cols N] [--rows N] [--resize CxR] [--scroll SPEC] [--no-styles] [--bench ITERS] [--input FILE]\n", argv[0]);
             return 2;
         }
     }
@@ -193,10 +206,34 @@ int main(int argc, char **argv) {
     ghostty_terminal_vt_write(term, input, len);
     free(input);
 
+    for (int r = 0; r < num_resizes; r++) {
+        ghostty_terminal_resize(term, resize_cols[r], resize_rows[r], 8, 16);
+    }
+
+    if (scroll_spec) {
+        GhosttyTerminalScrollViewport sv = {0};
+        if (strcmp(scroll_spec, "top") == 0) {
+            sv.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_TOP;
+        } else if (strcmp(scroll_spec, "bottom") == 0) {
+            sv.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM;
+        } else if (strncmp(scroll_spec, "delta:", 6) == 0) {
+            sv.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA;
+            sv.value.delta = (ptrdiff_t)strtol(scroll_spec + 6, NULL, 10);
+        } else if (strncmp(scroll_spec, "row:", 4) == 0) {
+            sv.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_ROW;
+            sv.value.row = (size_t)strtoul(scroll_spec + 4, NULL, 10);
+        } else if (strncmp(scroll_spec, "prompt:", 7) == 0) {
+            sv.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA_PROMPT;
+            sv.value.delta_prompt = (ptrdiff_t)strtol(scroll_spec + 7, NULL, 10);
+        }
+        ghostty_terminal_scroll_viewport(term, sv);
+    }
+
     uint16_t cx = 0, cy = 0, got_cols = 0, got_rows = 0;
-    bool pending_wrap = false, cursor_vis = true;
+    bool pending_wrap = false, cursor_vis = true, vp_active = true;
     uint8_t kitty_flags = 0;
     GhosttyTerminalScreen active_screen = GHOSTTY_TERMINAL_SCREEN_PRIMARY;
+    GhosttyTerminalScrollbar sb = {0};
     size_t sb_rows = 0;
     ghostty_terminal_get(term, GHOSTTY_TERMINAL_DATA_COLS, &got_cols);
     ghostty_terminal_get(term, GHOSTTY_TERMINAL_DATA_ROWS, &got_rows);
@@ -207,12 +244,22 @@ int main(int argc, char **argv) {
     ghostty_terminal_get(term, GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, &active_screen);
     ghostty_terminal_get(term, GHOSTTY_TERMINAL_DATA_CURSOR_VISIBLE, &cursor_vis);
     ghostty_terminal_get(term, GHOSTTY_TERMINAL_DATA_KITTY_KEYBOARD_FLAGS, &kitty_flags);
+    ghostty_terminal_get(term, GHOSTTY_TERMINAL_DATA_SCROLLBAR, &sb);
+    ghostty_terminal_get(term, GHOSTTY_TERMINAL_DATA_VIEWPORT_ACTIVE, &vp_active);
 
-    printf("cols=%u rows=%u cursor=%u,%u pending_wrap=%d scrollback=%zu screen=%d vis=%d kitty=%u\n",
+    printf("cols=%u rows=%u cursor=%u,%u pending_wrap=%d scrollback=%zu screen=%d vis=%d kitty=%u",
            (unsigned)got_cols, (unsigned)got_rows,
            (unsigned)cx, (unsigned)cy,
            pending_wrap ? 1 : 0, sb_rows,
            (int)active_screen, cursor_vis ? 1 : 0, (unsigned)kitty_flags);
+    if (num_resizes > 0 || scroll_spec) {
+        printf(" sb=%llu,%llu,%llu vp_active=%d",
+               (unsigned long long)sb.total,
+               (unsigned long long)sb.offset,
+               (unsigned long long)sb.len,
+               vp_active ? 1 : 0);
+    }
+    printf("\n");
 
     GhosttyFormatter fmt = NULL;
     rc = ghostty_formatter_terminal_new(NULL, &fmt, term);

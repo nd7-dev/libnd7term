@@ -1222,7 +1222,12 @@ fn resize_screen_pages(
                     row_len -= 1;
                 }
                 if cur_on_line && abs_y == cur_abs_y {
-                    cur_logical_idx = logical.len() + usize::from(*cursor_x).min(row_len);
+                    let cx_off = if *pending_wrap {
+                        usize::from(*cursor_x).saturating_add(1)
+                    } else {
+                        usize::from(*cursor_x)
+                    };
+                    cur_logical_idx = logical.len() + cx_off.min(row_len);
                 }
                 logical.extend_from_slice(&r.cells[..row_len]);
             }
@@ -1233,12 +1238,7 @@ fn resize_screen_pages(
                 content_len -= 1;
             }
             let keep_len = if cur_on_line {
-                let min_len = if *pending_wrap {
-                    cur_logical_idx.saturating_add(1)
-                } else {
-                    cur_logical_idx
-                };
-                content_len.max(min_len).min(logical.len())
+                content_len.max(cur_logical_idx).min(logical.len())
             } else {
                 content_len
             };
