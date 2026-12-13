@@ -121,6 +121,29 @@ pub trait Handler {
         }
     }
 
+    /// Consume a leading run of valid non-control UTF-8 bytes directly from `bytes`,
+    /// returning the number of bytes consumed (`0` falls back to byte-by-byte UTF-8 decoding).
+    #[inline]
+    fn print_utf8_bytes(&mut self, bytes: &[u8]) -> usize {
+        let run = count_non_control(bytes);
+        let slice = &bytes[..run];
+        match core::str::from_utf8(slice) {
+            Ok(s) => {
+                self.print_utf8(s);
+                run
+            }
+            Err(err) => {
+                let valid = err.valid_up_to();
+                if valid > 0
+                    && let Ok(s) = core::str::from_utf8(&slice[..valid])
+                {
+                    self.print_utf8(s);
+                }
+                valid
+            }
+        }
+    }
+
     /// Execute a C0 control byte (`0x00..=0x1F`).
     fn execute(&mut self, byte: u8);
 
@@ -744,27 +767,14 @@ impl Stream {
                 // DEL is ignored in ground state (matching Ghostty Terminal.print).
                 i += 1;
             } else {
-                // High byte (>= 0x80): bulk UTF-8 validation in ground state,
+                // High byte (>= 0x80): single-pass UTF-8 decoding in ground state,
                 // falling back to Hoehrmann DFA on split or ill-formed sequences.
-                let run = count_non_control(&input[i..]);
-                let slice = &input[i..i + run];
-                match core::str::from_utf8(slice) {
-                    Ok(s) => {
-                        handler.print_utf8(s);
-                        i += run;
-                    }
-                    Err(err) => {
-                        let valid = err.valid_up_to();
-                        if valid > 0 {
-                            if let Ok(s) = core::str::from_utf8(&slice[..valid]) {
-                                handler.print_utf8(s);
-                            }
-                            i += valid;
-                        } else {
-                            self.feed_utf8_byte(b, handler);
-                            i += 1;
-                        }
-                    }
+                let consumed = handler.print_utf8_bytes(&input[i..]);
+                if consumed > 0 {
+                    i += consumed;
+                } else {
+                    self.feed_utf8_byte(b, handler);
+                    i += 1;
                 }
             }
         }

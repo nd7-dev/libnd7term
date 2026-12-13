@@ -669,6 +669,32 @@ pub enum Action<'a> {
 pub trait ActionHandler {
     /// Handle one decoded VT action. Borrowed slices are valid for the duration of the call.
     fn handle(&mut self, action: Action<'_>);
+
+    /// Consume a leading run of valid non-control UTF-8 bytes in a single pass,
+    /// returning bytes consumed (`0` falls back to byte-by-byte decoding).
+    #[inline]
+    fn handle_utf8_bytes(&mut self, bytes: &[u8]) -> usize {
+        let mut run = 0usize;
+        while run < bytes.len() && bytes[run] >= 0x20 && bytes[run] != 0x7F {
+            run += 1;
+        }
+        let slice = &bytes[..run];
+        match core::str::from_utf8(slice) {
+            Ok(s) => {
+                self.handle(Action::PrintUtf8(s));
+                run
+            }
+            Err(err) => {
+                let valid = err.valid_up_to();
+                if valid > 0
+                    && let Ok(s) = core::str::from_utf8(&slice[..valid])
+                {
+                    self.handle(Action::PrintUtf8(s));
+                }
+                valid
+            }
+        }
+    }
 }
 
 /// High-level VT stream combining UTF-8 decoding, VT parsing, bounded OSC parsing,
@@ -777,6 +803,11 @@ impl<H: ActionHandler> Handler for ActionAdapter<'_, H> {
     }
 
     #[inline]
+    fn print_utf8_bytes(&mut self, bytes: &[u8]) -> usize {
+        self.handler.handle_utf8_bytes(bytes)
+    }
+
+    #[inline]
     fn execute(&mut self, byte: u8) {
         dispatch_execute(byte, self.handler);
     }
@@ -866,6 +897,7 @@ fn single_param_clamped_min_one(params: &[u16]) -> Option<usize> {
     }
 }
 
+#[inline(always)]
 fn dispatch_execute(byte: u8, handler: &mut impl ActionHandler) {
     if byte > 0x7F {
         dispatch_esc(

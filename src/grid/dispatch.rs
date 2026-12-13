@@ -744,6 +744,11 @@ pub(super) struct EffectDispatch<'a> {
 
 impl ActionHandler for EffectDispatch<'_> {
     #[inline]
+    fn handle_utf8_bytes(&mut self, bytes: &[u8]) -> usize {
+        self.term.print_utf8_bytes(bytes)
+    }
+
+    #[inline]
     fn handle(&mut self, action: Action<'_>) {
         match action {
             Action::Print(ch) => self.term.print_char(ch),
@@ -789,6 +794,11 @@ impl ActionHandler for EffectDispatch<'_> {
 }
 
 impl ActionHandler for Terminal {
+    #[inline]
+    fn handle_utf8_bytes(&mut self, bytes: &[u8]) -> usize {
+        self.print_utf8_bytes(bytes)
+    }
+
     #[inline]
     fn handle(&mut self, action: Action<'_>) {
         match action {

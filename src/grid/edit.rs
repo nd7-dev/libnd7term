@@ -905,7 +905,7 @@ impl Terminal {
     }
 
     /// `LF`: index, plus CR if `LNM` (mode 20) is set.
-    #[inline]
+    #[inline(always)]
     pub(super) fn linefeed(&mut self) {
         self.index();
         if self.modes.get(Mode::Linefeed) {
@@ -914,7 +914,7 @@ impl Terminal {
     }
 
     /// `CR`: move cursor to left margin (or column 0 if left of left margin outside origin mode).
-    #[inline]
+    #[inline(always)]
     pub(super) fn carriage_return(&mut self) {
         self.pending_wrap = false;
         if self.modes.get(Mode::Origin) || self.cursor_x >= self.scrolling_region.left {
@@ -1864,12 +1864,88 @@ impl Terminal {
         self.mark_active_dirty(self.cursor_y);
     }
 
-    /// Bulk UTF-8 run fast path: hoists page/row resolution, `&mut [PackedCell]` borrow,
-    /// style interning, grapheme-cluster break tracking, and extras checks out of the
-    /// per-codepoint loop.
-    pub(super) fn print_utf8_run(&mut self, s: &str) {
-        if s.is_empty() {
-            return;
+    /// Decode the next valid non-control UTF-8 codepoint at `bytes[pos..]`, returning
+    /// `Some((cp, next_pos))` or `None` on C0 (`< 0x20`), DEL (`0x7F`), invalid UTF-8,
+    /// or truncated sequence at end of buffer.
+    #[inline(always)]
+    fn decode_next_utf8(bytes: &[u8], pos: usize) -> Option<(u32, usize)> {
+        let rest = bytes.get(pos..)?;
+        let b0 = *rest.first()?;
+        if b0 < 0x80 {
+            if b0 < 0x20 || b0 == 0x7F {
+                return None;
+            }
+            return Some((u32::from(b0), pos + 1));
+        }
+        if b0 < 0xF0 {
+            if b0 >= 0xE0 {
+                let &[_, b1, b2, ..] = rest else {
+                    return None;
+                };
+                if (((b1 & 0xC0) ^ 0x80) | ((b2 & 0xC0) ^ 0x80)) != 0 {
+                    return None;
+                }
+                if (b0 == 0xE0 && b1 < 0xA0) || (b0 == 0xED && b1 >= 0xA0) {
+                    return None;
+                }
+                let cp = ((u32::from(b0 & 0x0F)) << 12)
+                    | ((u32::from(b1 & 0x3F)) << 6)
+                    | u32::from(b2 & 0x3F);
+                return Some((cp, pos + 3));
+            }
+            if b0 < 0xC2 {
+                return None;
+            }
+            let &[_, b1, ..] = rest else {
+                return None;
+            };
+            if (b1 & 0xC0) != 0x80 {
+                return None;
+            }
+            let cp = ((u32::from(b0 & 0x1F)) << 6) | u32::from(b1 & 0x3F);
+            return Some((cp, pos + 2));
+        }
+        if b0 > 0xF4 {
+            return None;
+        }
+        let &[_, b1, b2, b3, ..] = rest else {
+            return None;
+        };
+        if (((b1 & 0xC0) ^ 0x80) | ((b2 & 0xC0) ^ 0x80) | ((b3 & 0xC0) ^ 0x80)) != 0 {
+            return None;
+        }
+        if (b0 == 0xF0 && b1 < 0x90) || (b0 == 0xF4 && b1 >= 0x90) {
+            return None;
+        }
+        let cp = ((u32::from(b0 & 0x07)) << 18)
+            | ((u32::from(b1 & 0x3F)) << 12)
+            | ((u32::from(b2 & 0x3F)) << 6)
+            | u32::from(b3 & 0x3F);
+        Some((cp, pos + 4))
+    }
+
+    /// Classify `(width, grapheme_break)` with fast range checks for uniform ASCII and
+    /// CJK/Hiragana/Katakana blocks (verified 100% uniform against `unicode_table.rs`).
+    #[inline(always)]
+    fn fast_width_and_gb(cp: u32) -> (u8, GraphemeBreak) {
+        if cp < 0x80 {
+            (1, GraphemeBreak::Other)
+        } else if (0x3400..=0x9FFF).contains(&cp)
+            || (0x3041..=0x3096).contains(&cp)
+            || (0x30A1..=0x30FA).contains(&cp)
+        {
+            (2, GraphemeBreak::Other)
+        } else {
+            let props = unicode_properties(cp);
+            (props.width(), props.grapheme_break())
+        }
+    }
+
+    /// Single-pass UTF-8 run fast path: validates, decodes, classifies width/grapheme-break,
+    /// and writes cells in one pass without pre-scanning `bytes` via `from_utf8`.
+    pub(super) fn print_utf8_bytes(&mut self, bytes: &[u8]) -> usize {
+        if bytes.is_empty() {
+            return 0;
         }
         if self.modes.get(Mode::Insert)
             || !self.modes.get(Mode::Wraparound)
@@ -1878,18 +1954,20 @@ impl Terminal {
             || self.cols <= 1
             || self.active_hyperlink.is_some()
         {
-            for ch in s.chars() {
-                let code = ch as u32;
-                if !(0x80..=0x9F).contains(&code) {
+            let mut pos = 0usize;
+            while let Some((cp, next_pos)) = Self::decode_next_utf8(bytes, pos) {
+                pos = next_pos;
+                if !(0x80..=0x9F).contains(&cp)
+                    && let Some(ch) = char::from_u32(cp)
+                {
                     self.print_char(ch);
                 }
             }
-            return;
+            return pos;
         }
 
         const WIDE_MASK: u64 = 0x3 << 42;
         let cols = self.cols;
-        let cols_usize = usize::from(cols);
         let blank = self.blank_cell();
         let grapheme_cluster = self.modes.get(Mode::GraphemeCluster);
         let prot_bits = if self.cursor_protected {
@@ -1899,25 +1977,27 @@ impl Terminal {
         } | ((u64::from(self.cursor_semantic_content & 0x3))
             << PackedCell::SEMANTIC_SHIFT);
 
-        let mut chars = s.chars();
-        let mut pending_ch: Option<char> = None;
+        let mut pos = 0usize;
+        let mut pending_cp: Option<u32> = None;
         let mut prev_known = false;
         let mut prev_has_grapheme = false;
         let mut prev_gb = GraphemeBreak::Other;
 
-        while let Some(first) = pending_ch.take().or_else(|| chars.next()) {
-            let first_cp = first as u32;
+        loop {
+            let first_cp = if let Some(cp) = pending_cp.take() {
+                cp
+            } else {
+                let Some((cp, next_pos)) = Self::decode_next_utf8(bytes, pos) else {
+                    break;
+                };
+                pos = next_pos;
+                cp
+            };
             if (0x80..=0x9F).contains(&first_cp) {
                 continue;
             }
 
-            // Handle any character that needs slow-path helpers before entering the row loop.
-            let (first_w, first_gb) = if first_cp < 0x80 {
-                (1u8, GraphemeBreak::Other)
-            } else {
-                let props = unicode_properties(first_cp);
-                (props.width(), props.grapheme_break())
-            };
+            let (first_w, first_gb) = Self::fast_width_and_gb(first_cp);
 
             if first_cp > 0xFF && grapheme_cluster && self.cursor_x > 0 {
                 let might_cluster = !prev_known
@@ -1948,53 +2028,63 @@ impl Terminal {
                 self.place_wide_wrap_spacer(cols, blank);
             }
 
-            // Load current row once and hold `&mut [PackedCell]` across all chars that fit.
             let (pidx, ly) = self.locate_active_row(self.cursor_y);
-            let style_id = self.pages[pidx].intern_style(self.cursor_style);
+            let style_id = if self.cursor_style.is_default() {
+                0
+            } else {
+                self.pages[pidx].intern_style(self.cursor_style)
+            };
             let narrow_bits = ((style_id as u64) << 26) | prot_bits;
             let wide_bits = narrow_bits | (((CellWide::Wide as u8) as u64) << 42);
             let spacer_tail = PackedCell::spacer_tail(style_id)
                 .with_protected(self.cursor_protected)
                 .with_semantic_content(self.cursor_semantic_content);
             let rf = self.row_at(pidx, ly);
-            let row_has_extras = rf.grapheme() || rf.hyperlink();
-
-            if row_has_extras {
-                // Rare path: row has existing graphemes or hyperlinks — delegate single char.
-                self.print_char(first);
+            if rf.grapheme() || rf.hyperlink() {
+                if let Some(ch) = char::from_u32(first_cp) {
+                    self.print_char(ch);
+                }
                 prev_known = false;
                 continue;
             }
 
             let cells = self.pages[pidx].row_cells_mut(ly);
+            let cols_len = cells.len();
             let mut x = usize::from(self.cursor_x);
             let mut pwrap = false;
             let mut clear_prev_row = false;
 
-            // Write `first` and keep consuming `chars` into `cells` without re-indexing `self`.
-            let mut cur_ch = first;
             let mut cur_cp = first_cp;
             let mut cur_w = first_w;
             let mut cur_gb = first_gb;
 
             loop {
                 if cur_w == 2 {
-                    if ((cells[x].0 | cells[x + 1].0) & WIDE_MASK) != 0 {
-                        let cp0 = Self::fixup_wide_overwrite(cells, x, CellWide::Wide, blank);
-                        let cp1 =
-                            Self::fixup_wide_overwrite(cells, x + 1, CellWide::SpacerTail, blank);
-                        if cp0 || cp1 {
-                            clear_prev_row = true;
+                    if let Some(pair) = cells.get_mut(x..x + 2) {
+                        if ((pair[0].0 | pair[1].0) & WIDE_MASK) != 0 {
+                            let cp0 = Self::fixup_wide_overwrite(cells, x, CellWide::Wide, blank);
+                            let cp1 = Self::fixup_wide_overwrite(
+                                cells,
+                                x + 1,
+                                CellWide::SpacerTail,
+                                blank,
+                            );
+                            if cp0 || cp1 {
+                                clear_prev_row = true;
+                            }
+                            cells[x] = PackedCell(((cur_cp as u64) << 2) | wide_bits);
+                            cells[x + 1] = spacer_tail;
+                        } else {
+                            pair[0] = PackedCell(((cur_cp as u64) << 2) | wide_bits);
+                            pair[1] = spacer_tail;
                         }
                     }
-                    cells[x] = PackedCell(((cur_cp as u64) << 2) | wide_bits);
-                    cells[x + 1] = spacer_tail;
                     prev_known = true;
                     prev_has_grapheme = false;
                     prev_gb = cur_gb;
                     x += 2;
-                    if x >= cols_usize {
-                        x = cols_usize - 1;
+                    if x >= cols_len {
+                        x = cols_len - 1;
                         pwrap = true;
                         break;
                     }
@@ -2009,36 +2099,47 @@ impl Terminal {
                     prev_has_grapheme = false;
                     prev_gb = cur_gb;
                     x += 1;
-                    if x >= cols_usize {
-                        x = cols_usize - 1;
+                    if x >= cols_len {
+                        x = cols_len - 1;
                         pwrap = true;
                         break;
                     }
                 }
 
-                // Fetch next non-C1 char.
-                let next_ch = loop {
-                    let Some(c) = chars.next() else {
+                // Ultra-fast CJK 3-byte path (`0xE4..=0xE9` -> U+4000..=U+9FFF,
+                // 100% uniform width=2, GraphemeBreak=Other; no LUT or grapheme check needed).
+                if prev_gb == GraphemeBreak::Other
+                    && x + 2 <= cols_len
+                    && let Some(&[b0, b1, b2, ..]) = bytes.get(pos..)
+                    && (0xE4..=0xE9).contains(&b0)
+                    && (((b1 & 0xC0) ^ 0x80) | ((b2 & 0xC0) ^ 0x80)) == 0
+                {
+                    pos += 3;
+                    cur_cp = ((u32::from(b0 & 0x0F)) << 12)
+                        | ((u32::from(b1 & 0x3F)) << 6)
+                        | u32::from(b2 & 0x3F);
+                    cur_w = 2;
+                    cur_gb = GraphemeBreak::Other;
+                    continue;
+                }
+
+                // Decode next non-C1 codepoint directly from `bytes[pos..]`.
+                let next_cp = loop {
+                    let Some((ncp, next_pos)) = Self::decode_next_utf8(bytes, pos) else {
                         break None;
                     };
-                    if !(0x80..=0x9F).contains(&(c as u32)) {
-                        break Some(c);
+                    pos = next_pos;
+                    if !(0x80..=0x9F).contains(&ncp) {
+                        break Some(ncp);
                     }
                 };
-                let Some(nch) = next_ch else {
+                let Some(ncp) = next_cp else {
                     break;
                 };
-                let ncp = nch as u32;
-                let (nw, ngb) = if ncp < 0x80 {
-                    (1u8, GraphemeBreak::Other)
-                } else {
-                    let props = unicode_properties(ncp);
-                    (props.width(), props.grapheme_break())
-                };
+                let (nw, ngb) = Self::fast_width_and_gb(ncp);
 
-                // Exit tight row loop on zero-width, potential grapheme cluster, or wide wrap.
                 if nw == 0
-                    || (nw == 2 && x + 2 > cols_usize)
+                    || (nw == 2 && x + 2 > cols_len)
                     || (ncp > 0xFF
                         && grapheme_cluster
                         && !(prev_gb == GraphemeBreak::Other && ngb == GraphemeBreak::Other)
@@ -2047,11 +2148,10 @@ impl Terminal {
                             !grapheme_break(prev_gb, ngb, &mut st)
                         })
                 {
-                    pending_ch = Some(nch);
+                    pending_cp = Some(ncp);
                     break;
                 }
 
-                cur_ch = nch;
                 cur_cp = ncp;
                 cur_w = nw;
                 cur_gb = ngb;
@@ -2059,9 +2159,16 @@ impl Terminal {
 
             self.cursor_x = x as u16;
             self.pending_wrap = pwrap;
-            self.previous_char = Some(cur_ch);
+            self.previous_char = char::from_u32(cur_cp);
             self.finish_written_row(pidx, ly, style_id, blank, clear_prev_row);
         }
+
+        pos
+    }
+
+    /// Bulk UTF-8 run fast path for validated `&str` slices (delegates to `print_utf8_bytes`).
+    pub(super) fn print_utf8_run(&mut self, s: &str) {
+        let _ = self.print_utf8_bytes(s.as_bytes());
     }
 
     pub(super) fn print_ascii_run(&mut self, bytes: &[u8]) {
@@ -2098,7 +2205,11 @@ impl Terminal {
             }
 
             let (pidx, ly) = self.locate_active_row(self.cursor_y);
-            let style_id = self.pages[pidx].intern_style(self.cursor_style);
+            let style_id = if self.cursor_style.is_default() {
+                0
+            } else {
+                self.pages[pidx].intern_style(self.cursor_style)
+            };
             let link_id = match &self.active_hyperlink {
                 Some(h) => self.pages[pidx].intern_hyperlink(h.id.as_deref(), &h.uri),
                 None => 0,

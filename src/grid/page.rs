@@ -706,9 +706,12 @@ impl Page {
         self.next_cell_row += 1;
         let start = usize::from(slot) * usize::from(self.cols);
         let styled = blank != PackedCell::EMPTY;
-        if self.needs_zero || styled {
+        if styled {
             let end = start + usize::from(self.cols);
             self.cells[start..end].fill(blank);
+        } else if self.needs_zero {
+            let end = start + usize::from(self.cols);
+            self.cells[start..end].fill(PackedCell::EMPTY);
         }
         let mut row = PackedRow::new(start as u32);
         if styled {
