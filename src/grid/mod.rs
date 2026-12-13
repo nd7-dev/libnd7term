@@ -69,6 +69,7 @@ pub struct Terminal {
     max_scrollback_pages: usize,
     scrollback_max_bytes: Option<usize>,
     scrollback_max_lines: Option<usize>,
+    cached_allowed_sb: usize,
     resize_pull_scrollback: bool,
     active_screen: ScreenId,
     primary_generation: u64,
@@ -80,6 +81,7 @@ pub struct Terminal {
     selection: Option<TrackedSelection>,
     inactive_screen: Option<Box<InactiveScreen>>,
     pages: VecDeque<Box<Page>>,
+    spare_page: Option<Box<Page>>,
     total_rows: usize,
     viewport: ViewportState,
     cursor_x: u16,
@@ -144,6 +146,8 @@ impl Terminal {
         let mut pages = VecDeque::new();
         pages.push_back(page);
         let dirty_words = usize::from(rows).div_ceil(64);
+        let cached_allowed_sb =
+            Self::compute_allowed_sb(cols, rows, Some(DEFAULT_MAX_SCROLLBACK_BYTES), None);
         Self {
             cols,
             rows,
@@ -152,6 +156,7 @@ impl Terminal {
             max_scrollback_pages: config.max_scrollback_pages,
             scrollback_max_bytes: Some(DEFAULT_MAX_SCROLLBACK_BYTES),
             scrollback_max_lines: None,
+            cached_allowed_sb,
             resize_pull_scrollback: true,
             active_screen: ScreenId::Primary,
             primary_generation: 0,
@@ -163,6 +168,7 @@ impl Terminal {
             selection: None,
             inactive_screen: None,
             pages,
+            spare_page: None,
             total_rows: usize::from(rows),
             viewport: ViewportState::Active,
             cursor_x: 0,
@@ -258,54 +264,25 @@ impl Terminal {
     /// Set the primary screen's maximum scrollback bytes (`None` = unlimited).
     pub fn set_scrollback_max_bytes(&mut self, max_bytes: Option<usize>) {
         self.scrollback_max_bytes = max_bytes;
+        self.recompute_allowed_sb();
         self.prune_primary_scrollback();
     }
 
     /// Set the primary screen's maximum scrollback line count (`None` = unlimited).
     pub fn set_scrollback_max_lines(&mut self, max_lines: Option<usize>) {
         self.scrollback_max_lines = max_lines;
+        self.recompute_allowed_sb();
         self.prune_primary_scrollback();
     }
 
-    #[inline]
-    fn primary_allows_scrollback(&self) -> bool {
-        self.scrollback_max_bytes != Some(0) && self.scrollback_max_lines != Some(0)
-    }
-
-    #[inline]
-    fn screen_allows_scrollback(&self) -> bool {
-        self.active_screen == ScreenId::Primary && self.primary_allows_scrollback()
-    }
-
-    /// Prune oldest scrollback rows on the primary screen to respect configured byte/line/page caps.
-    fn prune_primary_scrollback(&mut self) {
-        let cols = usize::from(self.cols);
-        let rows = usize::from(self.rows);
-        let max_bytes = self.scrollback_max_bytes;
-        let max_lines = self.scrollback_max_lines;
-        let max_pages = self.max_scrollback_pages;
-        let allows_sb = self.primary_allows_scrollback();
-        let (pages, total_rows, viewport, tracked_pins) = if self.active_screen == ScreenId::Primary
-        {
-            (
-                &mut self.pages,
-                &mut self.total_rows,
-                &mut self.viewport,
-                &mut self.tracked_pins,
-            )
-        } else if let Some(other) = self.inactive_screen.as_deref_mut() {
-            (
-                &mut other.pages,
-                &mut other.total_rows,
-                &mut other.viewport,
-                &mut other.tracked_pins,
-            )
-        } else {
-            return;
-        };
-
-        let row_bytes = cols.saturating_mul(8).saturating_add(8).max(1);
-        let page_rows_cap = usize::from(PAGE_ROWS.max(self.rows));
+    fn compute_allowed_sb(
+        cols: u16,
+        rows: u16,
+        max_bytes: Option<usize>,
+        max_lines: Option<usize>,
+    ) -> usize {
+        let row_bytes = usize::from(cols).saturating_mul(8).saturating_add(8).max(1);
+        let page_rows_cap = usize::from(PAGE_ROWS.max(rows));
         let min_two_page_bytes = page_rows_cap.saturating_mul(row_bytes).saturating_mul(2);
         let mut allowed_sb = usize::MAX;
         if let Some(b) = max_bytes {
@@ -325,6 +302,56 @@ impl Terminal {
         if let Some(l) = max_lines {
             allowed_sb = allowed_sb.min(l);
         }
+        allowed_sb
+    }
+
+    #[inline]
+    fn recompute_allowed_sb(&mut self) {
+        self.cached_allowed_sb = Self::compute_allowed_sb(
+            self.cols,
+            self.rows,
+            self.scrollback_max_bytes,
+            self.scrollback_max_lines,
+        );
+    }
+
+    #[inline]
+    fn primary_allows_scrollback(&self) -> bool {
+        self.scrollback_max_bytes != Some(0) && self.scrollback_max_lines != Some(0)
+    }
+
+    #[inline]
+    fn screen_allows_scrollback(&self) -> bool {
+        self.active_screen == ScreenId::Primary && self.primary_allows_scrollback()
+    }
+
+    /// Prune oldest scrollback rows on the primary screen to respect configured byte/line/page caps.
+    fn prune_primary_scrollback(&mut self) {
+        let rows = usize::from(self.rows);
+        let max_bytes = self.scrollback_max_bytes;
+        let max_lines = self.scrollback_max_lines;
+        let max_pages = self.max_scrollback_pages;
+        let allowed_sb = self.cached_allowed_sb;
+        let allows_sb = self.primary_allows_scrollback();
+        let spare_page = &mut self.spare_page;
+        let (pages, total_rows, viewport, tracked_pins) = if self.active_screen == ScreenId::Primary
+        {
+            (
+                &mut self.pages,
+                &mut self.total_rows,
+                &mut self.viewport,
+                &mut self.tracked_pins,
+            )
+        } else if let Some(other) = self.inactive_screen.as_deref_mut() {
+            (
+                &mut other.pages,
+                &mut other.total_rows,
+                &mut other.viewport,
+                &mut other.tracked_pins,
+            )
+        } else {
+            return;
+        };
 
         let mut total_dropped = 0usize;
         let current_sb = total_rows.saturating_sub(rows);
@@ -338,7 +365,9 @@ impl Terminal {
                 };
                 let flen = usize::from(front.rows_len());
                 if flen <= to_drop && page_count > 1 {
-                    pages.pop_front();
+                    if let Some(evicted) = pages.pop_front() {
+                        *spare_page = Some(evicted);
+                    }
                     *total_rows -= flen;
                     total_dropped += flen;
                     to_drop -= flen;
@@ -346,7 +375,9 @@ impl Terminal {
                     // For non-zero byte caps, prune whole front pages (O(1), matching
                     // Ghostty `PageList.Limits.enforce`) instead of memmoving rows on every newline.
                     if page_count > 2 && total_rows.saturating_sub(flen) >= rows {
-                        pages.pop_front();
+                        if let Some(evicted) = pages.pop_front() {
+                            *spare_page = Some(evicted);
+                        }
                         *total_rows -= flen;
                         total_dropped += flen;
                     }
@@ -356,8 +387,11 @@ impl Terminal {
                     *total_rows -= to_drop;
                     total_dropped += to_drop;
                     let empty = front.rows_len() == 0;
-                    if empty && page_count > 1 {
-                        pages.pop_front();
+                    if empty
+                        && page_count > 1
+                        && let Some(evicted) = pages.pop_front()
+                    {
+                        *spare_page = Some(evicted);
                     }
                     break;
                 }
@@ -371,7 +405,9 @@ impl Terminal {
                 if total_rows.saturating_sub(front_rows) < rows {
                     break;
                 }
-                pages.pop_front();
+                if let Some(evicted) = pages.pop_front() {
+                    *spare_page = Some(evicted);
+                }
                 *total_rows -= front_rows;
                 total_dropped += front_rows;
             }
@@ -1075,15 +1111,15 @@ impl Terminal {
 
         self.cols = new_cols;
         self.rows = new_rows;
+        self.spare_page = None;
+        self.recompute_allowed_sb();
         self.scrolling_region = ScrollingRegion::full(new_cols, new_rows);
         if new_cols != old_cols {
             self.tabstops = Tabstops::new(usize::from(new_cols), TABSTOP_INTERVAL);
         }
         let dirty_words = usize::from(new_rows).div_ceil(64);
         self.dirty_rows = vec![0; dirty_words];
-        for y in 0..new_rows {
-            self.mark_active_dirty(y);
-        }
+        self.mark_all_active_dirty();
         // Clamp viewport state against new scrollback geometry.
         let new_sb = self.scrollback_rows();
         if !self.screen_allows_scrollback() || new_sb == 0 {
@@ -1245,6 +1281,19 @@ impl Terminal {
         let yi = usize::from(y);
         if yi < usize::from(self.rows) {
             self.dirty_rows[yi / 64] |= 1u64 << (yi % 64);
+        }
+    }
+
+    #[inline]
+    pub(super) fn mark_all_active_dirty(&mut self) {
+        let rows = usize::from(self.rows);
+        let full_words = rows / 64;
+        for w in &mut self.dirty_rows[..full_words] {
+            *w = u64::MAX;
+        }
+        let rem = rows % 64;
+        if rem > 0 {
+            self.dirty_rows[full_words] = (1u64 << rem) - 1;
         }
     }
 

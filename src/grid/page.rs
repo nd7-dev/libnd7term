@@ -464,6 +464,13 @@ impl StyleSet {
             .copied()
             .unwrap_or_default()
     }
+
+    /// Clear all interned styles back to `[Style::default()]`, retaining allocated capacity.
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.styles.truncate(1);
+        self.index.clear();
+    }
 }
 
 /// Interned OSC 8 hyperlink entry stored inside a [`Page`].
@@ -485,6 +492,7 @@ pub struct Page {
     cols: u16,
     rows_cap: u16,
     next_cell_row: u16,
+    needs_zero: bool,
     rows: Vec<PackedRow>,
     cells: Vec<PackedCell>,
     pub(super) styles: StyleSet,
@@ -512,6 +520,7 @@ impl Page {
             cols,
             rows_cap,
             next_cell_row: 0,
+            needs_zero: false,
             rows: Vec::with_capacity(usize::from(rows_cap)),
             cells: vec![PackedCell::EMPTY; total_cells],
             styles: StyleSet::new(),
@@ -520,6 +529,31 @@ impl Page {
             hyperlink_index: HashMap::new(),
             cell_hyperlinks: HashMap::new(),
         })
+    }
+
+    #[inline]
+    pub(super) fn rows_cap(&self) -> u16 {
+        self.rows_cap
+    }
+
+    /// Recycle an evicted page in place under a fresh `serial`, retaining its backing cell buffer
+    /// and lazily clearing rows only as they are pushed.
+    pub(super) fn reset_for_reuse(&mut self, serial: u64) {
+        self.serial = serial.max(1);
+        self.next_cell_row = 0;
+        self.needs_zero = true;
+        self.rows.clear();
+        self.styles.clear();
+        if !self.graphemes.is_empty() {
+            self.graphemes.clear();
+        }
+        if !self.hyperlinks.is_empty() {
+            self.hyperlinks.clear();
+            self.hyperlink_index.clear();
+        }
+        if !self.cell_hyperlinks.is_empty() {
+            self.cell_hyperlinks.clear();
+        }
     }
 
     #[inline]
@@ -578,8 +612,34 @@ impl Page {
         let slot = self.next_cell_row;
         self.next_cell_row += 1;
         let start = usize::from(slot) * usize::from(self.cols);
+        if self.needs_zero {
+            let end = start + usize::from(self.cols);
+            self.cells[start..end].fill(PackedCell::EMPTY);
+        }
         let y = self.rows.len() as u16;
         self.rows.push(PackedRow::new(start as u32));
+        y
+    }
+
+    /// Push a blank row initialized with `blank` (avoiding double-writes on recycled pages)
+    /// and marked dirty (and styled when `blank != PackedCell::EMPTY`).
+    #[inline]
+    pub(super) fn push_blank_row_with(&mut self, blank: PackedCell) -> u16 {
+        let slot = self.next_cell_row;
+        self.next_cell_row += 1;
+        let start = usize::from(slot) * usize::from(self.cols);
+        let styled = blank != PackedCell::EMPTY;
+        if self.needs_zero || styled {
+            let end = start + usize::from(self.cols);
+            self.cells[start..end].fill(blank);
+        }
+        let mut row = PackedRow::new(start as u32);
+        if styled {
+            row.set_styled(true);
+        }
+        row.set_dirty(true);
+        let y = self.rows.len() as u16;
+        self.rows.push(row);
         y
     }
 

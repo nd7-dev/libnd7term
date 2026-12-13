@@ -679,6 +679,15 @@ impl Stream {
             } else if b < 0x20 {
                 handler.execute(b);
                 i += 1;
+                while i < len {
+                    let nb = input[i];
+                    if nb < 0x20 && nb != 0x1B {
+                        handler.execute(nb);
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
             } else if b == 0x7F {
                 // DEL is ignored in ground state (matching Ghostty Terminal.print).
                 i += 1;

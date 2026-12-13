@@ -37,26 +37,32 @@ impl Terminal {
         if needs_new_page {
             let cap = PAGE_ROWS.max(self.rows);
             let serial = self.alloc_page_serial();
-            self.pages
-                .push_back(Page::with_serial(self.cols, cap, serial));
+            let page = match self.spare_page.take() {
+                Some(mut spare) if spare.cols() == self.cols && spare.rows_cap() == cap => {
+                    spare.reset_for_reuse(serial);
+                    spare
+                }
+                _ => Page::with_serial(self.cols, cap, serial),
+            };
+            self.pages.push_back(page);
         }
         let blank = self.blank_cell();
         let tail = self.pages.back_mut().expect("tail page exists");
-        let ly = tail.push_blank_row();
-        if blank != PackedCell::EMPTY {
-            tail.row_cells_mut(ly).fill(blank);
-            tail.row_mut_at(ly).set_styled(true);
-        }
-        tail.row_mut_at(ly).set_dirty(true);
+        let _ = tail.push_blank_row_with(blank);
         self.total_rows += 1;
         self.compression_activity = self.compression_activity.wrapping_add(1);
 
-        self.prune_primary_scrollback();
+        let sb = self.total_rows.saturating_sub(usize::from(self.rows));
+        if sb > self.cached_allowed_sb
+            || (self.scrollback_max_bytes.is_none()
+                && self.scrollback_max_lines.is_none()
+                && self.pages.len() > self.max_scrollback_pages + 1)
+        {
+            self.prune_primary_scrollback();
+        }
 
         // All active rows shifted visually.
-        for y in 0..self.rows {
-            self.mark_active_dirty(y);
-        }
+        self.mark_all_active_dirty();
     }
 
     /// Clear the soft-wrap flag on a screen-absolute row `screen_y` (and clear any

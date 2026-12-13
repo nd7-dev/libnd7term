@@ -37,6 +37,12 @@ impl Terminal {
     /// Locate `(page_index, page_local_y)` for an active-area row `0..self.rows`.
     #[inline]
     pub(super) fn locate_active_row(&self, active_y: u16) -> (usize, u16) {
+        let from_bottom = usize::from(self.rows - 1 - active_y);
+        let last_idx = self.pages.len() - 1;
+        let last_len = usize::from(self.pages[last_idx].rows_len());
+        if from_bottom < last_len {
+            return (last_idx, (last_len - 1 - from_bottom) as u16);
+        }
         let screen_y = self.scrollback_rows() + usize::from(active_y);
         self.locate_screen_row(screen_y)
             .expect("active row always exists")
