@@ -11,8 +11,9 @@ use core::ptr;
 use nd7term::action::{CursorStyle, Mode, ResizeWindow};
 use nd7term::color::{DEFAULT_PALETTE, Palette};
 use nd7term::grid::{
-    ColorScheme, Config, DEFAULT_MAX_SCROLLBACK_BYTES, DeviceAttributes, Effects, Page, ScreenId,
-    ScrollViewport, Style, StyleColor, Terminal, TrackedPin,
+    ColorScheme, Config, DEFAULT_CLIPBOARD_WRITE_MAX_BYTES, DEFAULT_MAX_SCROLLBACK_BYTES,
+    DeviceAttributes, Effects, Page, ScreenId, ScrollViewport, Style, StyleColor, Terminal,
+    TrackedPin,
 };
 
 use crate::color_api::{rgb_from_c, rgb_to_c};
@@ -20,7 +21,7 @@ use nd7term::modes::{ModeTag, default_configurable};
 use nd7term::size_report::{self, Size as SizeReportSize, Style as SizeReportStyle};
 use nd7term::stream::{BoundarySet, EndReason, Introducer, StringKind};
 
-use crate::core_api::ghostty_alloc;
+use crate::core_api::{ghostty_alloc, ghostty_free};
 use crate::types::*;
 
 /// C ABI callback table stored on each `TerminalHandle`.
@@ -82,12 +83,31 @@ impl CCallbacks {
     }
 }
 
-struct CAbiEffects {
+struct CAbiEffects<'a> {
     terminal: GhosttyTerminal,
     cbs: CCallbacks,
+    allocator: Option<GhosttyAllocator>,
+    vt_processing_error: &'a mut bool,
 }
 
-impl Effects for CAbiEffects {
+impl CAbiEffects<'_> {
+    fn probe_allocator(&mut self, len: usize) {
+        let Some(alloc) = self.allocator else {
+            return;
+        };
+        let n = len.max(1);
+        // SAFETY: Invoking caller-provided `GhosttyAllocator` for a temporary probe allocation.
+        let p = unsafe { ghostty_alloc(&alloc, n) };
+        if p.is_null() {
+            *self.vt_processing_error = true;
+        } else {
+            // SAFETY: Freeing the exact allocation returned by `ghostty_alloc` above.
+            unsafe { ghostty_free(&alloc, p, n) };
+        }
+    }
+}
+
+impl Effects for CAbiEffects<'_> {
     fn write_pty(&mut self, bytes: &[u8]) {
         if let Some(cb) = self.cbs.write_pty {
             // SAFETY: Invoking caller-registered C callback with borrowed slice.
@@ -218,14 +238,16 @@ impl Effects for CAbiEffects {
         }
     }
 
-    fn title_changed(&mut self, _title: &str) {
+    fn title_changed(&mut self, title: &str) {
+        self.probe_allocator(title.len());
         if let Some(cb) = self.cbs.title_changed {
             // SAFETY: Invoking caller-registered C callback.
             unsafe { cb(self.terminal, self.cbs.userdata) };
         }
     }
 
-    fn pwd_changed(&mut self, _pwd: &str) {
+    fn pwd_changed(&mut self, pwd: &str) {
+        self.probe_allocator(pwd.len());
         if let Some(cb) = self.cbs.pwd_changed {
             // SAFETY: Invoking caller-registered C callback.
             unsafe { cb(self.terminal, self.cbs.userdata) };
@@ -254,6 +276,8 @@ pub(crate) struct TrackedGridRefHandle {
 pub(crate) struct TerminalHandle {
     pub(crate) term: Terminal,
     pub(crate) cbs: CCallbacks,
+    pub(crate) allocator: Option<GhosttyAllocator>,
+    pub(crate) vt_processing_error: bool,
     pub(crate) tracked_refs: Vec<*mut TrackedGridRefHandle>,
 }
 
@@ -296,7 +320,7 @@ fn style_color_to_c(c: StyleColor) -> GhosttyStyleColor {
 /// `terminal` must be a valid writable pointer (or NULL, returning `GHOSTTY_INVALID_VALUE`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ghostty_terminal_new(
-    _allocator: *const GhosttyAllocator,
+    allocator: *const GhosttyAllocator,
     terminal: *mut GhosttyTerminal,
     cols: u16,
     rows: u16,
@@ -304,9 +328,18 @@ pub unsafe extern "C" fn ghostty_terminal_new(
     if terminal.is_null() || cols == 0 || rows == 0 {
         return GHOSTTY_INVALID_VALUE;
     }
+    let custom_alloc = if allocator.is_null() {
+        None
+    } else {
+        // SAFETY: Caller guarantees `allocator` is readable when non-null.
+        let a = unsafe { *allocator };
+        if a.vtable.is_null() { None } else { Some(a) }
+    };
     let boxed = Box::new(TerminalHandle {
         term: Terminal::new(Config::new(cols, rows)),
         cbs: CCallbacks::default(),
+        allocator: custom_alloc,
+        vt_processing_error: false,
         tracked_refs: Vec::new(),
     });
     let raw = Box::into_raw(boxed).cast::<GhosttyTerminalImpl>();
@@ -353,10 +386,12 @@ pub unsafe extern "C" fn ghostty_terminal_vt_write(
     let handle = unsafe { &mut *terminal.cast::<TerminalHandle>() };
     // SAFETY: Caller guarantees `data` is valid for `len` bytes.
     let bytes = unsafe { core::slice::from_raw_parts(data, len) };
-    if handle.cbs.has_any() {
+    if handle.cbs.has_any() || handle.allocator.is_some() {
         let mut effects = CAbiEffects {
             terminal,
             cbs: handle.cbs,
+            allocator: handle.allocator,
+            vt_processing_error: &mut handle.vt_processing_error,
         };
         handle.term.feed_with_effects(bytes, &mut effects);
     } else {
@@ -385,6 +420,8 @@ pub unsafe extern "C" fn ghostty_terminal_resize(
         let mut effects = CAbiEffects {
             terminal,
             cbs: handle.cbs,
+            allocator: handle.allocator,
+            vt_processing_error: &mut handle.vt_processing_error,
         };
         handle.term.resize_with_effects(
             cols,
@@ -545,6 +582,12 @@ pub unsafe extern "C" fn ghostty_terminal_get(
             GHOSTTY_TERMINAL_DATA_VT_GROUND => *out.cast::<bool>() = term.is_vt_ground(),
             GHOSTTY_TERMINAL_DATA_CONTINUATION_MAX_BYTES => {
                 *out.cast::<usize>() = term.continuation_max_bytes();
+            }
+            GHOSTTY_TERMINAL_DATA_CLIPBOARD_WRITE_MAX_BYTES => {
+                *out.cast::<usize>() = term.clipboard_write_max_bytes();
+            }
+            GHOSTTY_TERMINAL_DATA_VT_PROCESSING_ERROR => {
+                *out.cast::<bool>() = handle.vt_processing_error;
             }
             GHOSTTY_TERMINAL_DATA_MODE => {
                 let cfg = out.cast::<GhosttyTerminalModeConfig>();
@@ -1617,6 +1660,72 @@ pub unsafe extern "C" fn ghostty_terminal_set(
             handle.term.set_title_report_enabled(enabled);
             GHOSTTY_SUCCESS
         }
+        GHOSTTY_TERMINAL_OPT_TERMINFO_NAME => {
+            if value.is_null() {
+                let _ = handle.term.set_terminfo_name(None);
+                return GHOSTTY_SUCCESS;
+            }
+            // SAFETY: `TERMINFO_NAME` takes `*const GhosttyString`.
+            let s = unsafe { *value.cast::<GhosttyString>() };
+            if s.len == 0 {
+                let _ = handle.term.set_terminfo_name(None);
+                return GHOSTTY_SUCCESS;
+            }
+            if s.ptr.is_null() {
+                return GHOSTTY_INVALID_VALUE;
+            }
+            // SAFETY: Caller guarantees `s.ptr` is readable for `s.len` bytes.
+            let slice = unsafe { core::slice::from_raw_parts(s.ptr, s.len) };
+            let Ok(name) = core::str::from_utf8(slice) else {
+                return GHOSTTY_INVALID_VALUE;
+            };
+            if !handle.term.set_terminfo_name(Some(name)) {
+                return GHOSTTY_INVALID_VALUE;
+            }
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_TERMINAL_OPT_XT_CHECKSUM_REPORT => {
+            let enabled = if value.is_null() {
+                false
+            } else {
+                // SAFETY: `XT_CHECKSUM_REPORT` takes `*const bool`.
+                unsafe { *value.cast::<bool>() }
+            };
+            handle.term.set_xt_checksum_report(enabled);
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_TERMINAL_OPT_XT_CHECKSUM_EXTENSION => {
+            let bits = if value.is_null() {
+                0u8
+            } else {
+                // SAFETY: `XT_CHECKSUM_EXTENSION` takes `*const u8`.
+                unsafe { *value.cast::<u8>() }
+            };
+            if !handle.term.set_default_xt_checksum(bits) {
+                return GHOSTTY_INVALID_VALUE;
+            }
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE_MAX_BYTES => {
+            let max_bytes = if value.is_null() {
+                DEFAULT_CLIPBOARD_WRITE_MAX_BYTES
+            } else {
+                // SAFETY: `CLIPBOARD_WRITE_MAX_BYTES` takes `*const usize`.
+                unsafe { *value.cast::<usize>() }
+            };
+            handle.term.set_clipboard_write_max_bytes(max_bytes);
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_TERMINAL_OPT_GLYPH_PROTOCOL => {
+            let enabled = if value.is_null() {
+                false
+            } else {
+                // SAFETY: `GLYPH_PROTOCOL` takes `*const bool`.
+                unsafe { *value.cast::<bool>() }
+            };
+            handle.term.set_glyph_protocol(enabled);
+            GHOSTTY_SUCCESS
+        }
         GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_STYLE => {
             let shape = if value.is_null() {
                 CursorStyle::Default
@@ -1818,10 +1927,12 @@ pub unsafe extern "C" fn ghostty_terminal_vt_write_until(
         unsafe { core::slice::from_raw_parts(data, len) }
     };
 
-    let stop_opt = if handle.cbs.has_any() {
+    let stop_opt = if handle.cbs.has_any() || handle.allocator.is_some() {
         let mut effects = CAbiEffects {
             terminal,
             cbs: handle.cbs,
+            allocator: handle.allocator,
+            vt_processing_error: &mut handle.vt_processing_error,
         };
         handle
             .term

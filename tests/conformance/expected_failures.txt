@@ -162,13 +162,10 @@ c_abi::snapshot::decoder_retains_every_supported_continuation_class
 c_abi::snapshot::encoding_accepts_an_untracked_ground_terminal
 c_abi::snapshot::full_round_trip_restores_continuation
 c_abi::snapshot::incremental_decoder_exposes_ready_and_page_progress
-c_abi::terminal::checksum_extension_survives_resets
-c_abi::terminal::checksum_report_requires_explicit_opt_in
 c_abi::terminal::clipboard_write_without_callback_is_unsupported_and_silent
 c_abi::terminal::compression_activity_and_incremental_scheduling
 c_abi::terminal::continuation_internal_allocation_and_restoration
 c_abi::terminal::continuation_runtime_reconfiguration_recovers_safely
-c_abi::terminal::get_vt_processing_error
 c_abi::terminal::kitty_clipboard_write_via_c_effects
 c_abi::terminal::selection_adjust_mutates_snapshot_end
 c_abi::terminal::selection_contains
@@ -184,11 +181,8 @@ c_abi::terminal::set_color_sets_dirty_flag
 c_abi::terminal::set_default_cursor_style_and_blink
 c_abi::terminal::set_desktop_notification_callback
 c_abi::terminal::set_glyph_protocol_disables_apc_handling_and_clears_glossary
-c_abi::terminal::set_null_restores_the_defaults_new_starts_with
 c_abi::terminal::set_program_status_callback
 c_abi::terminal::set_progress_report_callback
 c_abi::terminal::set_semantic_prompt_callback
-c_abi::terminal::set_terminfo_name_option
 c_abi::terminal::set_unknown_sequence_callback
 c_abi::terminal::vt_write_until_result_contract
-c_abi::terminal::write_pty_receives_decrqss_response
