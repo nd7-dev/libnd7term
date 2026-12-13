@@ -6,7 +6,10 @@
 //! The UTF-8 DFA tables are based on Bjoern Hoehrmann's MIT-licensed decoder
 //! (`http://bjoern.hoehrmann.de/utf-8/decoder/dfa`). See `THIRD_PARTY_NOTICES`.
 
-use crate::parser::{Csi, Dcs, Esc, Parser, ParserSink};
+use std::io;
+
+use crate::parser::{Csi, Dcs, Esc, Parser, ParserSink, State};
+use crate::stream_continuation::{Pending, Tracker};
 
 #[rustfmt::skip]
 const CHAR_CLASSES: [u8; 256] = [
@@ -259,11 +262,176 @@ fn count_non_control(bytes: &[u8]) -> usize {
     i
 }
 
+/// A point in the byte stream where [`Stream::feed_until`] can stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Boundary {
+    Ground = 1 << 0,
+    ApcStart = 1 << 1,
+    ApcEnd = 1 << 2,
+    DcsStart = 1 << 3,
+    DcsEnd = 1 << 4,
+    OscStart = 1 << 5,
+    OscEnd = 1 << 6,
+}
+
+/// Bitmask of requested or reached [`Boundary`] flags matching `GhosttyTerminalBoundary`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BoundarySet(u32);
+
+impl BoundarySet {
+    pub const EMPTY: Self = Self(0);
+    pub const ALL: Self = Self(0x7F);
+
+    #[inline]
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    #[inline]
+    pub const fn one(b: Boundary) -> Self {
+        Self(b as u32)
+    }
+
+    #[inline]
+    pub const fn from_bits(bits: u32) -> Option<Self> {
+        if (bits & !Self::ALL.0) != 0 {
+            None
+        } else {
+            Some(Self(bits))
+        }
+    }
+
+    #[inline]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub const fn contains(self, b: Boundary) -> bool {
+        (self.0 & (b as u32)) != 0
+    }
+
+    #[inline]
+    pub const fn with(self, b: Boundary) -> Self {
+        Self(self.0 | (b as u32))
+    }
+
+    #[inline]
+    pub fn insert(&mut self, b: Boundary) {
+        self.0 |= b as u32;
+    }
+}
+
+/// The kind of control string that started or ended at a boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum StringKind {
+    Apc = 0,
+    Dcs = 1,
+    Osc = 2,
+}
+
+impl StringKind {
+    #[inline]
+    const fn start_boundary(self) -> Boundary {
+        match self {
+            Self::Apc => Boundary::ApcStart,
+            Self::Dcs => Boundary::DcsStart,
+            Self::Osc => Boundary::OscStart,
+        }
+    }
+
+    #[inline]
+    const fn end_boundary(self) -> Boundary {
+        match self {
+            Self::Apc => Boundary::ApcEnd,
+            Self::Dcs => Boundary::DcsEnd,
+            Self::Osc => Boundary::OscEnd,
+        }
+    }
+}
+
+/// How a control string was introduced (7-bit `ESC` vs 8-bit C1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Introducer {
+    Esc = 0,
+    C1 = 1,
+}
+
+/// How a control string ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum EndReason {
+    StEsc = 0,
+    StC1 = 1,
+    Cancelled = 2,
+    Aborted = 3,
+    Bel = 4,
+}
+
+/// Details for a string start boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StopStart {
+    pub kind: StringKind,
+    pub introducer: Introducer,
+    pub byte: u8,
+}
+
+/// Details for a string end boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StopEnd {
+    pub kind: StringKind,
+    pub reason: EndReason,
+    pub byte: u8,
+}
+
+/// Where [`Stream::feed_until`] stopped and why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stop {
+    pub consumed: usize,
+    pub reached: BoundarySet,
+    pub start: Option<StopStart>,
+    pub end: Option<StopEnd>,
+}
+
+#[inline]
+const fn state_string_family(state: State) -> Option<StringKind> {
+    match state {
+        State::SosPmApcString => Some(StringKind::Apc),
+        State::DcsEntry
+        | State::DcsParam
+        | State::DcsIntermediate
+        | State::DcsPassthrough
+        | State::DcsIgnore => Some(StringKind::Dcs),
+        State::OscString => Some(StringKind::Osc),
+        _ => None,
+    }
+}
+
+#[inline]
+const fn classify_end_reason(byte: u8) -> EndReason {
+    match byte {
+        0x07 => EndReason::Bel,
+        0x18 | 0x1A => EndReason::Cancelled,
+        0x1B => EndReason::StEsc,
+        0x9C => EndReason::StC1,
+        _ => EndReason::Aborted,
+    }
+}
+
 /// Stateful UTF-8 + VT stream combining `Parser` and `Utf8Decoder`.
 #[derive(Default)]
 pub struct Stream {
     parser: Parser,
     utf8: Utf8Decoder,
+    continuation: Option<Tracker>,
 }
 
 impl Stream {
@@ -272,13 +440,97 @@ impl Stream {
         Self {
             parser: Parser::new(),
             utf8: Utf8Decoder::new(),
+            continuation: None,
         }
+    }
+
+    /// Enable bounded continuation tracking (pass `0` to disable).
+    pub fn enable_continuation(&mut self, max_bytes: usize) {
+        if max_bytes == 0 {
+            self.continuation = None;
+        } else {
+            self.continuation = Some(Tracker::new(max_bytes));
+        }
+    }
+
+    /// Enable continuation tracking with a simulated single allocation failure (for tests).
+    pub fn enable_continuation_failing_once(&mut self, max_bytes: usize) {
+        self.continuation = Some(Tracker::new_failing_once(max_bytes));
+    }
+
+    /// Disable continuation tracking.
+    pub fn disable_continuation(&mut self) {
+        self.continuation = None;
+    }
+
+    /// True if continuation tracking is enabled.
+    #[inline]
+    pub fn continuation_enabled(&self) -> bool {
+        self.continuation.is_some()
+    }
+
+    /// True if continuation tracking is enabled and currently broken (exceeded cap or OOM).
+    #[inline]
+    pub fn continuation_broken(&self) -> bool {
+        self.continuation.as_ref().is_some_and(Tracker::is_broken)
+    }
+
+    /// Write normalized continuation bytes to `writer`.
+    /// Returns `Ok(true)` if written, `Ok(false)` if continuation tracking is disabled or broken.
+    pub fn write_continuation<W: io::Write>(&self, writer: &mut W) -> io::Result<bool> {
+        match &self.continuation {
+            Some(tracker) if !tracker.is_broken() => {
+                tracker.write(writer)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Return normalized continuation bytes, or `None` if disabled or broken.
+    pub fn continuation_bytes(&self) -> Option<Vec<u8>> {
+        let tracker = self.continuation.as_ref()?;
+        if tracker.is_broken() {
+            return None;
+        }
+        Some(tracker.to_bytes())
+    }
+
+    /// Current VT parser state.
+    #[inline]
+    pub fn parser_state(&self) -> State {
+        self.parser.state()
     }
 
     /// Returns true if neither a VT sequence nor a multi-byte UTF-8 character is in flight.
     #[inline]
     pub fn is_ground(&self) -> bool {
         self.parser.is_ground() && self.utf8.is_ground()
+    }
+
+    /// Reset parser, UTF-8 decoder, and any continuation tracker back to ground.
+    pub fn reset(&mut self) {
+        self.parser = Parser::new();
+        self.utf8 = Utf8Decoder::new();
+        if let Some(tracker) = &mut self.continuation {
+            tracker.reset();
+        }
+    }
+
+    #[inline]
+    fn record_continuation(&mut self, consumed_slice: &[u8]) {
+        let parser_ground = self.parser.is_ground();
+        let utf8_ground = self.utf8.is_ground();
+        let Some(tracker) = &mut self.continuation else {
+            return;
+        };
+        if parser_ground && utf8_ground {
+            tracker.reset();
+        } else if !parser_ground {
+            tracker.append(Pending::Vt, consumed_slice);
+        } else {
+            tracker.append(Pending::Utf8, consumed_slice);
+        }
     }
 
     /// Feed a byte slice into the stream, dispatching actions to `handler`.
@@ -361,6 +613,123 @@ impl Stream {
                 }
             }
         }
+
+        self.record_continuation(input);
+    }
+
+    /// Feed `input` until one of the requested `boundaries` is reached, returning
+    /// `Some(Stop)` describing the stopping point or `None` if all of `input` was
+    /// consumed without hitting any requested boundary.
+    pub fn feed_until(
+        &mut self,
+        input: &[u8],
+        boundaries: BoundarySet,
+        handler: &mut impl Handler,
+    ) -> Option<Stop> {
+        if boundaries.is_empty() {
+            self.feed(input, handler);
+            return None;
+        }
+        if boundaries.contains(Boundary::Ground) && self.is_ground() {
+            return Some(Stop {
+                consumed: 0,
+                reached: BoundarySet::one(Boundary::Ground),
+                start: None,
+                end: None,
+            });
+        }
+
+        let mut i = 0;
+        let len = input.len();
+        while i < len {
+            let old_state = self.parser.state();
+
+            // When at ground and `Boundary::Ground` is not requested, we can still
+            // use the printable ASCII fast path (printable ASCII never changes parser state).
+            if self.is_ground() && !boundaries.contains(Boundary::Ground) {
+                let ascii_run = count_printable_ascii(&input[i..]);
+                if ascii_run > 0 {
+                    handler.print_ascii(&input[i..i + ascii_run]);
+                    i += ascii_run;
+                    continue;
+                }
+            }
+
+            let b = input[i];
+            if !self.utf8.is_ground() {
+                self.feed_utf8_byte(b, handler);
+            } else if !self.parser.is_ground() || b == 0x1B {
+                let mut adapter = ParserAdapter { handler };
+                self.parser.advance(b, &mut adapter);
+            } else if b < 0x20 {
+                handler.execute(b);
+            } else if b == 0x7F {
+                // Ignored in ground state.
+            } else if b < 0x80 {
+                handler.print_ascii(&input[i..i + 1]);
+            } else {
+                self.feed_utf8_byte(b, handler);
+            }
+
+            i += 1;
+
+            let new_state = self.parser.state();
+            let mut reached = BoundarySet::EMPTY;
+            let mut stop_start = None;
+            let mut stop_end = None;
+
+            if old_state != new_state {
+                let from = state_string_family(old_state);
+                let to = state_string_family(new_state);
+                if let Some(kind) = from
+                    && to != Some(kind)
+                {
+                    let eb = kind.end_boundary();
+                    if boundaries.contains(eb) {
+                        reached.insert(eb);
+                        stop_end = Some(StopEnd {
+                            kind,
+                            reason: classify_end_reason(b),
+                            byte: b,
+                        });
+                    }
+                }
+                if let Some(kind) = to
+                    && from != Some(kind)
+                {
+                    let sb = kind.start_boundary();
+                    if boundaries.contains(sb) {
+                        reached.insert(sb);
+                        stop_start = Some(StopStart {
+                            kind,
+                            introducer: if b >= 0x80 {
+                                Introducer::C1
+                            } else {
+                                Introducer::Esc
+                            },
+                            byte: b,
+                        });
+                    }
+                }
+            }
+
+            if boundaries.contains(Boundary::Ground) && self.is_ground() {
+                reached.insert(Boundary::Ground);
+            }
+
+            if !reached.is_empty() {
+                self.record_continuation(&input[..i]);
+                return Some(Stop {
+                    consumed: i,
+                    reached,
+                    start: stop_start,
+                    end: stop_end,
+                });
+            }
+        }
+
+        self.record_continuation(input);
+        None
     }
 
     #[inline]

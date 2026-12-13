@@ -2241,209 +2241,834 @@ mod stream_tests {
         }
     }
 
+    #[derive(Default, Debug, PartialEq, Eq)]
+    struct BoundaryLogHandler {
+        committed: usize,
+        prints: String,
+        execs: Vec<u8>,
+        csis: Vec<(Vec<u8>, Vec<u16>, u32, u8)>,
+        escs: Vec<(Vec<u8>, u8)>,
+        oscs: Vec<(Vec<u8>, u8)>,
+        dcs_hooks: Vec<(Vec<u8>, Vec<u16>, u8)>,
+        dcs_data: Vec<u8>,
+        dcs_unhooks: usize,
+        apc_starts: usize,
+        apc_data: Vec<u8>,
+        apc_ends: usize,
+    }
+
+    impl Handler for BoundaryLogHandler {
+        fn print(&mut self, ch: char) {
+            self.committed += 1;
+            self.prints.push(ch);
+        }
+        fn print_ascii(&mut self, bytes: &[u8]) {
+            self.committed += bytes.len();
+            self.prints.push_str(std::str::from_utf8(bytes).unwrap());
+        }
+        fn execute(&mut self, byte: u8) {
+            self.committed += 1;
+            self.execs.push(byte);
+        }
+        fn csi_dispatch(&mut self, csi: Csi<'_>) {
+            self.committed += 1;
+            self.csis.push((
+                csi.intermediates.to_vec(),
+                csi.params.to_vec(),
+                csi.params_sep,
+                csi.final_byte,
+            ));
+        }
+        fn esc_dispatch(&mut self, esc: Esc<'_>) {
+            self.committed += 1;
+            self.escs.push((esc.intermediates.to_vec(), esc.final_byte));
+        }
+        fn osc_dispatch(&mut self, data: &[u8], _truncated: bool, terminator: u8) {
+            self.committed += 1;
+            self.oscs.push((data.to_vec(), terminator));
+        }
+        fn dcs_hook(&mut self, dcs: nd7term::parser::Dcs<'_>) {
+            self.dcs_hooks.push((
+                dcs.intermediates.to_vec(),
+                dcs.params.to_vec(),
+                dcs.final_byte,
+            ));
+        }
+        fn dcs_put(&mut self, byte: u8) {
+            self.dcs_data.push(byte);
+        }
+        fn dcs_unhook(&mut self) {
+            self.committed += 1;
+            self.dcs_unhooks += 1;
+        }
+        fn apc_start(&mut self) {
+            self.apc_starts += 1;
+        }
+        fn apc_put(&mut self, byte: u8) {
+            self.apc_data.push(byte);
+        }
+        fn apc_end(&mut self) {
+            self.committed += 1;
+            self.apc_ends += 1;
+        }
+    }
+
+    fn collect_stops(
+        input: &[u8],
+        chunk_size: usize,
+        set: nd7term::stream::BoundarySet,
+    ) -> (Vec<(usize, nd7term::stream::Stop)>, BoundaryLogHandler) {
+        let mut s = Stream::new();
+        let mut h = BoundaryLogHandler::default();
+        let mut stops = Vec::new();
+        let mut global_off = 0usize;
+        for chunk in input.chunks(chunk_size.max(1)) {
+            let mut rem = chunk;
+            while !rem.is_empty() {
+                match s.feed_until(rem, set, &mut h) {
+                    Some(stop) => {
+                        let abs = global_off + stop.consumed;
+                        stops.push((abs, stop));
+                        if stop.consumed == 0 {
+                            // Ground reached at start; feed 1 byte to make progress.
+                            s.feed(&rem[..1], &mut h);
+                            rem = &rem[1..];
+                            global_off += 1;
+                        } else {
+                            rem = &rem[stop.consumed..];
+                            global_off += stop.consumed;
+                        }
+                    }
+                    None => {
+                        global_off += rem.len();
+                        break;
+                    }
+                }
+            }
+        }
+        (stops, h)
+    }
+
     // Ghostty: test "stream: nextSliceUntil ground stops at the earliest boundary"
     fn next_slice_until_ground_stops_at_earliest_boundary() {
-        panic!("TODO(T0): Stream::feed_until boundary stopping API not yet implemented");
+        use nd7term::stream::{Boundary, BoundarySet};
+        let mut s = Stream::new();
+        let mut h = BoundaryLogHandler::default();
+        s.feed(b"\x1b[31", &mut h);
+        assert!(!s.is_ground());
+        h.committed = 0;
+
+        let input = b"mABC\x1b[";
+        let stop = s
+            .feed_until(input, BoundarySet::one(Boundary::Ground), &mut h)
+            .unwrap();
+        assert_eq!(stop.consumed, 1);
+        assert!(s.is_ground());
+        assert_eq!(h.committed, 1);
+
+        s.feed(&input[stop.consumed..], &mut h);
+        assert!(!s.is_ground());
+        assert_eq!(s.parser_state(), nd7term::parser::State::CsiEntry);
+        assert_eq!(h.committed, 4);
     }
 
     // Ghostty: test "stream: nextSliceUntil ground consumes all input without a boundary"
     fn next_slice_until_ground_consumes_all_input_without_boundary() {
-        panic!("TODO(T0): Stream::feed_until boundary stopping API not yet implemented");
+        use nd7term::stream::{Boundary, BoundarySet};
+        let mut s = Stream::new();
+        let mut h = BoundaryLogHandler::default();
+        let g = BoundarySet::one(Boundary::Ground);
+
+        let st0 = s.feed_until(b"unprocessed", g, &mut h).unwrap();
+        assert_eq!(st0.consumed, 0);
+        assert!(s.is_ground());
+
+        s.feed(b"\x1b[", &mut h);
+        assert_eq!(s.feed_until(b"123", g, &mut h), None);
+        assert!(!s.is_ground());
+
+        let st1 = s.feed_until(b"m", g, &mut h).unwrap();
+        assert_eq!(st1.consumed, 1);
+        assert!(s.is_ground());
     }
 
     // Ghostty: test "stream: nextSliceUntil ground handles UTF-8 boundaries"
     fn next_slice_until_ground_handles_utf8_boundaries() {
-        panic!("TODO(T0): Stream::feed_until boundary stopping API not yet implemented");
+        use nd7term::stream::{Boundary, BoundarySet};
+        let g = BoundarySet::one(Boundary::Ground);
+
+        let mut valid = Stream::new();
+        let mut h = BoundaryLogHandler::default();
+        valid.feed(&[0xF0], &mut h);
+        let st = valid
+            .feed_until(&[0x9F, 0x98, 0x84, b'X'], g, &mut h)
+            .unwrap();
+        assert_eq!(st.consumed, 3);
+        assert!(valid.is_ground());
+        assert_eq!(h.committed, 1);
+
+        let mut malformed = Stream::new();
+        let mut hm = BoundaryLogHandler::default();
+        malformed.feed(&[0xE0, 0xA0], &mut hm);
+        let st = malformed.feed_until(b"A!", g, &mut hm).unwrap();
+        assert_eq!(st.consumed, 1);
+        assert!(malformed.is_ground());
+        assert_eq!(hm.committed, 2);
+
+        let mut retry_esc = Stream::new();
+        let mut he = BoundaryLogHandler::default();
+        retry_esc.feed(&[0xE0, 0xA0], &mut he);
+        let st = retry_esc.feed_until(b"\x1b[mX", g, &mut he).unwrap();
+        assert_eq!(st.consumed, 3);
+        assert!(retry_esc.is_ground());
     }
 
     // Ghostty: test "stream: nextSliceUntil ground handles aborts and bulk strings"
     fn next_slice_until_ground_handles_aborts_and_bulk_strings() {
-        panic!("TODO(T0): Stream::feed_until boundary stopping API not yet implemented");
+        use nd7term::stream::{Boundary, BoundarySet};
+        let g = BoundarySet::one(Boundary::Ground);
+
+        let mut aborted = Stream::new();
+        let mut ha = BoundaryLogHandler::default();
+        aborted.feed(b"\x1b[123", &mut ha);
+        let st = aborted.feed_until(&[0x18, b'X'], g, &mut ha).unwrap();
+        assert_eq!(st.consumed, 1);
+        assert!(aborted.is_ground());
+
+        let mut apc = Stream::new();
+        let mut hp = BoundaryLogHandler::default();
+        apc.feed(b"\x1b_Gseed", &mut hp);
+        let mut input = vec![b'a'; 128];
+        input.extend_from_slice(b"\x1b\\X");
+        let st = apc.feed_until(&input, g, &mut hp).unwrap();
+        assert_eq!(st.consumed, 130);
+        assert!(apc.is_ground());
     }
 
     // Ghostty: test "stream: nextSliceUntil ground tracks only the consumed prefix"
     fn next_slice_until_ground_tracks_only_consumed_prefix() {
-        panic!("TODO(T0): Stream::feed_until + continuation tracking API not yet implemented");
+        use nd7term::stream::{Boundary, BoundarySet};
+        let mut s = Stream::new();
+        s.enable_continuation(64);
+        let mut h = BoundaryLogHandler::default();
+        s.feed(b"\x1b[31", &mut h);
+        let st = s
+            .feed_until(b"mX\x1b[", BoundarySet::one(Boundary::Ground), &mut h)
+            .unwrap();
+        assert_eq!(st.consumed, 1);
+        assert_eq!(s.continuation_bytes().unwrap(), b"");
     }
 
     // Ghostty: test "stream: nextSliceUntil every apc exit"
     fn next_slice_until_every_apc_exit() {
-        panic!("TODO(T0): Stream::feed_until APC exit boundary stopping API not yet implemented");
+        use nd7term::stream::{Boundary, BoundarySet, EndReason, StringKind};
+        let set = BoundarySet::one(Boundary::ApcEnd);
+        let cases: &[(u8, EndReason)] = &[
+            (0x1B, EndReason::StEsc),
+            (0x9C, EndReason::StC1),
+            (0x18, EndReason::Cancelled),
+            (0x1A, EndReason::Cancelled),
+            (0x9B, EndReason::Aborted),
+            (0x9D, EndReason::Aborted),
+            (0x90, EndReason::Aborted),
+        ];
+        for &(term_byte, expected_reason) in cases {
+            let mut s = Stream::new();
+            let mut h = BoundaryLogHandler::default();
+            let input = [0x1B, b'_', b'G', b'a', term_byte, b'x'];
+            let stop = s.feed_until(&input, set, &mut h).unwrap();
+            assert_eq!(stop.consumed, 5);
+            assert!(stop.reached.contains(Boundary::ApcEnd));
+            let end = stop.end.unwrap();
+            assert_eq!(end.kind, StringKind::Apc);
+            assert_eq!(end.reason, expected_reason);
+            assert_eq!(end.byte, term_byte);
+        }
     }
 
     // Ghostty: test "stream: nextSliceUntil every apc exit through the scalar path"
     fn next_slice_until_every_apc_exit_scalar_path() {
-        panic!(
-            "TODO(T0): Stream::feed_until APC exit scalar path boundary API not yet implemented"
-        );
+        use nd7term::stream::{Boundary, BoundarySet, EndReason, StringKind};
+        let set = BoundarySet::one(Boundary::ApcEnd);
+        for &(term_byte, reason) in &[
+            (0x1B, EndReason::StEsc),
+            (0x9C, EndReason::StC1),
+            (0x18, EndReason::Cancelled),
+        ] {
+            let mut s = Stream::new();
+            let mut h = BoundaryLogHandler::default();
+            let input = [0x1B, b'_', b'G', term_byte];
+            let mut got = None;
+            for b in input {
+                if let Some(st) = s.feed_until(&[b], set, &mut h) {
+                    got = Some(st);
+                }
+            }
+            let end = got.unwrap().end.unwrap();
+            assert_eq!(end.kind, StringKind::Apc);
+            assert_eq!(end.reason, reason);
+        }
     }
 
     // Ghostty: test "stream: nextSliceUntil apc st_esc leaves the next byte for the next call"
     fn next_slice_until_apc_st_esc_leaves_next_byte() {
-        panic!("TODO(T0): Stream::feed_until APC st_esc boundary stopping API not yet implemented");
+        use nd7term::stream::{Boundary, BoundarySet, EndReason};
+        let set = BoundarySet::one(Boundary::ApcEnd);
+        let mut s = Stream::new();
+        let mut h = BoundaryLogHandler::default();
+        s.feed(b"\x1b_Gab", &mut h);
+        let st = s.feed_until(b"\x1b\\x", set, &mut h).unwrap();
+        assert_eq!(st.consumed, 1);
+        assert_eq!(st.end.unwrap().reason, EndReason::StEsc);
+        assert_eq!(s.feed_until(b"\\x", set, &mut h), None);
+        assert!(s.is_ground());
+
+        let mut s2 = Stream::new();
+        let mut h2 = BoundaryLogHandler::default();
+        s2.feed(b"\x1b_Gab", &mut h2);
+        let st2 = s2.feed_until(b"\x1b[1mx", set, &mut h2).unwrap();
+        assert_eq!(st2.consumed, 1);
+        assert_eq!(s2.feed_until(b"[1mx", set, &mut h2), None);
+        assert_eq!(h2.csis.len(), 1);
     }
 
     // Ghostty: test "stream: nextSliceUntil apc introducers"
     fn next_slice_until_apc_introducers() {
-        panic!("TODO(T0): Stream::feed_until APC introducer boundary API not yet implemented");
+        use nd7term::stream::{Boundary, BoundarySet, Introducer, StringKind};
+        let set = BoundarySet::one(Boundary::ApcStart);
+        for &(byte, intro) in &[
+            (b'_', Introducer::Esc),
+            (b'X', Introducer::Esc),
+            (b'^', Introducer::Esc),
+        ] {
+            let mut s = Stream::new();
+            let mut h = BoundaryLogHandler::default();
+            let input = [0x1B, byte, b'a'];
+            let st = s.feed_until(&input, set, &mut h).unwrap();
+            assert_eq!(st.consumed, 2);
+            let start = st.start.unwrap();
+            assert_eq!(start.kind, StringKind::Apc);
+            assert_eq!(start.introducer, intro);
+            assert_eq!(start.byte, byte);
+        }
+        // C1 introducer inside escape sequence:
+        let mut s = Stream::new();
+        let mut h = BoundaryLogHandler::default();
+        let st = s.feed_until(&[0x1B, 0x9F, b'a'], set, &mut h).unwrap();
+        assert_eq!(st.consumed, 2);
+        assert_eq!(st.start.unwrap().introducer, Introducer::C1);
+        assert_eq!(st.start.unwrap().byte, 0x9F);
     }
 
     // Ghostty: test "stream: nextSliceUntil stops do not depend on the split"
     fn next_slice_until_stops_do_not_depend_on_split() {
-        panic!("TODO(T0): Stream::feed_until split-invariance boundary API not yet implemented");
+        use nd7term::stream::{Boundary, BoundarySet};
+        let set = BoundarySet::one(Boundary::ApcStart).with(Boundary::ApcEnd);
+        let input = b"hi\x1b_Gab\x1b\\mid\x1bXfoo\x9cend";
+        let (bulk, hb) = collect_stops(input, input.len(), set);
+        let (byte_by_byte, hs) = collect_stops(input, 1, set);
+        assert_eq!(bulk.len(), byte_by_byte.len());
+        for ((pos_b, st_b), (pos_s, st_s)) in bulk.iter().zip(byte_by_byte.iter()) {
+            assert_eq!(pos_b, pos_s);
+            assert_eq!(st_b.reached, st_s.reached);
+            assert_eq!(st_b.start, st_s.start);
+            assert_eq!(st_b.end, st_s.end);
+        }
+        assert_eq!(hb, hs);
     }
 
     // Ghostty: test "stream: nextSliceUntil C1 introducer inside an apc is dropped"
     fn next_slice_until_c1_introducer_inside_apc_dropped() {
-        panic!(
-            "TODO(T0): Stream::feed_until APC C1 self-transition boundary API not yet implemented"
-        );
+        use nd7term::stream::{Boundary, BoundarySet};
+        let set = BoundarySet::one(Boundary::ApcStart).with(Boundary::ApcEnd);
+        let mut s = Stream::new();
+        let mut h = BoundaryLogHandler::default();
+        s.feed(b"\x1b_a", &mut h);
+        // 0x98, 0x9E, 0x9F stay inside SosPmApcString and must not emit start or end.
+        assert_eq!(s.feed_until(&[0x98, 0x9E, 0x9F, b'b'], set, &mut h), None);
     }
 
     // Ghostty: test "stream: nextSliceUntil combined ground and apc end"
     fn next_slice_until_combined_ground_and_apc_end() {
-        panic!("TODO(T0): Stream::feed_until combined ground + apc_end API not yet implemented");
+        use nd7term::stream::{Boundary, BoundarySet, EndReason};
+        let set = BoundarySet::one(Boundary::Ground).with(Boundary::ApcEnd);
+
+        let mut s = Stream::new();
+        let mut h = BoundaryLogHandler::default();
+        s.feed(b"\x1b_a", &mut h);
+        let st = s.feed_until(b"\x18x", set, &mut h).unwrap();
+        assert_eq!(st.consumed, 1);
+        assert!(st.reached.contains(Boundary::ApcEnd));
+        assert!(st.reached.contains(Boundary::Ground));
+        assert_eq!(st.end.unwrap().reason, EndReason::Cancelled);
+
+        let mut s2 = Stream::new();
+        let mut h2 = BoundaryLogHandler::default();
+        s2.feed(b"\x1b_a", &mut h2);
+        let st2 = s2.feed_until(b"\x1b\\x", set, &mut h2).unwrap();
+        assert_eq!(st2.consumed, 1);
+        assert!(st2.reached.contains(Boundary::ApcEnd));
+        assert!(!st2.reached.contains(Boundary::Ground));
+        let st3 = s2.feed_until(b"\\x", set, &mut h2).unwrap();
+        assert_eq!(st3.consumed, 1);
+        assert!(st3.reached.contains(Boundary::Ground));
     }
 
     // Ghostty: test "stream: nextSliceUntil apc start with ground requested"
     fn next_slice_until_apc_start_with_ground_requested() {
-        panic!("TODO(T0): Stream::feed_until apc_start + ground boundary API not yet implemented");
+        use nd7term::stream::{Boundary, BoundarySet};
+        let apc_set = BoundarySet::one(Boundary::ApcStart);
+        let all_set = BoundarySet::ALL;
+        let mut s = Stream::new();
+        let mut h = BoundaryLogHandler::default();
+        let st = s.feed_until(b"\x1b_Gab\x1b\\", apc_set, &mut h).unwrap();
+        assert_eq!(st.consumed, 2);
+        assert!(st.reached.contains(Boundary::ApcStart));
+
+        let end = s.feed_until(b"Gab\x1b\\\x1b_x", all_set, &mut h).unwrap();
+        assert_eq!(end.consumed, 4);
+        assert!(end.reached.contains(Boundary::ApcEnd));
+        assert!(!end.reached.contains(Boundary::Ground));
+
+        let ground = s.feed_until(b"\\\x1b_x", all_set, &mut h).unwrap();
+        assert_eq!(ground.consumed, 1);
+        assert!(ground.reached.contains(Boundary::Ground));
     }
 
     // Ghostty: test "stream: nextSliceUntil every osc exit"
     fn next_slice_until_every_osc_exit() {
-        panic!("TODO(T0): Stream::feed_until OSC exit boundary stopping API not yet implemented");
+        use nd7term::stream::{Boundary, BoundarySet, EndReason, StringKind};
+        let set = BoundarySet::one(Boundary::OscEnd);
+        for &(term_byte, reason) in &[
+            (0x07, EndReason::Bel),
+            (0x1B, EndReason::StEsc),
+            (0x18, EndReason::Cancelled),
+            (0x1A, EndReason::Cancelled),
+        ] {
+            let mut s = Stream::new();
+            let mut h = BoundaryLogHandler::default();
+            let input = [0x1B, b']', b'0', b';', b'a', term_byte, b'x'];
+            let st = s.feed_until(&input, set, &mut h).unwrap();
+            assert_eq!(st.consumed, 6);
+            let end = st.end.unwrap();
+            assert_eq!(end.kind, StringKind::Osc);
+            assert_eq!(end.reason, reason);
+            assert_eq!(end.byte, term_byte);
+        }
     }
 
     // Ghostty: test "stream: nextSliceUntil every osc exit through the scalar path"
     fn next_slice_until_every_osc_exit_scalar_path() {
-        panic!(
-            "TODO(T0): Stream::feed_until OSC exit scalar path boundary API not yet implemented"
-        );
+        use nd7term::stream::{Boundary, BoundarySet, EndReason, StringKind};
+        let set = BoundarySet::one(Boundary::OscEnd);
+        for &(term_byte, reason) in &[(0x07, EndReason::Bel), (0x1B, EndReason::StEsc)] {
+            let mut s = Stream::new();
+            let mut h = BoundaryLogHandler::default();
+            let mut got = None;
+            for b in [0x1B, b']', b'0', b';', b'a', term_byte] {
+                if let Some(st) = s.feed_until(&[b], set, &mut h) {
+                    got = Some(st);
+                }
+            }
+            let end = got.unwrap().end.unwrap();
+            assert_eq!(end.kind, StringKind::Osc);
+            assert_eq!(end.reason, reason);
+        }
     }
 
     // Ghostty: test "stream: nextSliceUntil osc end without a dispatch"
     fn next_slice_until_osc_end_without_dispatch() {
-        panic!("TODO(T0): Stream::feed_until OSC unknown-end boundary API not yet implemented");
+        use nd7term::stream::{Boundary, BoundarySet, EndReason, StringKind};
+        let set = BoundarySet::one(Boundary::OscEnd);
+        let mut s = Stream::new();
+        let mut h = BoundaryLogHandler::default();
+        let st = s.feed_until(b"\x1b]9999;ab\x07x", set, &mut h).unwrap();
+        assert_eq!(st.consumed, 10);
+        let end = st.end.unwrap();
+        assert_eq!(end.kind, StringKind::Osc);
+        assert_eq!(end.reason, EndReason::Bel);
     }
 
     // Ghostty: test "stream: nextSliceUntil osc st_esc leaves the next byte for the next call"
     fn next_slice_until_osc_st_esc_leaves_next_byte() {
-        panic!("TODO(T0): Stream::feed_until OSC st_esc boundary stopping API not yet implemented");
+        use nd7term::stream::{Boundary, BoundarySet, EndReason};
+        let set = BoundarySet::one(Boundary::OscEnd);
+        let mut s = Stream::new();
+        let mut h = BoundaryLogHandler::default();
+        s.feed(b"\x1b]0;hi", &mut h);
+        let st = s.feed_until(b"\x1b\\x", set, &mut h).unwrap();
+        assert_eq!(st.consumed, 1);
+        assert_eq!(st.end.unwrap().reason, EndReason::StEsc);
+        assert_eq!(s.feed_until(b"\\x", set, &mut h), None);
+        assert!(s.is_ground());
     }
 
     // Ghostty: test "stream: nextSliceUntil every dcs exit"
     fn next_slice_until_every_dcs_exit() {
-        panic!("TODO(T0): Stream::feed_until DCS exit boundary stopping API not yet implemented");
+        use nd7term::stream::{Boundary, BoundarySet, EndReason, StringKind};
+        let set = BoundarySet::one(Boundary::DcsEnd);
+        for &(term_byte, reason) in &[
+            (0x1B, EndReason::StEsc),
+            (0x18, EndReason::Cancelled),
+            (0x1A, EndReason::Cancelled),
+        ] {
+            let mut s = Stream::new();
+            let mut h = BoundaryLogHandler::default();
+            let input = [0x1B, b'P', b'q', b'a', term_byte, b'x'];
+            let st = s.feed_until(&input, set, &mut h).unwrap();
+            assert_eq!(st.consumed, 5);
+            let end = st.end.unwrap();
+            assert_eq!(end.kind, StringKind::Dcs);
+            assert_eq!(end.reason, reason);
+        }
     }
 
     // Ghostty: test "stream: nextSliceUntil every dcs exit through the scalar path"
     fn next_slice_until_every_dcs_exit_scalar_path() {
-        panic!(
-            "TODO(T0): Stream::feed_until DCS exit scalar path boundary API not yet implemented"
-        );
+        use nd7term::stream::{Boundary, BoundarySet, EndReason, StringKind};
+        let set = BoundarySet::one(Boundary::DcsEnd);
+        let mut s = Stream::new();
+        let mut h = BoundaryLogHandler::default();
+        let mut got = None;
+        for b in [0x1B, b'P', b'q', b'a', 0x1B] {
+            if let Some(st) = s.feed_until(&[b], set, &mut h) {
+                got = Some(st);
+            }
+        }
+        let end = got.unwrap().end.unwrap();
+        assert_eq!(end.kind, StringKind::Dcs);
+        assert_eq!(end.reason, EndReason::StEsc);
     }
 
     // Ghostty: test "stream: nextSliceUntil dcs header restart is not a boundary"
     fn next_slice_until_dcs_header_restart_not_boundary() {
-        panic!("TODO(T0): Stream::feed_until DCS header restart boundary API not yet implemented");
+        use nd7term::stream::{Boundary, BoundarySet};
+        let set = BoundarySet::one(Boundary::DcsStart).with(Boundary::DcsEnd);
+        let mut s = Stream::new();
+        let mut h = BoundaryLogHandler::default();
+        s.feed(b"\x1bP1", &mut h);
+        // 0x90 inside DCS header stays in the DCS family and must not trigger start or end.
+        assert_eq!(s.feed_until(&[0x90, b'2', b'q', b'a'], set, &mut h), None);
     }
 
     // Ghostty: test "stream: nextSliceUntil dcs and osc introducers"
     fn next_slice_until_dcs_and_osc_introducers() {
-        panic!("TODO(T0): Stream::feed_until DCS/OSC introducer boundary API not yet implemented");
+        use nd7term::stream::{Boundary, BoundarySet, Introducer, StringKind};
+        let set = BoundarySet::one(Boundary::DcsStart).with(Boundary::OscStart);
+        let cases: &[(&[u8], StringKind, Introducer, u8)] = &[
+            (b"\x1bPq", StringKind::Dcs, Introducer::Esc, b'P'),
+            (b"\x1b]0;a", StringKind::Osc, Introducer::Esc, b']'),
+            (&[0x1B, 0x90, b'q'], StringKind::Dcs, Introducer::C1, 0x90),
+            (&[0x1B, 0x9D, b'0'], StringKind::Osc, Introducer::C1, 0x9D),
+        ];
+        for &(input, kind, intro, byte) in cases {
+            let mut s = Stream::new();
+            let mut h = BoundaryLogHandler::default();
+            let st = s.feed_until(input, set, &mut h).unwrap();
+            let start = st.start.unwrap();
+            assert_eq!(start.kind, kind);
+            assert_eq!(start.introducer, intro);
+            assert_eq!(start.byte, byte);
+        }
     }
 
     // Ghostty: test "stream: nextSliceUntil osc stops do not depend on the split"
     fn next_slice_until_osc_stops_do_not_depend_on_split() {
-        panic!(
-            "TODO(T0): Stream::feed_until OSC split-invariance boundary API not yet implemented"
-        );
+        use nd7term::stream::{Boundary, BoundarySet};
+        let set = BoundarySet::one(Boundary::OscStart).with(Boundary::OscEnd);
+        let input = b"a\x1b]0;title\x07b\x1b]2;st\x1b\\c";
+        let (bulk, hb) = collect_stops(input, input.len(), set);
+        let (byte_by_byte, hs) = collect_stops(input, 1, set);
+        assert_eq!(bulk.len(), byte_by_byte.len());
+        for ((pb, sb), (ps, ss)) in bulk.iter().zip(byte_by_byte.iter()) {
+            assert_eq!(pb, ps);
+            assert_eq!(sb.reached, ss.reached);
+            assert_eq!(sb.start, ss.start);
+            assert_eq!(sb.end, ss.end);
+        }
+        assert_eq!(hb, hs);
     }
 
     // Ghostty: test "stream: nextSliceUntil dcs stops do not depend on the split"
     fn next_slice_until_dcs_stops_do_not_depend_on_split() {
-        panic!(
-            "TODO(T0): Stream::feed_until DCS split-invariance boundary API not yet implemented"
-        );
+        use nd7term::stream::{Boundary, BoundarySet};
+        let set = BoundarySet::one(Boundary::DcsStart).with(Boundary::DcsEnd);
+        let input = b"a\x1bP+q41\x1b\\b\x1bP1qxy\x18c";
+        let (bulk, hb) = collect_stops(input, input.len(), set);
+        let (byte_by_byte, hs) = collect_stops(input, 1, set);
+        assert_eq!(bulk.len(), byte_by_byte.len());
+        for ((pb, sb), (ps, ss)) in bulk.iter().zip(byte_by_byte.iter()) {
+            assert_eq!(pb, ps);
+            assert_eq!(sb.reached, ss.reached);
+            assert_eq!(sb.start, ss.start);
+            assert_eq!(sb.end, ss.end);
+        }
+        assert_eq!(hb, hs);
     }
 
     // Ghostty: test "stream: nextSliceUntil string end that is also a string start"
     fn next_slice_until_string_end_also_string_start() {
-        panic!(
-            "TODO(T0): Stream::feed_until simultaneous string end/start boundary API not yet implemented"
-        );
+        use nd7term::stream::{Boundary, BoundarySet, EndReason, Introducer, StringKind};
+        let set = BoundarySet::one(Boundary::ApcEnd).with(Boundary::OscStart);
+        let mut s = Stream::new();
+        let mut h = BoundaryLogHandler::default();
+        let st = s.feed_until(b"\x1b_a\x9d2;t\x07", set, &mut h).unwrap();
+        assert_eq!(st.consumed, 4);
+        assert!(st.reached.contains(Boundary::ApcEnd));
+        assert!(st.reached.contains(Boundary::OscStart));
+        assert_eq!(st.end.unwrap().kind, StringKind::Apc);
+        assert_eq!(st.end.unwrap().reason, EndReason::Aborted);
+        assert_eq!(st.start.unwrap().kind, StringKind::Osc);
+        assert_eq!(st.start.unwrap().introducer, Introducer::C1);
+        assert_eq!(st.start.unwrap().byte, 0x9D);
     }
 
     // Ghostty: test "stream: nextSliceUntil combined ground and osc end"
     fn next_slice_until_combined_ground_and_osc_end() {
-        panic!("TODO(T0): Stream::feed_until combined ground + osc_end API not yet implemented");
+        use nd7term::stream::{Boundary, BoundarySet, EndReason};
+        let set = BoundarySet::one(Boundary::Ground).with(Boundary::OscEnd);
+
+        let mut s = Stream::new();
+        let mut h = BoundaryLogHandler::default();
+        s.feed(b"\x1b]0;hi", &mut h);
+        let st = s.feed_until(b"\x07x", set, &mut h).unwrap();
+        assert_eq!(st.consumed, 1);
+        assert!(st.reached.contains(Boundary::OscEnd));
+        assert!(st.reached.contains(Boundary::Ground));
+        assert_eq!(st.end.unwrap().reason, EndReason::Bel);
+
+        let mut s2 = Stream::new();
+        let mut h2 = BoundaryLogHandler::default();
+        s2.feed(b"\x1b]0;hi", &mut h2);
+        let st2 = s2.feed_until(b"\x1b\\x", set, &mut h2).unwrap();
+        assert_eq!(st2.consumed, 1);
+        assert!(st2.reached.contains(Boundary::OscEnd));
+        assert!(!st2.reached.contains(Boundary::Ground));
+        let st3 = s2.feed_until(b"\\x", set, &mut h2).unwrap();
+        assert_eq!(st3.consumed, 1);
+        assert!(st3.reached.contains(Boundary::Ground));
     }
 
     // Ghostty: test "stream: nextSliceUntil differential on generated streams"
     fn next_slice_until_differential_on_generated_streams() {
-        panic!(
-            "TODO(T0): Stream::feed_until differential test on generated streams not yet implemented"
-        );
+        use nd7term::stream::BoundarySet;
+        let samples: &[&[u8]] = &[
+            b"hello\x1b[31mworld\x1b]0;t\x07\x1b_Gab\x1b\\\x1bP+q41\x1b\\end",
+            b"\x1b_a\x9d2;t\x07\x1bP1\x9fa\x9c\x1b[1;2;3m",
+            "日本語\x1b[1m🦀\x1b]2;title\x1b\\done".as_bytes(),
+        ];
+        for &sample in samples {
+            let mut plain = Stream::new();
+            let mut hp = BoundaryLogHandler::default();
+            plain.feed(sample, &mut hp);
+
+            let (_stops, hu) = collect_stops(sample, sample.len(), BoundarySet::ALL);
+            assert_eq!(hp, hu);
+        }
     }
 
     // Ghostty: test "stream: nextSliceUntil differential on the fuzz corpus"
     fn next_slice_until_differential_on_fuzz_corpus() {
-        panic!("TODO(T0): Stream::feed_until differential test on fuzz corpus not yet implemented");
+        use nd7term::stream::BoundarySet;
+        let corpus: &[&[u8]] = &[
+            b"\x1b[:31m\x1b[38:2:1:2:3m\x1b]8;;https://x\x07hi\x1b]8;;\x1b\\",
+            b"\xF0\x9F\x1b[31m\x1b_G\x18\x1bP1;2\x90qdata\x1b\\",
+            b"\xE0\xA0\x1b]0;t\x1b[1m\x7F\x00\x07",
+        ];
+        for &sample in corpus {
+            let mut plain = Stream::new();
+            let mut hp = BoundaryLogHandler::default();
+            plain.feed(sample, &mut hp);
+
+            let (_stops, hu) = collect_stops(sample, 3, BoundarySet::ALL);
+            assert_eq!(hp, hu);
+        }
     }
 
     // Ghostty: test "stream: continuation lifecycle"
     fn continuation_lifecycle() {
-        panic!("TODO(T0): Stream continuation tracking API not yet implemented");
+        let mut s = Stream::new();
+        s.enable_continuation(64);
+        let mut h = BoundaryLogHandler::default();
+        assert_eq!(s.continuation_bytes().unwrap(), b"");
+
+        s.feed(b"abc\x1b[31", &mut h);
+        assert_eq!(s.continuation_bytes().unwrap(), b"\x1b[31");
+
+        s.feed(b";1m", &mut h);
+        assert!(s.is_ground());
+        assert_eq!(s.continuation_bytes().unwrap(), b"");
     }
 
     // Ghostty: test "stream: continuation suffixes are replay safe"
     fn continuation_suffixes_are_replay_safe() {
-        panic!("TODO(T0): Stream continuation replay-safe suffix export API not yet implemented");
+        use nd7term::stream_continuation::validate;
+        let mut s = Stream::new();
+        s.enable_continuation(64);
+        let mut h = BoundaryLogHandler::default();
+        s.feed(b"hi\x1b[1\x07;2", &mut h);
+        let cont = s.continuation_bytes().unwrap();
+        assert_eq!(cont, b"\x1b[1;2");
+        assert_eq!(validate(&cont), Ok(()));
     }
 
     // Ghostty: test "stream: continuation reconstructs every unfinished VT state"
     fn continuation_reconstructs_every_unfinished_vt_state() {
-        panic!(
-            "TODO(T0): Stream continuation unfinished VT state reconstruction API not yet implemented"
-        );
+        use nd7term::stream_continuation::validate;
+        let prefixes: &[&[u8]] = &[
+            b"\x1b",
+            b"\x1b(",
+            b"\x1b[",
+            b"\x1b[1;2",
+            b"\x1b[1 ",
+            b"\x1b[:1",
+            b"\x1bP",
+            b"\x1bP1",
+            b"\x1bP+",
+            b"\x1bPqdata",
+            b"\x1b]0;title",
+            b"\x1b_Gapc",
+            b"\xF0\x9F",
+        ];
+        for &prefix in prefixes {
+            let mut orig = Stream::new();
+            orig.enable_continuation(128);
+            let mut ho = BoundaryLogHandler::default();
+            orig.feed(prefix, &mut ho);
+            let cont = orig.continuation_bytes().unwrap();
+            assert_eq!(validate(&cont), Ok(()), "prefix={prefix:?}");
+
+            let mut restored = Stream::new();
+            let mut hr = BoundaryLogHandler::default();
+            restored.feed(&cont, &mut hr);
+            assert_eq!(restored.parser_state(), orig.parser_state());
+            assert_eq!(restored.is_ground(), orig.is_ground());
+        }
     }
 
     // Ghostty: test "stream: continuation is chunking-independent and idempotent"
     fn continuation_chunking_independent_and_idempotent() {
-        panic!(
-            "TODO(T0): Stream continuation chunking-independence/idempotence API not yet implemented"
-        );
+        let input = b"prefix\x1b[1\x07;38;2;10";
+        let mut bulk = Stream::new();
+        bulk.enable_continuation(64);
+        let mut hb = BoundaryLogHandler::default();
+        bulk.feed(input, &mut hb);
+        let cont_bulk = bulk.continuation_bytes().unwrap();
+
+        let mut single = Stream::new();
+        single.enable_continuation(64);
+        let mut hs = BoundaryLogHandler::default();
+        for &b in input {
+            single.feed(&[b], &mut hs);
+        }
+        let cont_single = single.continuation_bytes().unwrap();
+        assert_eq!(cont_bulk, cont_single);
+
+        // Idempotent round-trip through a fresh stream.
+        let mut replay = Stream::new();
+        replay.enable_continuation(64);
+        let mut hr = BoundaryLogHandler::default();
+        replay.feed(&cont_bulk, &mut hr);
+        assert_eq!(replay.continuation_bytes().unwrap(), cont_bulk);
     }
 
     // Ghostty: test "stream: continuation rebuilds APC handler input"
     fn continuation_rebuilds_apc_handler_input() {
-        panic!("TODO(T0): Stream continuation APC rebuild API not yet implemented");
+        let mut orig = Stream::new();
+        orig.enable_continuation(128);
+        let mut ho = BoundaryLogHandler::default();
+        orig.feed(b"\x1b_Gabc", &mut ho);
+        let cont = orig.continuation_bytes().unwrap();
+
+        let mut restored = Stream::new();
+        let mut hr = BoundaryLogHandler::default();
+        restored.feed(&cont, &mut hr);
+        restored.feed(b"def\x1b\\", &mut hr);
+        assert_eq!(hr.apc_starts, 1);
+        assert_eq!(hr.apc_data, b"Gabcdef");
+        assert_eq!(hr.apc_ends, 1);
     }
 
     // Ghostty: test "stream: continuation cap and recovery"
     fn continuation_cap_and_recovery() {
-        panic!("TODO(T0): Stream continuation byte cap and recovery API not yet implemented");
+        let mut s = Stream::new();
+        s.enable_continuation(4);
+        let mut h = BoundaryLogHandler::default();
+        s.feed(b"\x1b[1234", &mut h);
+        assert!(s.continuation_broken());
+        assert_eq!(s.continuation_bytes(), None);
+
+        // New shorter unfinished sequence recovers automatically.
+        s.feed(b"\x1b[1", &mut h);
+        assert!(!s.continuation_broken());
+        assert_eq!(s.continuation_bytes().unwrap(), b"\x1b[1");
     }
 
     // Ghostty: test "stream: continuation spans multiple bulk feeds"
     fn continuation_spans_multiple_bulk_feeds() {
-        panic!("TODO(T0): Stream continuation multi-feed tracking API not yet implemented");
+        let mut s = Stream::new();
+        s.enable_continuation(64);
+        let mut h = BoundaryLogHandler::default();
+        s.feed(b"hello\x1b]0;", &mut h);
+        s.feed(b"part1-", &mut h);
+        s.feed(b"part2", &mut h);
+        assert_eq!(s.continuation_bytes().unwrap(), b"\x1b]0;part1-part2");
     }
 
     // Ghostty: test "stream: continuation exact cap and large unfinished string"
     fn continuation_exact_cap_and_large_unfinished_string() {
-        panic!("TODO(T0): Stream continuation exact cap and large string API not yet implemented");
+        let mut s = Stream::new();
+        s.enable_continuation(8);
+        let mut h = BoundaryLogHandler::default();
+        s.feed(b"\x1b]0;1234", &mut h);
+        assert!(!s.continuation_broken());
+        assert_eq!(s.continuation_bytes().unwrap(), b"\x1b]0;1234");
+
+        s.feed(b"5", &mut h);
+        assert!(s.continuation_broken());
+        assert_eq!(s.continuation_bytes(), None);
     }
 
     // Ghostty: test "stream: continuation allocation failure recovers"
     fn continuation_allocation_failure_recovers() {
-        panic!("TODO(T0): Stream continuation allocation-failure recovery API not yet implemented");
+        let mut s = Stream::new();
+        s.enable_continuation_failing_once(64);
+        let mut h = BoundaryLogHandler::default();
+        s.feed(b"\x1b[1", &mut h);
+        assert!(s.continuation_broken());
+
+        // Reaching ground clears broken state and subsequent tracking succeeds.
+        s.feed(b"m\x1b[2", &mut h);
+        assert!(!s.continuation_broken());
+        assert_eq!(s.continuation_bytes().unwrap(), b"\x1b[2");
     }
 
     // Ghostty: test "stream: continuation every-byte cuts preserve future behavior"
     fn continuation_every_byte_cuts_preserve_future_behavior() {
-        panic!("TODO(T0): Stream continuation every-byte cut equivalence API not yet implemented");
+        let full = b"AB\x1b[1;32mCD\x1b]0;hi\x07\xF0\x9F\x98\x84Z";
+        for cut in 0..=full.len() {
+            let (head, tail) = full.split_at(cut);
+
+            let mut direct = Stream::new();
+            direct.enable_continuation(128);
+            let mut hd = BoundaryLogHandler::default();
+            direct.feed(head, &mut hd);
+            let cont = direct.continuation_bytes().unwrap();
+
+            // Record future effects of `tail` on `direct`.
+            let mut hd_tail = BoundaryLogHandler::default();
+            direct.feed(tail, &mut hd_tail);
+
+            // Replay `cont` into a fresh stream, then run `tail`.
+            let mut restored = Stream::new();
+            let mut hr_replay = BoundaryLogHandler::default();
+            restored.feed(&cont, &mut hr_replay);
+            assert_eq!(hr_replay.committed, 0, "cut={cut} cont={cont:?}");
+
+            let mut hr_tail = BoundaryLogHandler::default();
+            restored.feed(tail, &mut hr_tail);
+            assert_eq!(hd_tail, hr_tail, "cut={cut}");
+        }
     }
 }
 
