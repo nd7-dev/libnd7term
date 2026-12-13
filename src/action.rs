@@ -11,7 +11,7 @@
 use crate::osc::{OscCommand, OscParser, Terminator};
 use crate::parser::{Csi, Dcs, Esc};
 use crate::sgr::SgrParser;
-use crate::stream::{Handler, Stream};
+use crate::stream::{BoundarySet, Handler, Stop, Stream};
 
 /// Supported ANSI and DEC private terminal modes (matching Ghostty `modes.zig`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -709,6 +709,36 @@ impl ActionStream {
             handler,
         };
         self.stream.feed_byte(byte, &mut adapter);
+    }
+
+    /// Feed bytes until one of the requested `boundaries` is reached.
+    pub fn feed_until(
+        &mut self,
+        input: &[u8],
+        boundaries: BoundarySet,
+        handler: &mut impl ActionHandler,
+    ) -> Option<Stop> {
+        let mut adapter = ActionAdapter {
+            osc: &mut self.osc,
+            handler,
+        };
+        self.stream.feed_until(input, boundaries, &mut adapter)
+    }
+
+    /// Enable or reconfigure continuation tracking (`0` disables tracking).
+    pub fn enable_continuation(&mut self, max_bytes: usize) {
+        self.stream.enable_continuation(max_bytes);
+    }
+
+    /// Return the configured continuation byte cap (`0` when disabled).
+    #[inline]
+    pub fn continuation_max_bytes(&self) -> usize {
+        self.stream.continuation_max_bytes()
+    }
+
+    /// Return normalized continuation bytes, or `None` if disabled or broken.
+    pub fn continuation_bytes(&self) -> Option<Vec<u8>> {
+        self.stream.continuation_bytes()
     }
 }
 

@@ -44,8 +44,6 @@ c_abi::formatter::format_html
 c_abi::formatter::format_plain_with_selection
 c_abi::formatter::format_vt
 c_abi::formatter::set_and_get_each_option
-c_abi::grid_ref::graphemes_buffer
-c_abi::grid_ref::hyperlink_uri_with_hyperlink
 c_abi::grid_ref_tracked::no_value_after_alt_reset
 c_abi::grid_ref_tracked::no_value_after_reset
 c_abi::grid_ref_tracked::no_value_after_terminal_free
@@ -304,7 +302,6 @@ c_abi::terminal::set_write_pty_callback_decrqm
 c_abi::terminal::set_write_pty_null_clears_callback
 c_abi::terminal::set_xtversion_callback
 c_abi::terminal::title_report_requires_explicit_opt_in
-c_abi::terminal::vt_write_split_combining_mark_after_base_at_right_edge
 c_abi::terminal::vt_write_until_invokes_effects_only_for_consumed_input
 c_abi::terminal::vt_write_until_result_contract
 c_abi::terminal::write_pty_receives_decrqss_response

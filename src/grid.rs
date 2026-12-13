@@ -8,9 +8,10 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use crate::parser::{Csi, Esc};
-use crate::stream::{BoundarySet, Handler, Stop, Stream};
-use crate::width::codepoint_width;
+use crate::action::{Action, ActionHandler, ActionStream, SetAttributes};
+use crate::sgr::{Attribute as SgrAttribute, Rgb as SgrRgb};
+use crate::stream::{BoundarySet, Stop};
+use crate::unicode::{GraphemeBreak, codepoint_width, properties as unicode_properties};
 
 /// Default rows allocated per standard page.
 pub const PAGE_ROWS: u16 = 256;
@@ -768,7 +769,8 @@ impl Config {
     }
 }
 
-/// Prototype headless terminal with page-based scrollback, SGR, and plain formatting.
+/// Headless VT terminal with page-based scrollback, SGR, graphemes, hyperlinks,
+/// and plain formatting.
 pub struct Terminal {
     cols: u16,
     rows: u16,
@@ -780,8 +782,9 @@ pub struct Terminal {
     pending_wrap: bool,
     cursor_visible: bool,
     cursor_style: Style,
+    active_hyperlink: Option<HyperlinkEntry>,
     dirty_rows: Vec<u64>,
-    stream: Stream,
+    stream: ActionStream,
 }
 
 impl Terminal {
@@ -808,8 +811,9 @@ impl Terminal {
             pending_wrap: false,
             cursor_visible: true,
             cursor_style: Style::default(),
+            active_hyperlink: None,
             dirty_rows: vec![0; dirty_words],
-            stream: Stream::new(),
+            stream: ActionStream::new(),
         }
     }
 
@@ -1217,6 +1221,37 @@ impl Terminal {
         let cp = ch as u32;
         let width = codepoint_width(cp);
         if width == 0 {
+            // Attach zero-width combining marks to the preceding cell (Ghostty Terminal.print).
+            let left: u16 = if self.pending_wrap { 0 } else { 1 };
+            if self.cursor_x < left {
+                return;
+            }
+            let (pidx, ly) = self.locate_active_row(self.cursor_y);
+            let mut target_x = self.cursor_x - left;
+            if let Some(cell) = self.pages[pidx].cell(target_x, ly)
+                && cell.wide() == CellWide::SpacerTail
+            {
+                if target_x == 0 {
+                    return;
+                }
+                target_x -= 1;
+            }
+            let Some(prev) = self.pages[pidx].cell(target_x, ly) else {
+                return;
+            };
+            if !prev.has_text() {
+                return;
+            }
+            if cp == 0xFE0F || cp == 0xFE0E {
+                let prev_gb = unicode_properties(prev.cp()).grapheme_break();
+                if prev_gb != GraphemeBreak::ExtendedPictographic {
+                    return;
+                }
+            }
+            if self.pages[pidx].append_grapheme(target_x, ly, cp) {
+                self.pages[pidx].row_mut(ly).expect("row").set_dirty(true);
+                self.mark_active_dirty(self.cursor_y);
+            }
             return;
         }
         if width == 2 && self.cols < 2 {
@@ -1235,6 +1270,7 @@ impl Terminal {
             let (pidx, ly) = self.locate_active_row(self.cursor_y);
             let style_id = self.pages[pidx].intern_style(self.cursor_style);
             let x = usize::from(self.cursor_x);
+            self.pages[pidx].clear_cell_extras(self.cursor_x, ly);
             let cells = self.pages[pidx].row_cells_mut(ly);
             let clear_prev = Self::fixup_wide_overwrite(cells, x, CellWide::SpacerHead, blank);
             cells[x] = PackedCell::spacer_head(style_id);
@@ -1251,14 +1287,24 @@ impl Terminal {
 
         let (pidx, ly) = self.locate_active_row(self.cursor_y);
         let style_id = self.pages[pidx].intern_style(self.cursor_style);
+        let link_id = match &self.active_hyperlink {
+            Some(h) => self.pages[pidx].intern_hyperlink(h.id.as_deref(), &h.uri),
+            None => 0,
+        };
         let x = usize::from(self.cursor_x);
-        let cells = self.pages[pidx].row_cells_mut(ly);
         if width == 2 {
+            self.pages[pidx].clear_cell_extras(self.cursor_x, ly);
+            self.pages[pidx].clear_cell_extras(self.cursor_x + 1, ly);
+            let cells = self.pages[pidx].row_cells_mut(ly);
             let clear_prev_0 = Self::fixup_wide_overwrite(cells, x, CellWide::Wide, blank);
             let clear_prev_1 =
                 Self::fixup_wide_overwrite(cells, x + 1, CellWide::SpacerTail, blank);
             cells[x] = PackedCell::codepoint(cp, style_id, CellWide::Wide);
             cells[x + 1] = PackedCell::spacer_tail(style_id);
+            if link_id != 0 {
+                self.pages[pidx].set_cell_hyperlink(self.cursor_x, ly, link_id);
+                self.pages[pidx].set_cell_hyperlink(self.cursor_x + 1, ly, link_id);
+            }
             let row = self.pages[pidx].row_mut(ly).expect("row");
             if style_id != 0 || blank != PackedCell::EMPTY {
                 row.set_styled(true);
@@ -1275,8 +1321,13 @@ impl Terminal {
                 self.cursor_x += 2;
             }
         } else {
+            self.pages[pidx].clear_cell_extras(self.cursor_x, ly);
+            let cells = self.pages[pidx].row_cells_mut(ly);
             let clear_prev = Self::fixup_wide_overwrite(cells, x, CellWide::Narrow, blank);
             cells[x] = PackedCell::codepoint(cp, style_id, CellWide::Narrow);
+            if link_id != 0 {
+                self.pages[pidx].set_cell_hyperlink(self.cursor_x, ly, link_id);
+            }
             let row = self.pages[pidx].row_mut(ly).expect("row");
             if style_id != 0 || blank != PackedCell::EMPTY {
                 row.set_styled(true);
@@ -1302,6 +1353,7 @@ impl Terminal {
         if s >= e {
             return;
         }
+        self.pages[pidx].clear_row_extras(ly, s as u16, e as u16);
         let cells = self.pages[pidx].row_cells_mut(ly);
         if s > 0 && cells[s].wide() == CellWide::SpacerTail && cells[s - 1].wide() == CellWide::Wide
         {
@@ -1314,6 +1366,7 @@ impl Terminal {
             cells[e] = blank;
         }
         cells[s..e].fill(blank);
+        self.pages[pidx].update_row_extra_flags(ly);
         let row = self.pages[pidx].row_mut(ly).expect("row");
         if blank != PackedCell::EMPTY {
             row.set_styled(true);
@@ -1417,77 +1470,58 @@ impl Terminal {
         }
     }
 
-    fn apply_sgr(&mut self, csi: Csi<'_>) {
-        if csi.params.is_empty() {
-            self.cursor_style = Style::default();
-            return;
-        }
-        let params = csi.params;
-        let mut i = 0;
-        while i < params.len() {
-            let p = params[i];
-            match p {
-                0 => self.cursor_style = Style::default(),
-                1 => self.cursor_style.flags |= style_flags::BOLD,
-                2 => self.cursor_style.flags |= style_flags::FAINT,
-                3 => self.cursor_style.flags |= style_flags::ITALIC,
-                4 => {
-                    if csi.is_colon_after(i) && i + 1 < params.len() {
-                        i += 1;
-                        let ul = params[i];
-                        if ul <= 5 {
-                            self.cursor_style.set_underline(ul as u8);
-                        }
-                    } else {
-                        self.cursor_style.set_underline(1);
-                    }
-                }
-                5 | 6 => self.cursor_style.flags |= style_flags::BLINK,
-                7 => self.cursor_style.flags |= style_flags::INVERSE,
-                8 => self.cursor_style.flags |= style_flags::INVISIBLE,
-                9 => self.cursor_style.flags |= style_flags::STRIKETHROUGH,
-                21 => self.cursor_style.set_underline(2),
-                22 => {
+    fn apply_sgr_attributes(&mut self, sgr: SetAttributes<'_>) {
+        let mut parser = sgr.parser();
+        while let Some(attr) = parser.next_attr() {
+            match attr {
+                SgrAttribute::Unset => self.cursor_style = Style::default(),
+                SgrAttribute::Bold => self.cursor_style.flags |= style_flags::BOLD,
+                SgrAttribute::ResetBold => {
                     self.cursor_style.flags &= !(style_flags::BOLD | style_flags::FAINT);
                 }
-                23 => self.cursor_style.flags &= !style_flags::ITALIC,
-                24 => self.cursor_style.set_underline(0),
-                25 => self.cursor_style.flags &= !style_flags::BLINK,
-                27 => self.cursor_style.flags &= !style_flags::INVERSE,
-                28 => self.cursor_style.flags &= !style_flags::INVISIBLE,
-                29 => self.cursor_style.flags &= !style_flags::STRIKETHROUGH,
-                30..=37 => self.cursor_style.fg = StyleColor::Palette((p - 30) as u8),
-                39 => self.cursor_style.fg = StyleColor::None,
-                40..=47 => self.cursor_style.bg = StyleColor::Palette((p - 40) as u8),
-                49 => self.cursor_style.bg = StyleColor::None,
-                53 => self.cursor_style.flags |= style_flags::OVERLINE,
-                55 => self.cursor_style.flags &= !style_flags::OVERLINE,
-                59 => self.cursor_style.underline_color = StyleColor::None,
-                90..=97 => self.cursor_style.fg = StyleColor::Palette((p - 90 + 8) as u8),
-                100..=107 => self.cursor_style.bg = StyleColor::Palette((p - 100 + 8) as u8),
-                38 | 48 | 58 => {
-                    if let Some((color, consumed)) = parse_extended_color(csi, i) {
-                        match p {
-                            38 => self.cursor_style.fg = color,
-                            48 => self.cursor_style.bg = color,
-                            58 => self.cursor_style.underline_color = color,
-                            _ => {}
-                        }
-                        i += consumed;
-                    } else if csi.is_colon_after(i) {
-                        // Skip remaining colon sub-params of a malformed colon sequence.
-                        while csi.is_colon_after(i) && i + 1 < params.len() {
-                            i += 1;
-                        }
-                    }
+                SgrAttribute::Italic => self.cursor_style.flags |= style_flags::ITALIC,
+                SgrAttribute::ResetItalic => self.cursor_style.flags &= !style_flags::ITALIC,
+                SgrAttribute::Faint => self.cursor_style.flags |= style_flags::FAINT,
+                SgrAttribute::Underline(u) => self.cursor_style.set_underline(u as u8),
+                SgrAttribute::UnderlineColor(SgrRgb { r, g, b }) => {
+                    self.cursor_style.underline_color = StyleColor::Rgb(r, g, b);
                 }
-                _ => {
-                    while csi.is_colon_after(i) && i + 1 < params.len() {
-                        i += 1;
-                    }
+                SgrAttribute::UnderlineColor256(idx) => {
+                    self.cursor_style.underline_color = StyleColor::Palette(idx);
                 }
+                SgrAttribute::ResetUnderlineColor => {
+                    self.cursor_style.underline_color = StyleColor::None;
+                }
+                SgrAttribute::Overline => self.cursor_style.flags |= style_flags::OVERLINE,
+                SgrAttribute::ResetOverline => self.cursor_style.flags &= !style_flags::OVERLINE,
+                SgrAttribute::Blink => self.cursor_style.flags |= style_flags::BLINK,
+                SgrAttribute::ResetBlink => self.cursor_style.flags &= !style_flags::BLINK,
+                SgrAttribute::Inverse => self.cursor_style.flags |= style_flags::INVERSE,
+                SgrAttribute::ResetInverse => self.cursor_style.flags &= !style_flags::INVERSE,
+                SgrAttribute::Invisible => self.cursor_style.flags |= style_flags::INVISIBLE,
+                SgrAttribute::ResetInvisible => self.cursor_style.flags &= !style_flags::INVISIBLE,
+                SgrAttribute::Strikethrough => {
+                    self.cursor_style.flags |= style_flags::STRIKETHROUGH;
+                }
+                SgrAttribute::ResetStrikethrough => {
+                    self.cursor_style.flags &= !style_flags::STRIKETHROUGH;
+                }
+                SgrAttribute::DirectColorFg(SgrRgb { r, g, b }) => {
+                    self.cursor_style.fg = StyleColor::Rgb(r, g, b);
+                }
+                SgrAttribute::DirectColorBg(SgrRgb { r, g, b }) => {
+                    self.cursor_style.bg = StyleColor::Rgb(r, g, b);
+                }
+                SgrAttribute::Fg8(idx) => self.cursor_style.fg = StyleColor::Palette(idx),
+                SgrAttribute::Bg8(idx) => self.cursor_style.bg = StyleColor::Palette(idx),
+                SgrAttribute::BrightFg8(idx) => self.cursor_style.fg = StyleColor::Palette(idx),
+                SgrAttribute::BrightBg8(idx) => self.cursor_style.bg = StyleColor::Palette(idx),
+                SgrAttribute::Fg256(idx) => self.cursor_style.fg = StyleColor::Palette(idx),
+                SgrAttribute::Bg256(idx) => self.cursor_style.bg = StyleColor::Palette(idx),
+                SgrAttribute::ResetFg => self.cursor_style.fg = StyleColor::None,
+                SgrAttribute::ResetBg => self.cursor_style.bg = StyleColor::None,
+                SgrAttribute::Unknown { .. } => {}
             }
-            i += 1;
         }
     }
 
@@ -1562,77 +1596,7 @@ impl Terminal {
         }
         out
     }
-}
-
-fn parse_extended_color(csi: Csi<'_>, idx: usize) -> Option<(StyleColor, usize)> {
-    let params = csi.params;
-    if idx + 1 >= params.len() {
-        return None;
-    }
-    let colon_mode = csi.is_colon_after(idx);
-    match params[idx + 1] {
-        // 256-color: 38;5;N or 38:5:N
-        5 => {
-            if idx + 2 >= params.len() {
-                return None;
-            }
-            let n = params[idx + 2];
-            if n > 255 {
-                return None;
-            }
-            Some((StyleColor::Palette(n as u8), 2))
-        }
-        // Truecolor: 38;2;R;G;B or 38:2:CS:R:G:B or 38:2:R:G:B
-        2 => {
-            if colon_mode {
-                // Count how many colon-joined subparams follow `2`.
-                let mut sub = 0usize;
-                while idx + 1 + sub < params.len() && csi.is_colon_after(idx + 1 + sub) {
-                    sub += 1;
-                }
-                if sub >= 4 && idx + 5 < params.len() {
-                    // 38:2:<colorspace>:R:G:B (extra trailing subparams skipped)
-                    let r = params[idx + 3].min(255) as u8;
-                    let g = params[idx + 4].min(255) as u8;
-                    let b = params[idx + 5].min(255) as u8;
-                    return Some((StyleColor::Rgb(r, g, b), 1 + sub));
-                } else if sub == 3 && idx + 4 < params.len() {
-                    // 38:2:R:G:B
-                    let r = params[idx + 2].min(255) as u8;
-                    let g = params[idx + 3].min(255) as u8;
-                    let b = params[idx + 4].min(255) as u8;
-                    return Some((StyleColor::Rgb(r, g, b), 4));
-                }
-                None
-            } else {
-                if idx + 4 >= params.len() {
-                    return None;
-                }
-                let r = params[idx + 2].min(255) as u8;
-                let g = params[idx + 3].min(255) as u8;
-                let b = params[idx + 4].min(255) as u8;
-                Some((StyleColor::Rgb(r, g, b), 4))
-            }
-        }
-        _ => None,
-    }
-}
-
-#[inline]
-fn param_or(params: &[u16], idx: usize, default: u16) -> u16 {
-    match params.get(idx).copied() {
-        Some(0) | None => default,
-        Some(v) => v,
-    }
-}
-
-impl Handler for Terminal {
-    #[inline]
-    fn print(&mut self, ch: char) {
-        self.print_char(ch);
-    }
-
-    fn print_ascii(&mut self, bytes: &[u8]) {
+    fn print_ascii_run(&mut self, bytes: &[u8]) {
         let mut offset = 0;
         let cols = usize::from(self.cols);
 
@@ -1644,11 +1608,17 @@ impl Handler for Terminal {
             let blank = self.blank_cell();
             let (pidx, ly) = self.locate_active_row(self.cursor_y);
             let style_id = self.pages[pidx].intern_style(self.cursor_style);
+            let link_id = match &self.active_hyperlink {
+                Some(h) => self.pages[pidx].intern_hyperlink(h.id.as_deref(), &h.uri),
+                None => 0,
+            };
             let style_bits = (style_id as u64) << 26;
             let start_x = usize::from(self.cursor_x);
             let avail = cols - start_x;
             let run = avail.min(bytes.len() - offset);
+            let end_x = start_x + run;
 
+            self.pages[pidx].clear_row_extras(ly, start_x as u16, end_x as u16);
             let cells = self.pages[pidx].row_cells_mut(ly);
             let mut clear_prev = false;
             if start_x <= 1 {
@@ -1661,7 +1631,6 @@ impl Handler for Terminal {
             if start_x > 0 && cells[start_x].wide() == CellWide::SpacerTail {
                 cells[start_x - 1] = blank;
             }
-            let end_x = start_x + run;
             if end_x < cols
                 && cells[end_x - 1].wide() == CellWide::Wide
                 && cells[end_x].wide() == CellWide::SpacerTail
@@ -1673,6 +1642,12 @@ impl Handler for Terminal {
             let src = &bytes[offset..offset + run];
             for (cell, &b) in dst.iter_mut().zip(src.iter()) {
                 *cell = PackedCell(((b as u64) << 2) | style_bits);
+            }
+
+            if link_id != 0 {
+                for x in start_x..end_x {
+                    self.pages[pidx].set_cell_hyperlink(x as u16, ly, link_id);
+                }
             }
 
             let row = self.pages[pidx].row_mut(ly).expect("row");
@@ -1694,46 +1669,34 @@ impl Handler for Terminal {
             }
         }
     }
+}
 
-    fn execute(&mut self, byte: u8) {
-        match byte {
-            0x08 => {
-                // BS
+impl ActionHandler for Terminal {
+    #[inline]
+    fn handle(&mut self, action: Action<'_>) {
+        match action {
+            Action::Print(ch) => self.print_char(ch),
+            Action::PrintAscii(bytes) => self.print_ascii_run(bytes),
+            Action::Backspace => {
                 self.pending_wrap = false;
                 self.cursor_x = self.cursor_x.saturating_sub(1);
             }
-            0x09 => {
-                // HT (fixed 8-column tabstops in S1/T0; matches Ghostty horizontalTab
-                // which does not clear pending_wrap).
-                let next_tab = ((self.cursor_x / 8) + 1).saturating_mul(8);
-                self.cursor_x = next_tab.min(self.cols - 1);
+            Action::HorizontalTab(n) => {
+                for _ in 0..n {
+                    let next_tab = ((self.cursor_x / 8) + 1).saturating_mul(8);
+                    self.cursor_x = next_tab.min(self.cols - 1);
+                }
             }
-            0x0A..=0x0C => {
-                // LF, VT, FF
-                self.linefeed();
-            }
-            0x0D => {
-                // CR
+            Action::Linefeed | Action::Index => self.linefeed(),
+            Action::CarriageReturn => {
                 self.pending_wrap = false;
                 self.cursor_x = 0;
             }
-            _ => {}
-        }
-    }
-
-    fn esc_dispatch(&mut self, esc: Esc<'_>) {
-        if !esc.intermediates.is_empty() {
-            return;
-        }
-        match esc.final_byte {
-            b'D' => self.linefeed(), // IND
-            b'E' => {
-                // NEL
+            Action::NextLine => {
                 self.cursor_x = 0;
                 self.linefeed();
             }
-            b'M' => {
-                // RI: cursorUp(1) clears pending_wrap; scrollDown(1) preserves it (Ghostty).
+            Action::ReverseIndex => {
                 if self.cursor_y > 0 {
                     self.pending_wrap = false;
                     self.cursor_y -= 1;
@@ -1741,101 +1704,79 @@ impl Handler for Terminal {
                     self.scroll_down(1);
                 }
             }
-            _ => {}
-        }
-    }
-
-    fn csi_dispatch(&mut self, csi: Csi<'_>) {
-        if !csi.intermediates.is_empty() {
-            return;
-        }
-        match csi.final_byte {
-            b'A' => {
-                // CUU
+            Action::CursorUp(n) => {
                 self.pending_wrap = false;
-                let n = param_or(csi.params, 0, 1);
-                self.cursor_y = self.cursor_y.saturating_sub(n);
+                self.cursor_y = self.cursor_y.saturating_sub(n.max(1));
             }
-            b'B' => {
-                // CUD
+            Action::CursorDown(n) => {
                 self.pending_wrap = false;
-                let n = param_or(csi.params, 0, 1);
-                self.cursor_y = self.cursor_y.saturating_add(n).min(self.rows - 1);
+                self.cursor_y = self.cursor_y.saturating_add(n.max(1)).min(self.rows - 1);
             }
-            b'C' => {
-                // CUF
+            Action::CursorRight(n) => {
                 self.pending_wrap = false;
-                let n = param_or(csi.params, 0, 1);
-                self.cursor_x = self.cursor_x.saturating_add(n).min(self.cols - 1);
+                self.cursor_x = self.cursor_x.saturating_add(n.max(1)).min(self.cols - 1);
             }
-            b'D' => {
-                // CUB
+            Action::CursorLeft(n) => {
                 self.pending_wrap = false;
-                let n = param_or(csi.params, 0, 1);
-                self.cursor_x = self.cursor_x.saturating_sub(n);
+                self.cursor_x = self.cursor_x.saturating_sub(n.max(1));
             }
-            b'E' => {
-                // CNL
+            Action::CursorCol(col) => {
                 self.pending_wrap = false;
-                let n = param_or(csi.params, 0, 1);
-                self.cursor_x = 0;
-                self.cursor_y = self.cursor_y.saturating_add(n).min(self.rows - 1);
+                self.cursor_x = col.max(1).saturating_sub(1).min(self.cols - 1);
             }
-            b'F' => {
-                // CPL
+            Action::CursorRow(row) => {
                 self.pending_wrap = false;
-                let n = param_or(csi.params, 0, 1);
-                self.cursor_x = 0;
-                self.cursor_y = self.cursor_y.saturating_sub(n);
+                self.cursor_y = row.max(1).saturating_sub(1).min(self.rows - 1);
             }
-            b'G' | b'`' => {
-                // CHA / HPA
+            Action::CursorColRelative(n) => {
                 self.pending_wrap = false;
-                let col = param_or(csi.params, 0, 1).saturating_sub(1);
-                self.cursor_x = col.min(self.cols - 1);
+                self.cursor_x = self.cursor_x.saturating_add(n.max(1)).min(self.cols - 1);
             }
-            b'd' => {
-                // VPA
+            Action::CursorRowRelative(n) => {
                 self.pending_wrap = false;
-                let row = param_or(csi.params, 0, 1).saturating_sub(1);
-                self.cursor_y = row.min(self.rows - 1);
+                self.cursor_y = self.cursor_y.saturating_add(n.max(1)).min(self.rows - 1);
             }
-            b'H' | b'f' => {
-                // CUP / HVP
+            Action::CursorPos { row, col } => {
                 self.pending_wrap = false;
-                let row = param_or(csi.params, 0, 1).saturating_sub(1);
-                let col = param_or(csi.params, 1, 1).saturating_sub(1);
-                self.cursor_y = row.min(self.rows - 1);
-                self.cursor_x = col.min(self.cols - 1);
+                self.cursor_y = row.max(1).saturating_sub(1).min(self.rows - 1);
+                self.cursor_x = col.max(1).saturating_sub(1).min(self.cols - 1);
             }
-            b'J' => {
-                let mode = csi.params.first().copied().unwrap_or(0);
-                self.erase_display(mode);
-            }
-            b'K' => {
-                let mode = csi.params.first().copied().unwrap_or(0);
-                self.erase_line(mode);
-            }
-            b'X' => {
-                // ECH
+            Action::EraseDisplayBelow { .. } => self.erase_display(0),
+            Action::EraseDisplayAbove { .. } => self.erase_display(1),
+            Action::EraseDisplayComplete { .. } => self.erase_display(2),
+            Action::EraseDisplayScrollback { .. } => self.erase_display(3),
+            Action::EraseLineRight { .. } => self.erase_line(0),
+            Action::EraseLineLeft { .. } => self.erase_line(1),
+            Action::EraseLineComplete { .. } => self.erase_line(2),
+            Action::EraseChars(n) => {
                 self.pending_wrap = false;
-                let n = param_or(csi.params, 0, 1);
-                let end = self.cursor_x.saturating_add(n).min(self.cols);
+                let count = n.clamp(1, usize::from(self.cols)) as u16;
+                let end = self.cursor_x.saturating_add(count).min(self.cols);
                 self.erase_row_range(self.cursor_y, self.cursor_x, end, false);
             }
-            b'S' => {
-                // SU
-                let n = param_or(csi.params, 0, 1);
-                for _ in 0..n {
+            Action::ScrollUp(n) => {
+                for _ in 0..n.max(1) {
                     self.scroll_up_one();
                 }
             }
-            b'T' => {
-                // SD
-                let n = param_or(csi.params, 0, 1);
-                self.scroll_down(n);
+            Action::ScrollDown(n) => {
+                let count = n.clamp(1, usize::from(self.rows)) as u16;
+                self.scroll_down(count);
             }
-            b'm' => self.apply_sgr(csi),
+            Action::SetAttributes(sgr) => self.apply_sgr_attributes(sgr),
+            Action::StartHyperlink { id, uri } => {
+                if uri.is_empty() || uri.len() > MAX_HYPERLINK_URI_LEN {
+                    self.active_hyperlink = None;
+                } else {
+                    self.active_hyperlink = Some(HyperlinkEntry {
+                        id: id.filter(|b| !b.is_empty()).map(|b| b.into()),
+                        uri: uri.into(),
+                    });
+                }
+            }
+            Action::EndHyperlink => {
+                self.active_hyperlink = None;
+            }
             _ => {}
         }
     }
