@@ -516,6 +516,36 @@ impl Page {
         self.next_cell_row < self.rows_cap
     }
 
+    /// Allocated virtual byte footprint of this page's cell, row, and style buffers.
+    #[inline]
+    pub fn virtual_bytes(&self) -> u64 {
+        let cells = self.cells.capacity().saturating_mul(8);
+        let rows = self.rows.capacity().saturating_mul(8);
+        let styles = self
+            .styles
+            .styles
+            .len()
+            .saturating_mul(core::mem::size_of::<Style>());
+        (cells + rows + styles) as u64
+    }
+
+    /// Estimated resident byte footprint of live rows in this page (`<= virtual_bytes()`).
+    #[inline]
+    pub fn resident_bytes(&self) -> u64 {
+        let cells = self
+            .rows
+            .len()
+            .saturating_mul(usize::from(self.cols))
+            .saturating_mul(8);
+        let rows = self.rows.len().saturating_mul(8);
+        let styles = self
+            .styles
+            .styles
+            .len()
+            .saturating_mul(core::mem::size_of::<Style>());
+        ((cells + rows + styles) as u64).min(self.virtual_bytes())
+    }
+
     /// Push a blank row onto the page, returning its page-local row index.
     #[inline]
     pub fn push_blank_row(&mut self) -> u16 {
@@ -976,6 +1006,15 @@ pub trait Effects {
 
     /// Notify embedder of XTWINOPS window resize request (`CSI 8 ; rows ; cols t`).
     fn resize_window(&mut self, _req: ResizeWindow) {}
+
+    /// Terminal window title changed via OSC 0 / OSC 2.
+    fn title_changed(&mut self, _title: &str) {}
+
+    /// Terminal working directory changed via OSC 7.
+    fn pwd_changed(&mut self, _pwd: &str) {}
+
+    /// Full terminal reset (`RIS`, `ESC c`) occurred.
+    fn reset(&mut self) {}
 
     /// True if a clipboard-read effect is installed (controls DECRQM for DEC mode 5522).
     fn has_clipboard_read(&self) -> bool {
@@ -1532,6 +1571,105 @@ enum ViewportState {
     Row(usize),
 }
 
+/// W3C / xterm mouse pointer shape (matching `GhosttyMouseShape` & Ghostty `mouse.Shape`).
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MouseShape {
+    Default = 0,
+    ContextMenu = 1,
+    Help = 2,
+    Pointer = 3,
+    Progress = 4,
+    Wait = 5,
+    Cell = 6,
+    Crosshair = 7,
+    #[default]
+    Text = 8,
+    VerticalText = 9,
+    Alias = 10,
+    Copy = 11,
+    Move = 12,
+    NoDrop = 13,
+    NotAllowed = 14,
+    Grab = 15,
+    Grabbing = 16,
+    AllScroll = 17,
+    ColResize = 18,
+    RowResize = 19,
+    NResize = 20,
+    EResize = 21,
+    SResize = 22,
+    WResize = 23,
+    NeResize = 24,
+    NwResize = 25,
+    SeResize = 26,
+    SwResize = 27,
+    EwResize = 28,
+    NsResize = 29,
+    NeswResize = 30,
+    NwseResize = 31,
+    ZoomIn = 32,
+    ZoomOut = 33,
+}
+
+impl MouseShape {
+    /// Parse an OSC 22 mouse cursor shape name (matching Ghostty `mouse.Shape.fromString`).
+    pub fn from_bytes(v: &[u8]) -> Option<Self> {
+        match v {
+            b"default" | b"left_ptr" => Some(Self::Default),
+            b"context-menu" => Some(Self::ContextMenu),
+            b"help" | b"question_arrow" => Some(Self::Help),
+            b"pointer" | b"hand" => Some(Self::Pointer),
+            b"progress" | b"left_ptr_watch" => Some(Self::Progress),
+            b"wait" | b"watch" => Some(Self::Wait),
+            b"cell" => Some(Self::Cell),
+            b"crosshair" | b"cross" => Some(Self::Crosshair),
+            b"text" | b"xterm" => Some(Self::Text),
+            b"vertical-text" => Some(Self::VerticalText),
+            b"alias" | b"dnd-link" => Some(Self::Alias),
+            b"copy" | b"dnd-copy" => Some(Self::Copy),
+            b"move" | b"dnd-move" => Some(Self::Move),
+            b"no-drop" | b"dnd-no-drop" => Some(Self::NoDrop),
+            b"not-allowed" | b"crossed_circle" => Some(Self::NotAllowed),
+            b"grab" | b"hand1" => Some(Self::Grab),
+            b"grabbing" => Some(Self::Grabbing),
+            b"all-scroll" | b"fleur" => Some(Self::AllScroll),
+            b"col-resize" => Some(Self::ColResize),
+            b"row-resize" => Some(Self::RowResize),
+            b"n-resize" | b"top_side" => Some(Self::NResize),
+            b"e-resize" | b"right_side" => Some(Self::EResize),
+            b"s-resize" | b"bottom_side" => Some(Self::SResize),
+            b"w-resize" | b"left_side" => Some(Self::WResize),
+            b"ne-resize" | b"top_right_corner" => Some(Self::NeResize),
+            b"nw-resize" | b"top_left_corner" => Some(Self::NwResize),
+            b"se-resize" | b"bottom_right_corner" => Some(Self::SeResize),
+            b"sw-resize" | b"bottom_left_corner" => Some(Self::SwResize),
+            b"ew-resize" => Some(Self::EwResize),
+            b"ns-resize" => Some(Self::NsResize),
+            b"nesw-resize" => Some(Self::NeswResize),
+            b"nwse-resize" => Some(Self::NwseResize),
+            b"zoom-in" => Some(Self::ZoomIn),
+            b"zoom-out" => Some(Self::ZoomOut),
+            _ => None,
+        }
+    }
+}
+
+/// Memory usage statistics for a single screen buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ScreenMemoryUsage {
+    pub pages: u64,
+    pub virtual_bytes: u64,
+    pub resident_bytes: u64,
+}
+
+/// Memory usage statistics across primary and optional alternate screen buffers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TerminalMemoryUsage {
+    pub primary: ScreenMemoryUsage,
+    pub alternate: Option<ScreenMemoryUsage>,
+}
+
 /// Dynamic terminal colors (fg, bg, cursor, and 256-entry palette with defaults & OSC overrides).
 #[derive(Debug, Clone, Default)]
 pub struct TerminalColors {
@@ -1723,6 +1861,9 @@ pub struct Terminal {
     pending_wrap: bool,
     cursor_style: Style,
     cursor_shape: CursorStyle,
+    default_cursor_shape: CursorStyle,
+    default_cursor_blink: bool,
+    cursor_shape_explicit: bool,
     cursor_protected: bool,
     cursor_semantic_content: u8,
     cursor_semantic_clear_eol: bool,
@@ -1736,6 +1877,11 @@ pub struct Terminal {
     kitty_keyboard: KittyKeyboardStack,
     mouse_event: MouseEventMode,
     mouse_format: MouseFormat,
+    mouse_shape: MouseShape,
+    mouse_shift_capture: Option<bool>,
+    title: String,
+    pwd: String,
+    title_report_enabled: bool,
     modify_other_keys_2: bool,
     previous_char: Option<char>,
     active_hyperlink: Option<HyperlinkEntry>,
@@ -1781,6 +1927,9 @@ impl Terminal {
             pending_wrap: false,
             cursor_style: Style::default(),
             cursor_shape: CursorStyle::Default,
+            default_cursor_shape: CursorStyle::Default,
+            default_cursor_blink: false,
+            cursor_shape_explicit: false,
             cursor_protected: false,
             cursor_semantic_content: CELL_SEMANTIC_OUTPUT,
             cursor_semantic_clear_eol: false,
@@ -1794,6 +1943,11 @@ impl Terminal {
             kitty_keyboard: KittyKeyboardStack::new(),
             mouse_event: MouseEventMode::None,
             mouse_format: MouseFormat::X10,
+            mouse_shape: MouseShape::Text,
+            mouse_shift_capture: None,
+            title: String::new(),
+            pwd: String::new(),
+            title_report_enabled: false,
             modify_other_keys_2: false,
             previous_char: None,
             active_hyperlink: None,
@@ -1894,9 +2048,22 @@ impl Terminal {
         };
 
         let row_bytes = cols.saturating_mul(8).saturating_add(8).max(1);
+        let page_rows_cap = usize::from(PAGE_ROWS.max(self.rows));
+        let min_two_page_bytes = page_rows_cap.saturating_mul(row_bytes).saturating_mul(2);
         let mut allowed_sb = usize::MAX;
         if let Some(b) = max_bytes {
-            allowed_sb = allowed_sb.min(b / row_bytes);
+            if b == 0 {
+                allowed_sb = 0;
+            } else {
+                // Match Ghostty `PageList.Limits.minMaxSize`: any non-zero byte limit allows at
+                // least two pages (active + 1 scrollback page) so history spans multiple pages.
+                let effective_b = if max_lines.is_none() {
+                    b.max(min_two_page_bytes)
+                } else {
+                    b
+                };
+                allowed_sb = allowed_sb.min(effective_b / row_bytes);
+            }
         }
         if let Some(l) = max_lines {
             allowed_sb = allowed_sb.min(l);
@@ -2064,6 +2231,107 @@ impl Terminal {
     #[inline]
     pub fn cursor_shape(&self) -> CursorStyle {
         self.cursor_shape
+    }
+
+    #[inline]
+    pub fn default_cursor_shape(&self) -> CursorStyle {
+        self.default_cursor_shape
+    }
+
+    #[inline]
+    pub fn default_cursor_blink(&self) -> bool {
+        self.default_cursor_blink
+    }
+
+    pub fn set_default_cursor_shape(&mut self, shape: CursorStyle) {
+        self.default_cursor_shape = shape;
+        if !self.cursor_shape_explicit {
+            self.cursor_shape = shape;
+        }
+    }
+
+    pub fn set_default_cursor_blink(&mut self, blink: bool) {
+        self.default_cursor_blink = blink;
+        self.modes.set_default(Mode::CursorBlinking, blink);
+        if !self.cursor_shape_explicit {
+            self.modes.set(Mode::CursorBlinking, blink);
+        }
+    }
+
+    #[inline]
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    pub fn set_title(&mut self, title: &str) {
+        self.title.clear();
+        self.title.push_str(title);
+    }
+
+    #[inline]
+    pub fn pwd(&self) -> &str {
+        &self.pwd
+    }
+
+    pub fn set_pwd(&mut self, pwd: &str) {
+        self.pwd.clear();
+        self.pwd.push_str(pwd);
+    }
+
+    #[inline]
+    pub fn title_report_enabled(&self) -> bool {
+        self.title_report_enabled
+    }
+
+    #[inline]
+    pub fn set_title_report_enabled(&mut self, enabled: bool) {
+        self.title_report_enabled = enabled;
+    }
+
+    #[inline]
+    pub fn mouse_shape(&self) -> MouseShape {
+        self.mouse_shape
+    }
+
+    #[inline]
+    pub fn mouse_shift_capture(&self) -> Option<bool> {
+        self.mouse_shift_capture
+    }
+
+    fn pages_memory_usage(pages: &VecDeque<Box<Page>>) -> ScreenMemoryUsage {
+        let mut virtual_bytes = 0u64;
+        let mut resident_bytes = 0u64;
+        for p in pages {
+            virtual_bytes = virtual_bytes.saturating_add(p.virtual_bytes());
+            resident_bytes = resident_bytes.saturating_add(p.resident_bytes());
+        }
+        ScreenMemoryUsage {
+            pages: pages.len() as u64,
+            virtual_bytes,
+            resident_bytes,
+        }
+    }
+
+    /// Gather per-screen memory usage (primary and optional alternate screen).
+    pub fn memory_usage(&self) -> TerminalMemoryUsage {
+        match self.active_screen {
+            ScreenId::Primary => TerminalMemoryUsage {
+                primary: Self::pages_memory_usage(&self.pages),
+                alternate: self
+                    .inactive_screen
+                    .as_deref()
+                    .map(|other| Self::pages_memory_usage(&other.pages)),
+            },
+            ScreenId::Alternate => TerminalMemoryUsage {
+                primary: self
+                    .inactive_screen
+                    .as_deref()
+                    .map_or_else(ScreenMemoryUsage::default, |other| {
+                        Self::pages_memory_usage(&other.pages)
+                    }),
+                alternate: Some(Self::pages_memory_usage(&self.pages)),
+            },
+        }
     }
 
     #[inline]
@@ -2501,7 +2769,8 @@ impl Terminal {
         self.cursor_y = 0;
         self.pending_wrap = false;
         self.cursor_style = Style::default();
-        self.cursor_shape = CursorStyle::Default;
+        self.cursor_shape = self.default_cursor_shape;
+        self.cursor_shape_explicit = false;
         self.cursor_protected = false;
         self.cursor_semantic_content = CELL_SEMANTIC_OUTPUT;
         self.cursor_semantic_clear_eol = false;
@@ -2515,6 +2784,8 @@ impl Terminal {
         self.kitty_keyboard = KittyKeyboardStack::new();
         self.mouse_event = MouseEventMode::None;
         self.mouse_format = MouseFormat::X10;
+        self.mouse_shape = MouseShape::Text;
+        self.mouse_shift_capture = None;
         self.modify_other_keys_2 = false;
         self.previous_char = None;
         self.active_hyperlink = None;
@@ -2548,7 +2819,8 @@ impl Terminal {
         }
         self.scrolling_region = ScrollingRegion::full(self.cols, self.rows);
         self.cursor_style = Style::default();
-        self.cursor_shape = CursorStyle::Default;
+        self.cursor_shape = self.default_cursor_shape;
+        self.cursor_shape_explicit = false;
         self.cursor_protected = false;
         self.protected_mode = ProtectedMode::Off;
         self.charset = CharsetState::new();
@@ -5064,15 +5336,33 @@ impl Terminal {
                 if was_sync {
                     effects.render_hold(false);
                 }
+                effects.reset();
+            }
+            Action::WindowTitle(title) => {
+                self.set_title(title);
+                effects.title_changed(title);
+            }
+            Action::ReportPwd(bytes) => {
+                if let Ok(s) = core::str::from_utf8(bytes) {
+                    self.set_pwd(s);
+                    effects.pwd_changed(s);
+                }
             }
             Action::ResizeWindow(req) => effects.resize_window(req),
             Action::SizeReport(style) => {
+                if style == ActionSizeReportStyle::Csi21T {
+                    if self.title_report_enabled && effects.has_write_pty() {
+                        let reply = format!("\x1b]l{}\x1b\\", self.title);
+                        effects.write_pty(reply.as_bytes());
+                    }
+                    return;
+                }
                 let report_style = match style {
                     ActionSizeReportStyle::Csi14T => SizeReportStyle::Csi14T,
                     ActionSizeReportStyle::Csi16T => SizeReportStyle::Csi16T,
                     ActionSizeReportStyle::Csi18T => SizeReportStyle::Csi18T,
                     ActionSizeReportStyle::Csi19T => SizeReportStyle::Csi19T,
-                    ActionSizeReportStyle::Csi21T => return,
+                    ActionSizeReportStyle::Csi21T => unreachable!(),
                 };
                 if let Some(sz) = effects.size() {
                     let reply = size_report::encode_string(report_style, sz);
@@ -5209,6 +5499,8 @@ impl ActionHandler for EffectDispatch<'_> {
             | Action::ResetMode(_)
             | Action::RestoreMode(_)
             | Action::FullReset
+            | Action::WindowTitle(_)
+            | Action::ReportPwd(_)
             | Action::SizeReport(_)
             | Action::ResizeWindow(_)
             | Action::RequestMode(_)
@@ -5313,7 +5605,29 @@ impl ActionHandler for Terminal {
             Action::CursorColRelative(n) => self.cursor_right(n),
             Action::CursorRowRelative(n) => self.cursor_down(n),
             Action::CursorPos { row, col } => self.set_cursor_pos(row, col),
-            Action::CursorStyle(style) => self.cursor_shape = style,
+            Action::CursorStyle(style) => {
+                self.cursor_shape = style;
+                match style {
+                    CursorStyle::Default => {
+                        self.cursor_shape = self.default_cursor_shape;
+                        self.cursor_shape_explicit = false;
+                        self.modes
+                            .set(Mode::CursorBlinking, self.default_cursor_blink);
+                    }
+                    CursorStyle::BlinkingBlock
+                    | CursorStyle::BlinkingUnderline
+                    | CursorStyle::BlinkingBar => {
+                        self.cursor_shape_explicit = true;
+                        self.modes.set(Mode::CursorBlinking, true);
+                    }
+                    CursorStyle::SteadyBlock
+                    | CursorStyle::SteadyUnderline
+                    | CursorStyle::SteadyBar => {
+                        self.cursor_shape_explicit = true;
+                        self.modes.set(Mode::CursorBlinking, false);
+                    }
+                }
+            }
             Action::EraseDisplayBelow { protected } => self.erase_display(0, protected),
             Action::EraseDisplayAbove { protected } => self.erase_display(1, protected),
             Action::EraseDisplayComplete { protected } => self.erase_display(2, protected),
@@ -5390,6 +5704,23 @@ impl ActionHandler for Terminal {
             }
             Action::EndHyperlink => {
                 self.active_hyperlink = None;
+            }
+            Action::WindowTitle(title) => self.set_title(title),
+            Action::ReportPwd(bytes) => {
+                if let Ok(s) = core::str::from_utf8(bytes) {
+                    self.set_pwd(s);
+                }
+            }
+            Action::MouseShape(name) => {
+                if let Some(shape) = MouseShape::from_bytes(name) {
+                    self.mouse_shape = shape;
+                }
+            }
+            Action::MouseShapeReset => {
+                self.mouse_shape = MouseShape::Text;
+            }
+            Action::MouseShiftCapture(v) => {
+                self.mouse_shift_capture = Some(v);
             }
             Action::SemanticPrompt(payload) => self.semantic_prompt(payload),
             Action::ColorOperation {

@@ -8,7 +8,7 @@ use core::ffi::c_void;
 use core::mem::size_of;
 use core::ptr;
 
-use nd7term::action::{Mode, ResizeWindow};
+use nd7term::action::{CursorStyle, Mode, ResizeWindow};
 use nd7term::color::{DEFAULT_PALETTE, Palette};
 use nd7term::grid::{
     ColorScheme, Config, DEFAULT_MAX_SCROLLBACK_BYTES, DeviceAttributes, Effects, Page, ScreenId,
@@ -36,6 +36,9 @@ pub(crate) struct CCallbacks {
     size: Option<GhosttyTerminalSizeFn>,
     render_hold: Option<GhosttyTerminalRenderHoldFn>,
     resize_window: Option<GhosttyTerminalResizeWindowFn>,
+    title_changed: Option<GhosttyTerminalTitleChangedFn>,
+    pwd_changed: Option<GhosttyTerminalPwdChangedFn>,
+    reset: Option<GhosttyTerminalResetFn>,
     clipboard_read: Option<GhosttyTerminalClipboardReadFn>,
 }
 
@@ -52,6 +55,9 @@ impl Default for CCallbacks {
             size: None,
             render_hold: None,
             resize_window: None,
+            title_changed: None,
+            pwd_changed: None,
+            reset: None,
             clipboard_read: None,
         }
     }
@@ -69,6 +75,9 @@ impl CCallbacks {
             || self.size.is_some()
             || self.render_hold.is_some()
             || self.resize_window.is_some()
+            || self.title_changed.is_some()
+            || self.pwd_changed.is_some()
+            || self.reset.is_some()
             || self.clipboard_read.is_some()
     }
 }
@@ -206,6 +215,27 @@ impl Effects for CAbiEffects {
             };
             // SAFETY: Invoking caller-registered C callback with borrowed `c_req`.
             unsafe { cb(self.terminal, self.cbs.userdata, &c_req) };
+        }
+    }
+
+    fn title_changed(&mut self, _title: &str) {
+        if let Some(cb) = self.cbs.title_changed {
+            // SAFETY: Invoking caller-registered C callback.
+            unsafe { cb(self.terminal, self.cbs.userdata) };
+        }
+    }
+
+    fn pwd_changed(&mut self, _pwd: &str) {
+        if let Some(cb) = self.cbs.pwd_changed {
+            // SAFETY: Invoking caller-registered C callback.
+            unsafe { cb(self.terminal, self.cbs.userdata) };
+        }
+    }
+
+    fn reset(&mut self) {
+        if let Some(cb) = self.cbs.reset {
+            // SAFETY: Invoking caller-registered C callback.
+            unsafe { cb(self.terminal, self.cbs.userdata) };
         }
     }
 
@@ -575,15 +605,64 @@ pub unsafe extern "C" fn ghostty_terminal_get(
                 }
             }
             GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS => return GHOSTTY_UNSUPPORTED,
+            GHOSTTY_TERMINAL_DATA_TITLE => {
+                let s = term.title();
+                *out.cast::<GhosttyString>() = GhosttyString {
+                    ptr: if s.is_empty() {
+                        ptr::null()
+                    } else {
+                        s.as_ptr()
+                    },
+                    len: s.len(),
+                };
+            }
+            GHOSTTY_TERMINAL_DATA_PWD => {
+                let s = term.pwd();
+                *out.cast::<GhosttyString>() = GhosttyString {
+                    ptr: if s.is_empty() {
+                        ptr::null()
+                    } else {
+                        s.as_ptr()
+                    },
+                    len: s.len(),
+                };
+            }
+            GHOSTTY_TERMINAL_DATA_MOUSE_SHAPE => {
+                *out.cast::<GhosttyMouseShape>() = GhosttyMouseShape(term.mouse_shape() as i32);
+            }
+            GHOSTTY_TERMINAL_DATA_MOUSE_SHIFT_CAPTURE => {
+                let Some(v) = term.mouse_shift_capture() else {
+                    return GHOSTTY_NO_VALUE;
+                };
+                *out.cast::<bool>() = v;
+            }
             GHOSTTY_TERMINAL_DATA_MEMORY_USAGE => {
                 let usage = out.cast::<GhosttyTerminalMemoryUsage>();
                 let sz = (*usage).size;
-                if sz < core::mem::size_of::<GhosttyTerminalMemoryUsage>() {
+                if sz < size_of::<GhosttyTerminalMemoryUsage>() {
                     return GHOSTTY_INVALID_VALUE;
                 }
-                ptr::write_bytes(out.cast::<u8>(), 0, sz);
-                (*usage).size = sz;
-                (*usage).compression_supported = false;
+                let mem = term.memory_usage();
+                let (alt_pages, alt_virt, alt_res) = match mem.alternate {
+                    Some(a) => (a.pages, a.virtual_bytes, a.resident_bytes),
+                    None => (0, 0, 0),
+                };
+                *usage = GhosttyTerminalMemoryUsage {
+                    size: sz,
+                    compression_supported: false,
+                    primary_pages: mem.primary.pages,
+                    primary_virtual_bytes: mem.primary.virtual_bytes,
+                    primary_resident_bytes: mem.primary.resident_bytes,
+                    primary_compressed_pages: 0,
+                    primary_compressed_bytes: 0,
+                    primary_image_bytes: 0,
+                    alternate_pages: alt_pages,
+                    alternate_virtual_bytes: alt_virt,
+                    alternate_resident_bytes: alt_res,
+                    alternate_compressed_pages: 0,
+                    alternate_compressed_bytes: 0,
+                    alternate_image_bytes: 0,
+                };
             }
             _ => return GHOSTTY_UNSUPPORTED,
         }
@@ -1453,6 +1532,115 @@ pub unsafe extern "C" fn ghostty_terminal_set(
                 };
                 Some(cb)
             };
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_TERMINAL_OPT_TITLE_CHANGED => {
+            handle.cbs.title_changed = if value.is_null() {
+                None
+            } else {
+                // SAFETY: Caller passes a `GhosttyTerminalTitleChangedFn` function pointer.
+                let cb = unsafe {
+                    core::mem::transmute::<*const c_void, GhosttyTerminalTitleChangedFn>(value)
+                };
+                Some(cb)
+            };
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_TERMINAL_OPT_PWD_CHANGED => {
+            handle.cbs.pwd_changed = if value.is_null() {
+                None
+            } else {
+                // SAFETY: Caller passes a `GhosttyTerminalPwdChangedFn` function pointer.
+                let cb = unsafe {
+                    core::mem::transmute::<*const c_void, GhosttyTerminalPwdChangedFn>(value)
+                };
+                Some(cb)
+            };
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_TERMINAL_OPT_RESET => {
+            handle.cbs.reset = if value.is_null() {
+                None
+            } else {
+                // SAFETY: Caller passes a `GhosttyTerminalResetFn` function pointer.
+                let cb =
+                    unsafe { core::mem::transmute::<*const c_void, GhosttyTerminalResetFn>(value) };
+                Some(cb)
+            };
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_TERMINAL_OPT_TITLE => {
+            if value.is_null() {
+                handle.term.set_title("");
+            } else {
+                // SAFETY: `TITLE` takes `*const GhosttyString`.
+                let s = unsafe { *value.cast::<GhosttyString>() };
+                if s.len == 0 {
+                    handle.term.set_title("");
+                } else if s.ptr.is_null() {
+                    return GHOSTTY_INVALID_VALUE;
+                } else {
+                    // SAFETY: Caller guarantees `s.ptr` is readable for `s.len` bytes.
+                    let slice = unsafe { core::slice::from_raw_parts(s.ptr, s.len) };
+                    let text = String::from_utf8_lossy(slice);
+                    handle.term.set_title(&text);
+                }
+            }
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_TERMINAL_OPT_PWD => {
+            if value.is_null() {
+                handle.term.set_pwd("");
+            } else {
+                // SAFETY: `PWD` takes `*const GhosttyString`.
+                let s = unsafe { *value.cast::<GhosttyString>() };
+                if s.len == 0 {
+                    handle.term.set_pwd("");
+                } else if s.ptr.is_null() {
+                    return GHOSTTY_INVALID_VALUE;
+                } else {
+                    // SAFETY: Caller guarantees `s.ptr` is readable for `s.len` bytes.
+                    let slice = unsafe { core::slice::from_raw_parts(s.ptr, s.len) };
+                    let text = String::from_utf8_lossy(slice);
+                    handle.term.set_pwd(&text);
+                }
+            }
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_TERMINAL_OPT_TITLE_REPORT => {
+            let enabled = if value.is_null() {
+                false
+            } else {
+                // SAFETY: `TITLE_REPORT` takes `*const bool`.
+                unsafe { *value.cast::<bool>() }
+            };
+            handle.term.set_title_report_enabled(enabled);
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_STYLE => {
+            let shape = if value.is_null() {
+                CursorStyle::Default
+            } else {
+                // SAFETY: `DEFAULT_CURSOR_STYLE` takes `*const GhosttyCursorStyle`.
+                match unsafe { *value.cast::<GhosttyCursorStyle>() } {
+                    GHOSTTY_CURSOR_STYLE_BAR => CursorStyle::SteadyBar,
+                    GHOSTTY_CURSOR_STYLE_BLOCK => CursorStyle::SteadyBlock,
+                    GHOSTTY_CURSOR_STYLE_UNDERLINE => CursorStyle::SteadyUnderline,
+                    GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW => CursorStyle::SteadyBlock,
+                    _ => return GHOSTTY_INVALID_VALUE,
+                }
+            };
+            handle.term.set_default_cursor_shape(shape);
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_BLINK => {
+            let blink = if value.is_null() {
+                false
+            } else {
+                // SAFETY: `DEFAULT_CURSOR_BLINK` takes `*const bool`.
+                unsafe { *value.cast::<bool>() }
+            };
+            handle.term.set_default_cursor_blink(blink);
             GHOSTTY_SUCCESS
         }
         GHOSTTY_TERMINAL_OPT_MODE => {
