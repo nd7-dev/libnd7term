@@ -11,7 +11,7 @@ use core::ptr;
 use nd7term::action::{Mode, ResizeWindow};
 use nd7term::grid::{
     ColorScheme, Config, DEFAULT_MAX_SCROLLBACK_BYTES, DeviceAttributes, Effects, Page, ScreenId,
-    ScrollViewport, Style, StyleColor, Terminal,
+    ScrollViewport, Style, StyleColor, Terminal, TrackedPin,
 };
 use nd7term::modes::{ModeTag, default_configurable};
 use nd7term::size_report::{self, Size as SizeReportSize, Style as SizeReportStyle};
@@ -211,10 +211,17 @@ impl Effects for CAbiEffects {
     }
 }
 
+/// Internal handle backing `GhosttyTrackedGridRef`.
+pub(crate) struct TrackedGridRefHandle {
+    terminal: GhosttyTerminal,
+    pin: TrackedPin,
+}
+
 /// Internal handle backing `GhosttyTerminal`.
 pub(crate) struct TerminalHandle {
     pub(crate) term: Terminal,
     pub(crate) cbs: CCallbacks,
+    pub(crate) tracked_refs: Vec<*mut TrackedGridRefHandle>,
 }
 
 pub(crate) fn style_to_c(s: Style) -> GhosttyStyle {
@@ -267,6 +274,7 @@ pub unsafe extern "C" fn ghostty_terminal_new(
     let boxed = Box::new(TerminalHandle {
         term: Terminal::new(Config::new(cols, rows)),
         cbs: CCallbacks::default(),
+        tracked_refs: Vec::new(),
     });
     let raw = Box::into_raw(boxed).cast::<GhosttyTerminalImpl>();
     // SAFETY: Caller guarantees `terminal` is writable when non-null.
@@ -284,7 +292,14 @@ pub unsafe extern "C" fn ghostty_terminal_free(terminal: GhosttyTerminal) {
         return;
     }
     // SAFETY: `terminal` was allocated by `Box::into_raw` in `ghostty_terminal_new`.
-    let _ = unsafe { Box::from_raw(terminal.cast::<TerminalHandle>()) };
+    let mut handle = unsafe { Box::from_raw(terminal.cast::<TerminalHandle>()) };
+    for tref in handle.tracked_refs.drain(..) {
+        if !tref.is_null() {
+            // SAFETY: Every pointer in `tracked_refs` is a live `TrackedGridRefHandle`
+            // unregistered on `ghostty_tracked_grid_ref_free`.
+            unsafe { (*tref).terminal = ptr::null_mut() };
+        }
+    }
 }
 
 /// Feed raw VT bytes into the terminal.
@@ -722,6 +737,245 @@ pub unsafe extern "C" fn ghostty_terminal_point_from_grid_ref(
             *out = GhosttyPointCoordinate { x: gref.x, y };
         }
     }
+    GHOSTTY_SUCCESS
+}
+
+fn resolve_point_to_screen_y(term: &Terminal, point: GhosttyPoint) -> Option<(usize, u16)> {
+    // SAFETY: All `GhosttyPointTag` variants store `coordinate` in `point.value`.
+    let coord = unsafe { point.value.coordinate };
+    if coord.x >= term.cols() {
+        return None;
+    }
+    let screen_y = match point.tag {
+        GHOSTTY_POINT_TAG_ACTIVE => {
+            if coord.y >= u32::from(term.rows()) {
+                return None;
+            }
+            term.scrollback_rows() + coord.y as usize
+        }
+        GHOSTTY_POINT_TAG_VIEWPORT => {
+            if coord.y >= u32::from(term.rows()) {
+                return None;
+            }
+            term.viewport_row_offset() + coord.y as usize
+        }
+        GHOSTTY_POINT_TAG_SCREEN => {
+            let sy = coord.y as usize;
+            if sy >= term.total_rows() {
+                return None;
+            }
+            sy
+        }
+        GHOSTTY_POINT_TAG_HISTORY => {
+            let sy = coord.y as usize;
+            if sy >= term.scrollback_rows() {
+                return None;
+            }
+            sy
+        }
+        _ => return None,
+    };
+    Some((screen_y, coord.x))
+}
+
+/// Create a tracked grid reference anchored to `point` on the active screen.
+///
+/// # Safety
+/// `terminal` must be valid when non-null; `out_ref` must be writable when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_terminal_grid_ref_track(
+    terminal: GhosttyTerminal,
+    point: GhosttyPoint,
+    out_ref: *mut GhosttyTrackedGridRef,
+) -> GhosttyResult {
+    if terminal.is_null() || out_ref.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    // SAFETY: Caller guarantees `out_ref` is writable.
+    unsafe { *out_ref = ptr::null_mut() };
+    // SAFETY: Caller guarantees `terminal` is a live `TerminalHandle`.
+    let handle = unsafe { &mut *terminal.cast::<TerminalHandle>() };
+    let Some((screen_y, x)) = resolve_point_to_screen_y(&handle.term, point) else {
+        return GHOSTTY_INVALID_VALUE;
+    };
+    let Some(pin) = handle.term.track_pin(screen_y, x) else {
+        return GHOSTTY_INVALID_VALUE;
+    };
+    let boxed = Box::new(TrackedGridRefHandle { terminal, pin });
+    let raw = Box::into_raw(boxed);
+    handle.tracked_refs.push(raw);
+    // SAFETY: Caller guarantees `out_ref` is writable.
+    unsafe { *out_ref = raw.cast::<GhosttyTrackedGridRefImpl>() };
+    GHOSTTY_SUCCESS
+}
+
+/// Free a tracked grid reference created by `ghostty_terminal_grid_ref_track`.
+///
+/// # Safety
+/// `ref_` must be NULL or a live handle from `ghostty_terminal_grid_ref_track`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_tracked_grid_ref_free(ref_: GhosttyTrackedGridRef) {
+    if ref_.is_null() {
+        return;
+    }
+    let raw = ref_.cast::<TrackedGridRefHandle>();
+    // SAFETY: `ref_` was allocated by `Box::into_raw` in `ghostty_terminal_grid_ref_track`.
+    let handle_box = unsafe { Box::from_raw(raw) };
+    if !handle_box.terminal.is_null() {
+        // SAFETY: `terminal` is still live because `ghostty_terminal_free` nulls this pointer.
+        let term_handle = unsafe { &mut *handle_box.terminal.cast::<TerminalHandle>() };
+        if let Some(pos) = term_handle.tracked_refs.iter().position(|&p| p == raw) {
+            term_handle.tracked_refs.swap_remove(pos);
+        }
+        term_handle.term.untrack_pin(handle_box.pin);
+    }
+}
+
+/// Return whether `ref_` currently points to a live, non-evicted cell.
+///
+/// # Safety
+/// `ref_` must be NULL or a live handle from `ghostty_terminal_grid_ref_track`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_tracked_grid_ref_has_value(ref_: GhosttyTrackedGridRef) -> bool {
+    if ref_.is_null() {
+        return false;
+    }
+    // SAFETY: Caller guarantees `ref_` is a live `TrackedGridRefHandle`.
+    let tref = unsafe { &*ref_.cast::<TrackedGridRefHandle>() };
+    if tref.terminal.is_null() {
+        return false;
+    }
+    // SAFETY: `tref.terminal` is non-null only while the `TerminalHandle` is live.
+    let term_handle = unsafe { &*tref.terminal.cast::<TerminalHandle>() };
+    term_handle.term.tracked_pin_has_value(tref.pin)
+}
+
+/// Resolve a tracked grid reference into a transient `GhosttyGridRef` snapshot.
+///
+/// # Safety
+/// `ref_` must be valid when non-null; `out_ref` must be writable when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_tracked_grid_ref_snapshot(
+    ref_: GhosttyTrackedGridRef,
+    out_ref: *mut GhosttyGridRef,
+) -> GhosttyResult {
+    if ref_.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    // SAFETY: Caller guarantees `ref_` is a live `TrackedGridRefHandle`.
+    let tref = unsafe { &*ref_.cast::<TrackedGridRefHandle>() };
+    if tref.terminal.is_null() {
+        return GHOSTTY_NO_VALUE;
+    }
+    // SAFETY: `tref.terminal` is non-null only while the `TerminalHandle` is live.
+    let term_handle = unsafe { &*tref.terminal.cast::<TerminalHandle>() };
+    let Some((page, local_y, x)) = term_handle.term.resolve_tracked_pin(tref.pin) else {
+        return GHOSTTY_NO_VALUE;
+    };
+    if !out_ref.is_null() {
+        // SAFETY: Caller guarantees `out_ref` is writable.
+        unsafe {
+            *out_ref = GhosttyGridRef {
+                node: (page as *const Page).cast::<c_void>().cast_mut(),
+                x,
+                y: local_y,
+            };
+        }
+    }
+    GHOSTTY_SUCCESS
+}
+
+/// Convert a tracked grid reference to coordinates in the requested coordinate system.
+///
+/// # Safety
+/// `ref_` must be valid when non-null; `out` must be writable when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_tracked_grid_ref_point(
+    ref_: GhosttyTrackedGridRef,
+    tag: GhosttyPointTag,
+    out: *mut GhosttyPointCoordinate,
+) -> GhosttyResult {
+    if ref_.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    if tag != GHOSTTY_POINT_TAG_ACTIVE
+        && tag != GHOSTTY_POINT_TAG_VIEWPORT
+        && tag != GHOSTTY_POINT_TAG_SCREEN
+        && tag != GHOSTTY_POINT_TAG_HISTORY
+    {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    // SAFETY: Caller guarantees `ref_` is a live `TrackedGridRefHandle`.
+    let tref = unsafe { &*ref_.cast::<TrackedGridRefHandle>() };
+    if tref.terminal.is_null() {
+        return GHOSTTY_NO_VALUE;
+    }
+    // SAFETY: `tref.terminal` is non-null only while the `TerminalHandle` is live.
+    let term_handle = unsafe { &*tref.terminal.cast::<TerminalHandle>() };
+    let Some((screen_y, x, _total, scrollback, vp_off)) =
+        term_handle.term.tracked_pin_location(tref.pin)
+    else {
+        return GHOSTTY_NO_VALUE;
+    };
+    let y = match tag {
+        GHOSTTY_POINT_TAG_ACTIVE => {
+            if screen_y < scrollback {
+                return GHOSTTY_NO_VALUE;
+            }
+            (screen_y - scrollback) as u32
+        }
+        GHOSTTY_POINT_TAG_VIEWPORT => {
+            if screen_y < vp_off {
+                return GHOSTTY_NO_VALUE;
+            }
+            (screen_y - vp_off) as u32
+        }
+        GHOSTTY_POINT_TAG_SCREEN => screen_y as u32,
+        GHOSTTY_POINT_TAG_HISTORY => {
+            if screen_y >= scrollback {
+                return GHOSTTY_NO_VALUE;
+            }
+            screen_y as u32
+        }
+        _ => return GHOSTTY_INVALID_VALUE,
+    };
+    if !out.is_null() {
+        // SAFETY: Caller guarantees `out` is writable.
+        unsafe {
+            *out = GhosttyPointCoordinate { x, y };
+        }
+    }
+    GHOSTTY_SUCCESS
+}
+
+/// Re-anchor an existing tracked grid reference to a new point on the same terminal.
+///
+/// # Safety
+/// `ref_` and `terminal` must be valid live handles when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_tracked_grid_ref_set(
+    ref_: GhosttyTrackedGridRef,
+    terminal: GhosttyTerminal,
+    point: GhosttyPoint,
+) -> GhosttyResult {
+    if ref_.is_null() || terminal.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    // SAFETY: Caller guarantees `ref_` is a live `TrackedGridRefHandle`.
+    let tref = unsafe { &mut *ref_.cast::<TrackedGridRefHandle>() };
+    if tref.terminal != terminal {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    // SAFETY: `tref.terminal == terminal` and non-null, so `terminal` is live.
+    let term_handle = unsafe { &mut *terminal.cast::<TerminalHandle>() };
+    let Some((screen_y, x)) = resolve_point_to_screen_y(&term_handle.term, point) else {
+        return GHOSTTY_INVALID_VALUE;
+    };
+    let Some(new_pin) = term_handle.term.track_pin(screen_y, x) else {
+        return GHOSTTY_INVALID_VALUE;
+    };
+    term_handle.term.untrack_pin(tref.pin);
+    tref.pin = new_pin;
     GHOSTTY_SUCCESS
 }
 

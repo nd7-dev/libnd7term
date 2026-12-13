@@ -1127,15 +1127,6 @@ pub unsafe extern "C" fn ghostty_snapshot_encode_buf(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_terminal_grid_ref_track(
-    _terminal: GhosttyTerminal,
-    _point: GhosttyPoint,
-    _out_ref: *mut GhosttyTrackedGridRef,
-) -> GhosttyResult {
-    GHOSTTY_UNSUPPORTED
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ghostty_terminal_paste(
     _terminal: GhosttyTerminal,
     _paste: *const GhosttyPaste,
@@ -1232,40 +1223,6 @@ pub unsafe extern "C" fn ghostty_terminal_selection_ordered(
     _selection: *const GhosttySelection,
     _desired: GhosttySelectionOrder,
     _out_selection: *mut GhosttySelection,
-) -> GhosttyResult {
-    GHOSTTY_UNSUPPORTED
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_tracked_grid_ref_free(_ref: GhosttyTrackedGridRef) {}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_tracked_grid_ref_has_value(_ref: GhosttyTrackedGridRef) -> bool {
-    false
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_tracked_grid_ref_point(
-    _ref: GhosttyTrackedGridRef,
-    _tag: GhosttyPointTag,
-    _out_point: *mut GhosttyPointCoordinate,
-) -> GhosttyResult {
-    GHOSTTY_UNSUPPORTED
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_tracked_grid_ref_set(
-    _ref: GhosttyTrackedGridRef,
-    _terminal: GhosttyTerminal,
-    _point: GhosttyPoint,
-) -> GhosttyResult {
-    GHOSTTY_UNSUPPORTED
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_tracked_grid_ref_snapshot(
-    _ref: GhosttyTrackedGridRef,
-    _out_ref: *mut GhosttyGridRef,
 ) -> GhosttyResult {
     GHOSTTY_UNSUPPORTED
 }

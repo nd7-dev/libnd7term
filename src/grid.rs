@@ -1094,6 +1094,21 @@ impl ReflowRow {
     }
 }
 
+/// Opaque handle identifying a tracked grid position on a specific screen generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrackedPin {
+    pub screen: ScreenId,
+    pub generation: u64,
+    pub id: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TrackedPinEntry {
+    /// Screen-absolute row index (`0..total_rows`), or `None` once evicted/garbage.
+    screen_y: Option<usize>,
+    x: u16,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resize_screen_pages(
     pages: &mut VecDeque<Box<Page>>,
@@ -1103,6 +1118,7 @@ fn resize_screen_pages(
     cursor_x: &mut u16,
     cursor_y: &mut u16,
     pending_wrap: &mut bool,
+    tracked_pins: &mut HashMap<u64, TrackedPinEntry>,
     new_cols: u16,
     new_rows: u16,
     reflow: bool,
@@ -1378,6 +1394,15 @@ fn resize_screen_pages(
             let excess = out_rows.len() - new_r;
             out_rows.drain(0..excess);
             new_cur_abs_y = new_cur_abs_y.saturating_sub(excess);
+            for entry in tracked_pins.values_mut() {
+                if let Some(sy) = entry.screen_y {
+                    if sy < excess {
+                        entry.screen_y = None;
+                    } else {
+                        entry.screen_y = Some(sy - excess);
+                    }
+                }
+            }
         }
         while out_rows.len() < new_r {
             out_rows.push(ReflowRow::blank(new_c));
@@ -1400,6 +1425,16 @@ fn resize_screen_pages(
         }
         while out_rows.len() < min_total {
             out_rows.push(ReflowRow::blank(new_c));
+        }
+    }
+
+    let final_total = out_rows.len();
+    for entry in tracked_pins.values_mut() {
+        entry.x = entry.x.min(new_cols - 1);
+        if let Some(sy) = entry.screen_y
+            && sy >= final_total
+        {
+            entry.screen_y = Some(final_total - 1);
         }
     }
 
@@ -1615,6 +1650,7 @@ struct InactiveScreen {
     saved_cursor: Option<SavedCursor>,
     active_hyperlink: Option<HyperlinkEntry>,
     kitty_keyboard: KittyKeyboardStack,
+    tracked_pins: HashMap<u64, TrackedPinEntry>,
     dirty_rows: Vec<u64>,
 }
 
@@ -1645,6 +1681,7 @@ impl InactiveScreen {
             saved_cursor: None,
             active_hyperlink: None,
             kitty_keyboard: KittyKeyboardStack::new(),
+            tracked_pins: HashMap::new(),
             dirty_rows: vec![0; dirty_words],
         })
     }
@@ -1662,6 +1699,10 @@ pub struct Terminal {
     scrollback_max_lines: Option<usize>,
     resize_pull_scrollback: bool,
     active_screen: ScreenId,
+    primary_generation: u64,
+    alternate_generation: u64,
+    next_pin_id: u64,
+    tracked_pins: HashMap<u64, TrackedPinEntry>,
     inactive_screen: Option<Box<InactiveScreen>>,
     pages: VecDeque<Box<Page>>,
     total_rows: usize,
@@ -1714,6 +1755,10 @@ impl Terminal {
             scrollback_max_lines: None,
             resize_pull_scrollback: true,
             active_screen: ScreenId::Primary,
+            primary_generation: 0,
+            alternate_generation: 0,
+            next_pin_id: 1,
+            tracked_pins: HashMap::new(),
             inactive_screen: None,
             pages,
             total_rows: usize::from(rows),
@@ -1814,10 +1859,21 @@ impl Terminal {
         let max_lines = self.scrollback_max_lines;
         let max_pages = self.max_scrollback_pages;
         let allows_sb = self.primary_allows_scrollback();
-        let (pages, total_rows, viewport) = if self.active_screen == ScreenId::Primary {
-            (&mut self.pages, &mut self.total_rows, &mut self.viewport)
+        let (pages, total_rows, viewport, tracked_pins) = if self.active_screen == ScreenId::Primary
+        {
+            (
+                &mut self.pages,
+                &mut self.total_rows,
+                &mut self.viewport,
+                &mut self.tracked_pins,
+            )
         } else if let Some(other) = self.inactive_screen.as_deref_mut() {
-            (&mut other.pages, &mut other.total_rows, &mut other.viewport)
+            (
+                &mut other.pages,
+                &mut other.total_rows,
+                &mut other.viewport,
+                &mut other.tracked_pins,
+            )
         } else {
             return;
         };
@@ -1874,19 +1930,31 @@ impl Terminal {
 
         if !allows_sb {
             *viewport = ViewportState::Active;
-        } else if total_dropped > 0 {
-            let new_sb = total_rows.saturating_sub(rows);
-            if let ViewportState::Row(r) = *viewport {
-                if new_sb == 0 {
-                    *viewport = ViewportState::Active;
-                } else if r <= total_dropped {
-                    *viewport = ViewportState::Top;
-                } else {
-                    let shifted = r - total_dropped;
-                    if shifted >= new_sb {
-                        *viewport = ViewportState::Active;
+        }
+        if total_dropped > 0 {
+            for entry in tracked_pins.values_mut() {
+                if let Some(sy) = entry.screen_y {
+                    if sy < total_dropped {
+                        entry.screen_y = None;
                     } else {
-                        *viewport = ViewportState::Row(shifted);
+                        entry.screen_y = Some(sy - total_dropped);
+                    }
+                }
+            }
+            if allows_sb {
+                let new_sb = total_rows.saturating_sub(rows);
+                if let ViewportState::Row(r) = *viewport {
+                    if new_sb == 0 {
+                        *viewport = ViewportState::Active;
+                    } else if r <= total_dropped {
+                        *viewport = ViewportState::Top;
+                    } else {
+                        let shifted = r - total_dropped;
+                        if shifted >= new_sb {
+                            *viewport = ViewportState::Active;
+                        } else {
+                            *viewport = ViewportState::Row(shifted);
+                        }
                     }
                 }
             }
@@ -2028,6 +2096,7 @@ impl Terminal {
         core::mem::swap(&mut self.saved_cursor, &mut other.saved_cursor);
         core::mem::swap(&mut self.active_hyperlink, &mut other.active_hyperlink);
         core::mem::swap(&mut self.kitty_keyboard, &mut other.kitty_keyboard);
+        core::mem::swap(&mut self.tracked_pins, &mut other.tracked_pins);
         core::mem::swap(&mut self.dirty_rows, &mut other.dirty_rows);
 
         self.inactive_screen = Some(other);
@@ -2137,6 +2206,7 @@ impl Terminal {
             &mut self.cursor_x,
             &mut self.cursor_y,
             &mut self.pending_wrap,
+            &mut self.tracked_pins,
             new_cols,
             new_rows,
             if active_is_primary {
@@ -2167,6 +2237,7 @@ impl Terminal {
                 &mut other.cursor_x,
                 &mut other.cursor_y,
                 &mut other.pending_wrap,
+                &mut other.tracked_pins,
                 new_cols,
                 new_rows,
                 if other_is_primary {
@@ -2258,6 +2329,9 @@ impl Terminal {
 
     /// Perform a full terminal reset (`RIS`, `ESC c`, and `ghostty_terminal_reset`).
     pub fn full_reset(&mut self) {
+        self.primary_generation = self.primary_generation.wrapping_add(1);
+        self.alternate_generation = self.alternate_generation.wrapping_add(1);
+        self.tracked_pins.clear();
         self.active_screen = ScreenId::Primary;
         self.inactive_screen = None;
         let page_cap = PAGE_ROWS.max(self.rows);
@@ -2819,6 +2893,135 @@ impl Terminal {
             base += usize::from(page.rows_len());
         }
         None
+    }
+
+    #[inline]
+    fn screen_generation(&self, screen: ScreenId) -> u64 {
+        match screen {
+            ScreenId::Primary => self.primary_generation,
+            ScreenId::Alternate => self.alternate_generation,
+        }
+    }
+
+    fn locate_row_in_pages(
+        pages: &VecDeque<Box<Page>>,
+        total_rows: usize,
+        screen_y: usize,
+    ) -> Option<(&Page, u16)> {
+        if screen_y >= total_rows {
+            return None;
+        }
+        let mut rem_from_end = total_rows - 1 - screen_y;
+        for page in pages.iter().rev() {
+            let plen = usize::from(page.rows_len());
+            if rem_from_end < plen {
+                let local_y = (plen - 1 - rem_from_end) as u16;
+                return Some((page.as_ref(), local_y));
+            }
+            rem_from_end -= plen;
+        }
+        None
+    }
+
+    /// Track a screen-absolute position `(screen_y, x)` on the currently active screen.
+    pub fn track_pin(&mut self, screen_y: usize, x: u16) -> Option<TrackedPin> {
+        if screen_y >= self.total_rows || x >= self.cols {
+            return None;
+        }
+        let id = self.next_pin_id;
+        self.next_pin_id = self.next_pin_id.wrapping_add(1).max(1);
+        self.tracked_pins.insert(
+            id,
+            TrackedPinEntry {
+                screen_y: Some(screen_y),
+                x,
+            },
+        );
+        Some(TrackedPin {
+            screen: self.active_screen,
+            generation: self.screen_generation(self.active_screen),
+            id,
+        })
+    }
+
+    /// Stop tracking a previously registered pin.
+    pub fn untrack_pin(&mut self, pin: TrackedPin) {
+        if self.screen_generation(pin.screen) != pin.generation {
+            return;
+        }
+        if pin.screen == self.active_screen {
+            self.tracked_pins.remove(&pin.id);
+        } else if let Some(other) = self.inactive_screen.as_deref_mut() {
+            other.tracked_pins.remove(&pin.id);
+        }
+    }
+
+    /// Return whether `pin` still refers to a live, non-garbage cell on its owning screen.
+    pub fn tracked_pin_has_value(&self, pin: TrackedPin) -> bool {
+        self.tracked_pin_location(pin).is_some()
+    }
+
+    /// Return `(screen_y, x, total_rows, scrollback_rows, viewport_offset)` for a live tracked pin.
+    pub fn tracked_pin_location(
+        &self,
+        pin: TrackedPin,
+    ) -> Option<(usize, u16, usize, usize, usize)> {
+        if self.screen_generation(pin.screen) != pin.generation {
+            return None;
+        }
+        let rows = usize::from(self.rows);
+        if pin.screen == self.active_screen {
+            let entry = self.tracked_pins.get(&pin.id)?;
+            let sy = entry.screen_y?;
+            if sy >= self.total_rows {
+                return None;
+            }
+            Some((
+                sy,
+                entry.x,
+                self.total_rows,
+                self.scrollback_rows(),
+                self.viewport_row_offset(),
+            ))
+        } else {
+            let other = self.inactive_screen.as_deref()?;
+            let entry = other.tracked_pins.get(&pin.id)?;
+            let sy = entry.screen_y?;
+            if sy >= other.total_rows {
+                return None;
+            }
+            let sb = other.total_rows.saturating_sub(rows);
+            let allows_sb = pin.screen == ScreenId::Primary && self.primary_allows_scrollback();
+            let vp_off = if !allows_sb {
+                0
+            } else {
+                match other.viewport {
+                    ViewportState::Active => sb,
+                    ViewportState::Top => 0,
+                    ViewportState::Row(r) => r.min(sb),
+                }
+            };
+            Some((sy, entry.x, other.total_rows, sb, vp_off))
+        }
+    }
+
+    /// Resolve a live tracked pin into `(&Page, page_local_y, x)` for snapshotting.
+    pub fn resolve_tracked_pin(&self, pin: TrackedPin) -> Option<(&Page, u16, u16)> {
+        if self.screen_generation(pin.screen) != pin.generation {
+            return None;
+        }
+        if pin.screen == self.active_screen {
+            let entry = self.tracked_pins.get(&pin.id)?;
+            let sy = entry.screen_y?;
+            let (page, ly) = Self::locate_row_in_pages(&self.pages, self.total_rows, sy)?;
+            Some((page, ly, entry.x))
+        } else {
+            let other = self.inactive_screen.as_deref()?;
+            let entry = other.tracked_pins.get(&pin.id)?;
+            let sy = entry.screen_y?;
+            let (page, ly) = Self::locate_row_in_pages(&other.pages, other.total_rows, sy)?;
+            Some((page, ly, entry.x))
+        }
     }
 
     /// Read a cell in active-area coordinates `(x, y)`.
@@ -4281,10 +4484,20 @@ impl Terminal {
                     let start = drow.cell_start() as u64;
                     drow.0 = start | (old_row.0 & !0xFFFF_FFFF) | PackedRow::DIRTY_BIT;
                 }
+                let old_sb = self.scrollback_rows();
                 self.pages.clear();
                 self.pages.push_back(fresh);
                 self.total_rows = usize::from(self.rows);
                 self.viewport = ViewportState::Active;
+                for entry in self.tracked_pins.values_mut() {
+                    if let Some(sy) = entry.screen_y {
+                        if sy < old_sb {
+                            entry.screen_y = None;
+                        } else {
+                            entry.screen_y = Some(sy - old_sb);
+                        }
+                    }
+                }
             }
             _ => {}
         }

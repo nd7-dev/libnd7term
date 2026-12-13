@@ -44,10 +44,6 @@ c_abi::formatter::format_html
 c_abi::formatter::format_plain_with_selection
 c_abi::formatter::format_vt
 c_abi::formatter::set_and_get_each_option
-c_abi::grid_ref_tracked::no_value_after_alt_reset
-c_abi::grid_ref_tracked::no_value_after_reset
-c_abi::grid_ref_tracked::no_value_after_terminal_free
-c_abi::grid_ref_tracked::snapshots_after_scroll
 c_abi::key_encode::alloc
 c_abi::key_encode::encode_kitty_ctrl_release_with_ctrl_mod_set
 c_abi::key_encode::encode_win32_input_ctrl_enter
