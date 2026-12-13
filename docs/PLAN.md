@@ -5,7 +5,7 @@ started, `[-]` dropped with the reason noted.
 
 ## Spike
 
-- [~] **S1 — `libnd7term` design and `libghostty-vt` ABI spike.**
+- [x] **S1 — `libnd7term` design and `libghostty-vt` ABI spike.**
   - Pin Ghostty `vt-1.1.0` (`58deb5fb`) and build the offline `libghostty-vt` oracle (full and `-kitty_graphics`).
   - Inventory the `libghostty-vt` 1.1.0 C ABI (211 symbols, 217 types, feature gates, and Ghostty Zig test counts).
   - Read Ghostty's `src/terminal/`, `src/input/`, and `src/unicode/` and write a design note verifying and updating [DESIGN.md](DESIGN.md) §3.
