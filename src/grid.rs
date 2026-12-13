@@ -2566,6 +2566,7 @@ impl Terminal {
 
         let mut total_dropped = 0usize;
         let current_sb = total_rows.saturating_sub(rows);
+        let row_level_trim = max_lines.is_some() || max_bytes == Some(0);
         if current_sb > allowed_sb {
             let mut to_drop = current_sb - allowed_sb;
             while to_drop > 0 {
@@ -2579,6 +2580,15 @@ impl Terminal {
                     *total_rows -= flen;
                     total_dropped += flen;
                     to_drop -= flen;
+                } else if !row_level_trim {
+                    // For non-zero byte caps, prune whole front pages (O(1), matching
+                    // Ghostty `PageList.Limits.enforce`) instead of memmoving rows on every newline.
+                    if page_count > 2 && total_rows.saturating_sub(flen) >= rows {
+                        pages.pop_front();
+                        *total_rows -= flen;
+                        total_dropped += flen;
+                    }
+                    break;
                 } else {
                     front.drop_front_rows(to_drop);
                     *total_rows -= to_drop;
@@ -6704,22 +6714,25 @@ impl Terminal {
             let run = avail.min(bytes.len() - offset);
             let end_x = start_x + run;
 
-            let clear_start = if start_x > 0
-                && self.pages[pidx].row_cells(ly)[start_x].wide() == CellWide::SpacerTail
-            {
-                start_x - 1
-            } else {
-                start_x
-            };
-            let clear_end = if end_x < cols
-                && self.pages[pidx].row_cells(ly)[end_x - 1].wide() == CellWide::Wide
-                && self.pages[pidx].row_cells(ly)[end_x].wide() == CellWide::SpacerTail
-            {
-                end_x + 1
-            } else {
-                end_x
-            };
-            self.pages[pidx].clear_row_extras(ly, clear_start as u16, clear_end as u16);
+            let row_flags = self.pages[pidx].row(ly).expect("row");
+            if row_flags.grapheme() || row_flags.hyperlink() {
+                let clear_start = if start_x > 0
+                    && self.pages[pidx].row_cells(ly)[start_x].wide() == CellWide::SpacerTail
+                {
+                    start_x - 1
+                } else {
+                    start_x
+                };
+                let clear_end = if end_x < cols
+                    && self.pages[pidx].row_cells(ly)[end_x - 1].wide() == CellWide::Wide
+                    && self.pages[pidx].row_cells(ly)[end_x].wide() == CellWide::SpacerTail
+                {
+                    end_x + 1
+                } else {
+                    end_x
+                };
+                self.pages[pidx].clear_row_extras(ly, clear_start as u16, clear_end as u16);
+            }
             let cells = self.pages[pidx].row_cells_mut(ly);
             let mut clear_prev = false;
             if start_x <= 1 {
