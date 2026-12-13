@@ -681,9 +681,11 @@ impl Page {
         let cell = self.cells[idx];
         if cell.has_grapheme() {
             self.graphemes.remove(&idx);
+            self.cells[idx].set_grapheme(false);
         }
         if cell.has_hyperlink() {
             self.cell_hyperlinks.remove(&idx);
+            self.cells[idx].set_hyperlink(false);
         }
     }
 
