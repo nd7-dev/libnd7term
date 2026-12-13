@@ -55,3 +55,11 @@ Write plain, declarative sentences in short paragraphs, using tables where helpf
 ## 10. When to ask the user
 
 Ask the user before changing the public API sketch, scope, or non-goals in `docs/DESIGN.md`.
+
+## 11. Obsidian mirror
+
+Keep `~/Library/Mobile Documents/iCloud~md~obsidian/Documents/Azarita/ND7-Dev/libnd7term/` in sync with `docs/` whenever documentation, specs, ADRs, plans, or spike reports change:
+
+- Mirror `docs/DESIGN.md`, `docs/PLAN.md`, `docs/DECISIONS.md`, and `docs/spikes/*.md` to the same relative paths inside that folder.
+- Update `Index.md` in that folder whenever milestone status, completed checks, or the document list changes.
+- `docs/` in this repository remains the source of truth.
