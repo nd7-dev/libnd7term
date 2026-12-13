@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 pub mod action;
+pub mod charsets;
 pub mod grid;
 pub mod modes;
 pub mod osc;
@@ -17,6 +18,7 @@ pub mod parser;
 pub mod sgr;
 pub mod stream;
 pub mod stream_continuation;
+pub mod tabstops;
 pub mod unicode;
 mod unicode_table;
 pub mod width;

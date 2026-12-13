@@ -11,8 +11,10 @@ use std::collections::{HashMap, VecDeque};
 use crate::action::{
     Action, ActionHandler, ActionStream, CursorStyle, Margin, Mode, ProtectedMode, SetAttributes,
 };
+use crate::charsets::{CharsetState, map_codepoint};
 use crate::sgr::{Attribute as SgrAttribute, Rgb as SgrRgb};
 use crate::stream::{BoundarySet, Stop};
+use crate::tabstops::{DEFAULT_INTERVAL as TABSTOP_INTERVAL, Tabstops};
 use crate::unicode::{GraphemeBreak, codepoint_width, properties as unicode_properties};
 
 /// Default rows allocated per standard page.
@@ -819,6 +821,7 @@ struct SavedCursor {
     protected: bool,
     pending_wrap: bool,
     origin: bool,
+    charset: CharsetState,
 }
 
 /// Subset of terminal modes needed by T1 screen operations (full mode table lands in T2).
@@ -860,8 +863,10 @@ pub struct Terminal {
     cursor_shape: CursorStyle,
     cursor_protected: bool,
     protected_mode: ProtectedMode,
+    charset: CharsetState,
     saved_cursor: Option<SavedCursor>,
     scrolling_region: ScrollingRegion,
+    tabstops: Tabstops,
     modes: CoreModes,
     previous_char: Option<char>,
     active_hyperlink: Option<HyperlinkEntry>,
@@ -895,8 +900,10 @@ impl Terminal {
             cursor_shape: CursorStyle::Default,
             cursor_protected: false,
             protected_mode: ProtectedMode::Off,
+            charset: CharsetState::new(),
             saved_cursor: None,
             scrolling_region: ScrollingRegion::full(cols, rows),
+            tabstops: Tabstops::new(usize::from(cols), TABSTOP_INTERVAL),
             modes: CoreModes::default(),
             previous_char: None,
             active_hyperlink: None,
@@ -977,8 +984,10 @@ impl Terminal {
         self.cursor_shape = CursorStyle::Default;
         self.cursor_protected = false;
         self.protected_mode = ProtectedMode::Off;
+        self.charset = CharsetState::new();
         self.saved_cursor = None;
         self.scrolling_region = ScrollingRegion::full(self.cols, self.rows);
+        self.tabstops.reset(TABSTOP_INTERVAL);
         self.modes = CoreModes::default();
         self.previous_char = None;
         self.active_hyperlink = None;
@@ -995,6 +1004,7 @@ impl Terminal {
         self.cursor_shape = CursorStyle::Default;
         self.cursor_protected = false;
         self.protected_mode = ProtectedMode::Off;
+        self.charset = CharsetState::new();
         self.saved_cursor = None;
     }
 
@@ -1857,6 +1867,7 @@ impl Terminal {
             protected: self.cursor_protected,
             pending_wrap: self.pending_wrap,
             origin: self.modes.origin,
+            charset: self.charset,
         });
     }
 
@@ -1869,11 +1880,13 @@ impl Terminal {
             protected: false,
             pending_wrap: false,
             origin: false,
+            charset: CharsetState::new(),
         });
         self.cursor_style = saved.style;
         self.modes.origin = saved.origin;
         self.pending_wrap = saved.pending_wrap;
         self.cursor_protected = saved.protected;
+        self.charset = saved.charset;
         self.cursor_x = saved.x.min(self.cols - 1);
         self.cursor_y = saved.y.min(self.rows - 1);
     }
@@ -2091,6 +2104,7 @@ impl Terminal {
     }
 
     fn print_char(&mut self, ch: char) {
+        let charset = self.charset.take_active();
         let cp = ch as u32;
         let width = codepoint_width(cp);
         if width == 0 {
@@ -2224,6 +2238,7 @@ impl Terminal {
             Some(h) => self.pages[pidx].intern_hyperlink(h.id.as_deref(), &h.uri),
             None => 0,
         };
+        let mapped_cp = map_codepoint(cp, charset);
         let x = usize::from(self.cursor_x);
         if width == 2 {
             self.pages[pidx].clear_cell_extras(self.cursor_x, ly);
@@ -2232,7 +2247,7 @@ impl Terminal {
             let clear_prev_0 = Self::fixup_wide_overwrite(cells, x, CellWide::Wide, blank);
             let clear_prev_1 =
                 Self::fixup_wide_overwrite(cells, x + 1, CellWide::SpacerTail, blank);
-            cells[x] = PackedCell::codepoint(cp, style_id, CellWide::Wide)
+            cells[x] = PackedCell::codepoint(mapped_cp, style_id, CellWide::Wide)
                 .with_protected(self.cursor_protected);
             cells[x + 1] = PackedCell::spacer_tail(style_id).with_protected(self.cursor_protected);
             if link_id != 0 {
@@ -2258,7 +2273,7 @@ impl Terminal {
             self.pages[pidx].clear_cell_extras(self.cursor_x, ly);
             let cells = self.pages[pidx].row_cells_mut(ly);
             let clear_prev = Self::fixup_wide_overwrite(cells, x, CellWide::Narrow, blank);
-            cells[x] = PackedCell::codepoint(cp, style_id, CellWide::Narrow)
+            cells[x] = PackedCell::codepoint(mapped_cp, style_id, CellWide::Narrow)
                 .with_protected(self.cursor_protected);
             if link_id != 0 {
                 self.pages[pidx].set_cell_hyperlink(self.cursor_x, ly, link_id);
@@ -2633,10 +2648,11 @@ impl Terminal {
         if bytes.is_empty() {
             return;
         }
-        // Slow fallback when insert mode or non-wraparound or left/right margins are active.
+        // Slow fallback when insert mode, non-wraparound, left/right margins, or charset mapping is active.
         if self.modes.insert
             || !self.modes.wraparound
             || self.scrolling_region.has_left_right(self.cols)
+            || !self.charset.is_ascii_identity()
         {
             for &b in bytes {
                 self.print_char(b as char);
@@ -2764,9 +2780,11 @@ impl ActionHandler for Terminal {
             Action::HorizontalTab(n) => {
                 let right = self.scrolling_region.right;
                 for _ in 0..n {
-                    if self.cursor_x < right {
-                        let next_tab = ((self.cursor_x / 8) + 1).saturating_mul(8);
-                        self.cursor_x = next_tab.min(right);
+                    while self.cursor_x < right {
+                        self.cursor_x += 1;
+                        if self.tabstops.get(usize::from(self.cursor_x)) {
+                            break;
+                        }
                     }
                 }
             }
@@ -2777,12 +2795,23 @@ impl ActionHandler for Terminal {
                     0
                 };
                 for _ in 0..n {
-                    if self.cursor_x > left {
-                        let prev = self.cursor_x.saturating_sub(1);
-                        self.cursor_x = ((prev / 8) * 8).max(left);
+                    while self.cursor_x > left {
+                        self.cursor_x -= 1;
+                        if self.tabstops.get(usize::from(self.cursor_x)) {
+                            break;
+                        }
                     }
                 }
             }
+            Action::TabSet => self.tabstops.set(usize::from(self.cursor_x)),
+            Action::TabClearCurrent => self.tabstops.unset(usize::from(self.cursor_x)),
+            Action::TabClearAll => self.tabstops.reset(0),
+            Action::ConfigureCharset { slot, charset } => self.charset.configure(slot, charset),
+            Action::InvokeCharset {
+                bank,
+                charset,
+                locking,
+            } => self.charset.invoke(bank, charset, !locking),
             Action::Linefeed => self.linefeed(),
             Action::Index => self.index(),
             Action::CarriageReturn => self.carriage_return(),
