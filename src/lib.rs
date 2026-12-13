@@ -14,6 +14,7 @@ pub mod osc;
 pub mod parser;
 pub mod sgr;
 pub mod stream;
+pub mod stream_continuation;
 pub mod width;
 
 /// The crate version.

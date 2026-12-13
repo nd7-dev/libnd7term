@@ -412,14 +412,3 @@ t0::stream::too_many_csi_params
 t0::stream::xtchecksum_dispatch
 t0::stream::xtqmodkeys_query_modify_other_keys
 t0::stream::xtshiftescape
-t0::stream_continuation::boundary_scanner_classifies_effects_and_ground
-t0::stream_continuation::boundary_scanner_handles_utf8_and_malformed_retries
-t0::stream_continuation::boundary_scanner_preserves_unfinished_builder_actions
-t0::stream_continuation::find_utf8_replay_start_finds_pending_lead_byte
-t0::stream_continuation::find_vt_replay_start_across_vector_boundaries
-t0::stream_continuation::tracker_cap_reset_and_broken_recovery
-t0::stream_continuation::tracker_reports_writer_failure_and_defers_allocation_failure
-t0::stream_continuation::tracker_restarts_at_c1_introducer_aborting_string
-t0::stream_continuation::tracker_retains_and_normalizes_replay_safe_bytes
-t0::stream_continuation::validate_matches_documented_examples
-t0::stream_continuation::validate_rejects_c1_introducers_as_non_canonical

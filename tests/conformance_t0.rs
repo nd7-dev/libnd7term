@@ -2505,58 +2505,239 @@ mod stream_continuation_tests {
 
     // Ghostty: test "boundary scanner classifies effects and ground"
     fn boundary_scanner_classifies_effects_and_ground() {
-        panic!("TODO(T0): stream_continuation::BoundaryScanner not yet implemented");
+        use nd7term::stream_continuation::{BoundaryScanner, Effect};
+        let mut scanner = BoundaryScanner::new();
+        assert!(scanner.ground());
+        assert_eq!(scanner.next(b'A'), Effect::Committed);
+        assert!(scanner.ground());
+
+        assert_eq!(scanner.next(0x1B), Effect::Uncommitted);
+        assert!(!scanner.ground());
+        assert_eq!(scanner.next(b'['), Effect::Uncommitted);
+        assert_eq!(scanner.next(b'1'), Effect::Uncommitted);
+
+        // BEL commits an execute action without changing the unfinished CSI.
+        assert_eq!(scanner.next(0x07), Effect::Omittable);
+        assert!(!scanner.ground());
+
+        assert_eq!(scanner.next(b'm'), Effect::Committed);
+        assert!(scanner.ground());
     }
 
     // Ghostty: test "boundary scanner preserves unfinished builder actions"
     fn boundary_scanner_preserves_unfinished_builder_actions() {
-        panic!("TODO(T0): stream_continuation::BoundaryScanner not yet implemented");
+        use nd7term::stream_continuation::{BoundaryScanner, Effect};
+        let mut apc = BoundaryScanner::new();
+        assert_eq!(apc.next(0x1B), Effect::Uncommitted);
+        assert_eq!(apc.next(b'_'), Effect::Uncommitted);
+        assert_eq!(apc.next(b'G'), Effect::Uncommitted);
+        assert_eq!(apc.next(0x1B), Effect::Committed);
+
+        let mut dcs = BoundaryScanner::new();
+        assert_eq!(dcs.next(0x1B), Effect::Uncommitted);
+        assert_eq!(dcs.next(b'P'), Effect::Uncommitted);
+        assert_eq!(dcs.next(b'q'), Effect::Uncommitted);
+        assert_eq!(dcs.next(b'x'), Effect::Uncommitted);
+        assert_eq!(dcs.next(0x1B), Effect::Committed);
     }
 
     // Ghostty: test "boundary scanner handles UTF-8 and malformed retries"
     fn boundary_scanner_handles_utf8_and_malformed_retries() {
-        panic!("TODO(T0): stream_continuation::BoundaryScanner not yet implemented");
+        use nd7term::stream_continuation::{BoundaryScanner, Effect};
+        let mut valid = BoundaryScanner::new();
+        assert_eq!(valid.next(0xF0), Effect::Uncommitted);
+        assert!(!valid.ground());
+        assert_eq!(valid.next(0x9F), Effect::Uncommitted);
+        assert_eq!(valid.next(0x98), Effect::Uncommitted);
+        assert_eq!(valid.next(0x84), Effect::Committed);
+        assert!(valid.ground());
+
+        let mut malformed = BoundaryScanner::new();
+        assert_eq!(malformed.next(0xE0), Effect::Uncommitted);
+        assert_eq!(malformed.next(0xA0), Effect::Uncommitted);
+        assert_ne!(malformed.next(0xF0), Effect::Uncommitted);
+        assert!(!malformed.ground());
     }
 
     // Ghostty: test "findVTReplayStart finds the latest ESC across vector boundaries"
     fn find_vt_replay_start_across_vector_boundaries() {
-        panic!("TODO(T0): stream_continuation::find_vt_replay_start not yet implemented");
+        use nd7term::stream_continuation::find_vt_replay_start;
+        assert_eq!(find_vt_replay_start(b""), None);
+        assert_eq!(find_vt_replay_start(b"no escapes here"), None);
+        assert_eq!(find_vt_replay_start(b"\x1b"), Some(0));
+        assert_eq!(find_vt_replay_start(b"\x1b[1m \x1b[2"), Some(5));
+
+        let mut buf = [b'a'; 193];
+        assert_eq!(find_vt_replay_start(&buf), None);
+        for idx in 0..buf.len() {
+            buf.fill(b'a');
+            buf[idx] = 0x1B;
+            assert_eq!(find_vt_replay_start(&buf), Some(idx));
+            if idx > 0 {
+                buf[idx - 1] = 0x1B;
+                assert_eq!(find_vt_replay_start(&buf), Some(idx));
+            }
+        }
     }
 
     // Ghostty: test "findUtf8ReplayStart finds the pending lead byte"
     fn find_utf8_replay_start_finds_pending_lead_byte() {
-        panic!("TODO(T0): stream_continuation::find_utf8_replay_start not yet implemented");
+        use nd7term::stream_continuation::find_utf8_replay_start;
+        assert_eq!(find_utf8_replay_start(b""), None);
+        assert_eq!(find_utf8_replay_start(b"text\xF0"), Some(4));
+        assert_eq!(find_utf8_replay_start(b"text\xF0\x9F"), Some(4));
+        assert_eq!(find_utf8_replay_start(b"text\xF0\x9F\x98"), Some(4));
+        assert_eq!(find_utf8_replay_start(b"\xE0\xA0"), Some(0));
+        assert_eq!(find_utf8_replay_start(b"\xE0\xA0\xF0"), Some(2));
+        assert_eq!(find_utf8_replay_start(b"\x9F"), None);
+        assert_eq!(find_utf8_replay_start(b"\x9F\x98"), None);
     }
 
     // Ghostty: test "tracker retains and normalizes replay-safe bytes"
     fn tracker_retains_and_normalizes_replay_safe_bytes() {
-        panic!("TODO(T0): stream_continuation::Tracker not yet implemented");
+        use nd7term::stream_continuation::{Pending, Tracker};
+        let mut tracker = Tracker::new(64);
+
+        tracker.append(Pending::Vt, b"committed\x1b[1\x07");
+        tracker.append(Pending::Vt, b";2");
+        assert!(!tracker.is_broken());
+        assert_eq!(tracker.to_bytes(), b"\x1b[1;2");
+
+        tracker.append(Pending::Vt, b"committed\x1b]0;t");
+        assert_eq!(tracker.to_bytes(), b"\x1b]0;t");
+
+        tracker.append(Pending::Utf8, b"committed\xF0");
+        tracker.append(Pending::Utf8, b"\x9F");
+        assert_eq!(tracker.to_bytes(), b"\xF0\x9F");
     }
 
     // Ghostty: test "tracker restarts at a C1 introducer that aborts a string"
     fn tracker_restarts_at_c1_introducer_aborting_string() {
-        panic!(
-            "TODO(T0): stream_continuation::Tracker C1 restart normalization not yet implemented"
-        );
+        use nd7term::stream_continuation::{Pending, Tracker, validate};
+        let mut tracker = Tracker::new(64);
+        let cases: &[(&[u8], &[u8])] = &[
+            (b"\x1b_hello\x9b", b"\x1b["),
+            (b"\x1b_hello\x9b1;2", b"\x1b[1;2"),
+            (b"\x1b_hello\x90q", b"\x1bPq"),
+            (b"\x1b_hello\x9d2;t", b"\x1b]2;t"),
+            (b"\x1b[1\x9fx", b"\x1b_x"),
+            (b"\x1b[1\x9b2", b"\x1b[2"),
+            (b"\x1b\x98", b"\x1bX"),
+            (b"\x1b[1\x9e", b"\x1b^"),
+            (b"\x1b]2;\x9b", b"\x1b]2;\x9b"),
+            (b"\x1bPq\x9b", b"\x1bPq\x9b"),
+            (b"\x1b_a\x9fb", b"\x1b_a\x9fb"),
+        ];
+        for &(input, expected) in cases {
+            tracker.reset();
+            tracker.append(Pending::Vt, input);
+            let out = tracker.to_bytes();
+            assert_eq!(out, expected, "input={input:?}");
+            assert_eq!(validate(&out), Ok(()));
+        }
+
+        tracker.reset();
+        tracker.append(Pending::Vt, b"\x1b_hello");
+        tracker.append(Pending::Vt, b"\x9b");
+        tracker.append(Pending::Vt, b"3");
+        assert_eq!(tracker.to_bytes(), b"\x1b[3");
     }
 
     // Ghostty: test "validate matches its documented examples"
     fn validate_matches_documented_examples() {
-        panic!("TODO(T0): stream_continuation::validate not yet implemented");
+        use nd7term::stream_continuation::{ValidateError, validate};
+        assert_eq!(validate(b""), Ok(()));
+        assert_eq!(validate(b"\x1b[31"), Ok(()));
+        assert_eq!(validate(b"\x1b[31m"), Err(ValidateError::NoPendingState));
+        assert_eq!(
+            validate(b"A\x1b[31"),
+            Err(ValidateError::NonCanonicalContinuation)
+        );
+        assert_eq!(
+            validate(b"\x1b_G\x9b1"),
+            Err(ValidateError::NonCanonicalContinuation)
+        );
+        assert_eq!(
+            validate(b"\x1b[3\x071"),
+            Err(ValidateError::ReplayWouldCommit)
+        );
     }
 
     // Ghostty: test "validate rejects C1 introducers as non-canonical"
     fn validate_rejects_c1_introducers_as_non_canonical() {
-        panic!("TODO(T0): stream_continuation::validate not yet implemented");
+        use nd7term::stream_continuation::{ValidateError, validate};
+        assert_eq!(validate(b"\x9b"), Err(ValidateError::NoPendingState));
+        assert_eq!(
+            validate(b"\x1b_hello\x9b"),
+            Err(ValidateError::NonCanonicalContinuation)
+        );
+        assert_eq!(
+            validate(b"\x1b[1\x9b2"),
+            Err(ValidateError::NonCanonicalContinuation)
+        );
+        assert_eq!(validate(b"\x1b]2;\x9b"), Ok(()));
+        assert_eq!(validate(b"\x1bPq\x9b"), Ok(()));
     }
 
     // Ghostty: test "tracker cap, reset, and broken recovery"
     fn tracker_cap_reset_and_broken_recovery() {
-        panic!("TODO(T0): stream_continuation::Tracker cap/recovery not yet implemented");
+        use nd7term::stream_continuation::{Pending, Tracker};
+        let mut tracker = Tracker::new(4);
+
+        tracker.append(Pending::Vt, b"\x1b[123");
+        assert!(tracker.is_broken());
+
+        tracker.append(Pending::Vt, b"4");
+        assert!(tracker.is_broken());
+        assert_eq!(tracker.raw_len(), 0);
+
+        tracker.reset();
+        tracker.append(Pending::Vt, b"\x1b[1");
+        tracker.append(Pending::Vt, b"23");
+        assert!(tracker.is_broken());
+
+        tracker.append(Pending::Vt, b"\x1b[");
+        assert!(!tracker.is_broken());
+        assert_eq!(tracker.to_bytes(), b"\x1b[");
+
+        tracker.append(Pending::Vt, b"\x1b[123");
+        assert!(tracker.is_broken());
+        tracker.reset();
+        assert!(!tracker.is_broken());
+        assert!(tracker.to_bytes().is_empty());
     }
 
     // Ghostty: test "tracker reports writer failure and defers allocation failure"
     fn tracker_reports_writer_failure_and_defers_allocation_failure() {
-        panic!("TODO(T0): stream_continuation::Tracker error handling not yet implemented");
+        use nd7term::stream_continuation::{Pending, Tracker};
+        struct SmallWriter {
+            cap: usize,
+            len: usize,
+        }
+        impl std::io::Write for SmallWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.len + buf.len() > self.cap {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "buffer full",
+                    ));
+                }
+                self.len += buf.len();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut tracker = Tracker::new(64);
+        tracker.append(Pending::Vt, b"\x1b[");
+        let mut writer = SmallWriter { cap: 1, len: 0 };
+        assert!(tracker.write(&mut writer).is_err());
+
+        let mut failing = Tracker::new_failing_once(64);
+        assert!(!failing.is_broken());
+        failing.append(Pending::Vt, b"\x1b[");
+        assert!(failing.is_broken());
     }
 }

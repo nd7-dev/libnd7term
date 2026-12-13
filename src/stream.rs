@@ -54,6 +54,12 @@ impl Utf8Decoder {
         self.state == ACCEPT_STATE
     }
 
+    /// Raw internal DFA state byte (`0` = ground / accept).
+    #[inline]
+    pub const fn state_raw(&self) -> u8 {
+        self.state
+    }
+
     /// Feed one byte, returning `(Option<char>, consumed)`.
     ///
     /// When `consumed == false`, an in-progress multi-byte sequence was aborted
