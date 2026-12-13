@@ -5,10 +5,13 @@
 //! See `THIRD_PARTY_NOTICES`.
 
 use core::ffi::c_void;
+use core::mem::size_of;
 use core::ptr;
 
 use nd7term::grid::{Config, Page, Style, StyleColor, Terminal};
+use nd7term::stream::{BoundarySet, EndReason, Introducer, StringKind};
 
+use crate::core_api::ghostty_alloc;
 use crate::types::*;
 
 /// Internal handle backing `GhosttyTerminal`.
@@ -152,6 +155,9 @@ pub unsafe extern "C" fn ghostty_terminal_get(
                 *out.cast::<usize>() = term.scrollback_rows();
             }
             GHOSTTY_TERMINAL_DATA_VT_GROUND => *out.cast::<bool>() = term.is_vt_ground(),
+            GHOSTTY_TERMINAL_DATA_CONTINUATION_MAX_BYTES => {
+                *out.cast::<usize>() = term.continuation_max_bytes();
+            }
             GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS => return GHOSTTY_UNSUPPORTED,
             GHOSTTY_TERMINAL_DATA_MEMORY_USAGE => {
                 let usage = out.cast::<GhosttyTerminalMemoryUsage>();
@@ -515,4 +521,269 @@ pub unsafe extern "C" fn ghostty_grid_ref_style(
 #[unsafe(no_mangle)]
 pub extern "C" fn ghostty_unicode_codepoint_width(cp: u32) -> u8 {
     nd7term::width::codepoint_width(cp)
+}
+
+/// Set a terminal option (`NULL` value restores the option's default).
+///
+/// # Safety
+/// `terminal` must be valid when non-null; `value` must point to the documented type when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_terminal_set(
+    terminal: GhosttyTerminal,
+    option: GhosttyTerminalOption,
+    value: *const c_void,
+) -> GhosttyResult {
+    if option.0 < 0 || option.0 > GHOSTTY_TERMINAL_OPT_RESIZE_WINDOW.0 {
+        return GHOSTTY_UNSUPPORTED;
+    }
+    if option == GHOSTTY_TERMINAL_OPT_INVALID || terminal.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    // SAFETY: Caller guarantees `terminal` is a live `TerminalHandle`.
+    let handle = unsafe { &mut *terminal.cast::<TerminalHandle>() };
+
+    match option {
+        GHOSTTY_TERMINAL_OPT_CONTINUATION_MAX_BYTES => {
+            let max_bytes = if value.is_null() {
+                0
+            } else {
+                // SAFETY: `CONTINUATION_MAX_BYTES` takes `*const usize`.
+                unsafe { *value.cast::<usize>() }
+            };
+            handle.term.set_continuation_max_bytes(max_bytes);
+            GHOSTTY_SUCCESS
+        }
+        _ => GHOSTTY_UNSUPPORTED,
+    }
+}
+
+/// Feed VT bytes until one of the requested `boundaries` is reached.
+///
+/// # Safety
+/// `out` must point to a `GhosttyTerminalWriteStop` with `size` initialized;
+/// `data` must be readable for `len` bytes when `len > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_terminal_vt_write_until(
+    terminal: GhosttyTerminal,
+    data: *const u8,
+    len: usize,
+    boundaries: u32,
+    out: *mut GhosttyTerminalWriteStop,
+) -> GhosttyResult {
+    if out.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    // SAFETY: Caller guarantees `out` points to storage with at least `size_of::<usize>()` bytes.
+    let out_size = unsafe { (*out).size };
+    if out_size < size_of::<usize>() || out_size > size_of::<GhosttyTerminalWriteStop>() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+
+    // Zero output fields while preserving caller's `size` field.
+    let zeroed = GhosttyTerminalWriteStop {
+        size: out_size,
+        consumed: 0,
+        reached: 0,
+        kind: GHOSTTY_TERMINAL_STRING_KIND_APC,
+        introducer: GHOSTTY_TERMINAL_STRING_INTRODUCER_ESC,
+        end: GHOSTTY_TERMINAL_STRING_END_ST_ESC,
+        byte: 0,
+    };
+    // SAFETY: `out` has `out_size` writable bytes (validated <= struct size).
+    unsafe {
+        ptr::copy_nonoverlapping(
+            (&zeroed as *const GhosttyTerminalWriteStop).cast::<u8>(),
+            out.cast::<u8>(),
+            out_size,
+        );
+    }
+
+    if terminal.is_null() || (data.is_null() && len > 0) {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    let Some(requested) = BoundarySet::from_bits(boundaries) else {
+        return GHOSTTY_INVALID_VALUE;
+    };
+
+    // SAFETY: Caller guarantees `terminal` is a live `TerminalHandle`.
+    let handle = unsafe { &mut *terminal.cast::<TerminalHandle>() };
+    let input: &[u8] = if len == 0 {
+        &[]
+    } else {
+        // SAFETY: Caller guarantees `data` is readable for `len` bytes.
+        unsafe { core::slice::from_raw_parts(data, len) }
+    };
+
+    let Some(stop) = handle.term.feed_until(input, requested) else {
+        let mut res = zeroed;
+        res.consumed = len;
+        // SAFETY: `out` has `out_size` writable bytes.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                (&res as *const GhosttyTerminalWriteStop).cast::<u8>(),
+                out.cast::<u8>(),
+                out_size,
+            );
+        }
+        return GHOSTTY_NO_VALUE;
+    };
+
+    let mut res = zeroed;
+    res.consumed = stop.consumed;
+    res.reached = stop.reached.bits();
+    if let Some(st) = stop.start {
+        res.kind = match st.kind {
+            StringKind::Apc => GHOSTTY_TERMINAL_STRING_KIND_APC,
+            StringKind::Dcs => GHOSTTY_TERMINAL_STRING_KIND_DCS,
+            StringKind::Osc => GHOSTTY_TERMINAL_STRING_KIND_OSC,
+        };
+        res.introducer = match st.introducer {
+            Introducer::Esc => GHOSTTY_TERMINAL_STRING_INTRODUCER_ESC,
+            Introducer::C1 => GHOSTTY_TERMINAL_STRING_INTRODUCER_C1,
+        };
+        res.byte = st.byte;
+    }
+    // When a single byte both ends one string and starts another, the end's kind wins.
+    if let Some(en) = stop.end {
+        res.kind = match en.kind {
+            StringKind::Apc => GHOSTTY_TERMINAL_STRING_KIND_APC,
+            StringKind::Dcs => GHOSTTY_TERMINAL_STRING_KIND_DCS,
+            StringKind::Osc => GHOSTTY_TERMINAL_STRING_KIND_OSC,
+        };
+        res.end = match en.reason {
+            EndReason::StEsc => GHOSTTY_TERMINAL_STRING_END_ST_ESC,
+            EndReason::StC1 => GHOSTTY_TERMINAL_STRING_END_ST_C1,
+            EndReason::Cancelled => GHOSTTY_TERMINAL_STRING_END_CANCELLED,
+            EndReason::Aborted => GHOSTTY_TERMINAL_STRING_END_ABORTED,
+            EndReason::Bel => GHOSTTY_TERMINAL_STRING_END_BEL,
+        };
+        res.byte = en.byte;
+    }
+
+    // SAFETY: `out` has `out_size` writable bytes.
+    unsafe {
+        ptr::copy_nonoverlapping(
+            (&res as *const GhosttyTerminalWriteStop).cast::<u8>(),
+            out.cast::<u8>(),
+            out_size,
+        );
+    }
+    GHOSTTY_SUCCESS
+}
+
+/// Write the terminal's normalized replay-safe continuation to a `GhosttyWriter`.
+///
+/// # Safety
+/// `terminal` must be valid when non-null; `writer.write` must be a valid callback.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_terminal_continuation_write(
+    terminal: GhosttyTerminal,
+    writer: GhosttyWriter,
+) -> GhosttyResult {
+    let Some(write_fn) = writer.write else {
+        return GHOSTTY_INVALID_VALUE;
+    };
+    if terminal.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    // SAFETY: Caller guarantees `terminal` is a live `TerminalHandle`.
+    let handle = unsafe { &*terminal.cast::<TerminalHandle>() };
+    let Some(bytes) = handle.term.continuation_bytes() else {
+        return GHOSTTY_INVALID_VALUE;
+    };
+    if bytes.is_empty() {
+        return GHOSTTY_SUCCESS;
+    }
+    // SAFETY: Invoking caller-supplied writer callback with borrowed slice.
+    let ok = unsafe { write_fn(writer.userdata, bytes.as_ptr(), bytes.len()) };
+    if ok {
+        GHOSTTY_SUCCESS
+    } else {
+        GHOSTTY_IO_ERROR
+    }
+}
+
+/// Write the terminal's normalized replay-safe continuation into a caller buffer
+/// (or query required length when `buf` is NULL and `buf_len == 0`).
+///
+/// # Safety
+/// `out_written` must be non-null and writable; `buf` must be writable for `buf_len` bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_terminal_continuation_buf(
+    terminal: GhosttyTerminal,
+    buf: *mut u8,
+    buf_len: usize,
+    out_written: *mut usize,
+) -> GhosttyResult {
+    if out_written.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    // SAFETY: Caller guarantees `out_written` is writable.
+    unsafe { *out_written = 0 };
+    if (buf.is_null() && buf_len != 0) || terminal.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    // SAFETY: Caller guarantees `terminal` is a live `TerminalHandle`.
+    let handle = unsafe { &*terminal.cast::<TerminalHandle>() };
+    let Some(bytes) = handle.term.continuation_bytes() else {
+        return GHOSTTY_INVALID_VALUE;
+    };
+    // SAFETY: Caller guarantees `out_written` is writable.
+    unsafe { *out_written = bytes.len() };
+    if bytes.is_empty() {
+        return GHOSTTY_SUCCESS;
+    }
+    if buf.is_null() || buf_len < bytes.len() {
+        return GHOSTTY_OUT_OF_SPACE;
+    }
+    // SAFETY: `buf` has at least `bytes.len()` writable bytes and does not overlap `bytes`.
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
+    }
+    GHOSTTY_SUCCESS
+}
+
+/// Allocate and return the terminal's normalized replay-safe continuation
+/// (freed with `ghostty_free`).
+///
+/// # Safety
+/// `out_ptr` and `out_len` must be non-null and writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_terminal_continuation_alloc(
+    terminal: GhosttyTerminal,
+    allocator: *const GhosttyAllocator,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> GhosttyResult {
+    if out_ptr.is_null() || out_len.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    // SAFETY: Caller guarantees `out_ptr` and `out_len` are writable.
+    unsafe {
+        *out_ptr = ptr::null_mut();
+        *out_len = 0;
+    }
+    if terminal.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    // SAFETY: Caller guarantees `terminal` is a live `TerminalHandle`.
+    let handle = unsafe { &*terminal.cast::<TerminalHandle>() };
+    let Some(bytes) = handle.term.continuation_bytes() else {
+        return GHOSTTY_INVALID_VALUE;
+    };
+    if bytes.is_empty() {
+        return GHOSTTY_SUCCESS;
+    }
+    // SAFETY: Forwarding allocator to `ghostty_alloc`.
+    let dst = unsafe { ghostty_alloc(allocator, bytes.len()) };
+    if dst.is_null() {
+        return GHOSTTY_OUT_OF_MEMORY;
+    }
+    // SAFETY: `dst` points to `bytes.len()` freshly allocated writable bytes.
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+        *out_ptr = dst;
+        *out_len = bytes.len();
+    }
+    GHOSTTY_SUCCESS
 }

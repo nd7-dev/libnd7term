@@ -9,7 +9,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use crate::parser::{Csi, Esc};
-use crate::stream::{Handler, Stream};
+use crate::stream::{BoundarySet, Handler, Stop, Stream};
 use crate::width::codepoint_width;
 
 /// Default rows allocated per standard page.
@@ -524,6 +524,31 @@ impl Terminal {
         let mut stream = core::mem::take(&mut self.stream);
         stream.feed(bytes, self);
         self.stream = stream;
+    }
+
+    /// Feed raw VT bytes until one of the requested `boundaries` is reached.
+    pub fn feed_until(&mut self, bytes: &[u8], boundaries: BoundarySet) -> Option<Stop> {
+        let mut stream = core::mem::take(&mut self.stream);
+        let stop = stream.feed_until(bytes, boundaries, self);
+        self.stream = stream;
+        stop
+    }
+
+    /// Configure the terminal stream's continuation byte cap (`0` disables tracking).
+    /// Setting a new cap starts fresh tracking from the next feed.
+    pub fn set_continuation_max_bytes(&mut self, max_bytes: usize) {
+        self.stream.enable_continuation(max_bytes);
+    }
+
+    /// Return the configured continuation byte cap (`0` when disabled).
+    #[inline]
+    pub fn continuation_max_bytes(&self) -> usize {
+        self.stream.continuation_max_bytes()
+    }
+
+    /// Return normalized continuation bytes, or `None` if tracking is disabled or broken.
+    pub fn continuation_bytes(&self) -> Option<Vec<u8>> {
+        self.stream.continuation_bytes()
     }
 
     /// Locate `(page_index, page_local_y)` for a screen-absolute row `screen_y`

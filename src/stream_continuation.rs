@@ -280,6 +280,12 @@ impl Tracker {
         }
     }
 
+    /// Configured maximum byte cap for retained continuation bytes.
+    #[inline]
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
     /// True if tracking overflowed `max_bytes` or failed to allocate and has not yet recovered.
     #[inline]
     pub fn is_broken(&self) -> bool {

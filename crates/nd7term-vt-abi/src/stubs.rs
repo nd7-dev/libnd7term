@@ -1149,34 +1149,6 @@ pub unsafe extern "C" fn ghostty_snapshot_encode_buf(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_terminal_continuation_alloc(
-    _terminal: GhosttyTerminal,
-    _allocator: *const GhosttyAllocator,
-    _out_ptr: *mut *mut u8,
-    _out_len: *mut usize,
-) -> GhosttyResult {
-    GHOSTTY_UNSUPPORTED
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_terminal_continuation_buf(
-    _terminal: GhosttyTerminal,
-    _buf: *mut u8,
-    _buf_len: usize,
-    _out_written: *mut usize,
-) -> GhosttyResult {
-    GHOSTTY_UNSUPPORTED
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_terminal_continuation_write(
-    _terminal: GhosttyTerminal,
-    _writer: GhosttyWriter,
-) -> GhosttyResult {
-    GHOSTTY_UNSUPPORTED
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ghostty_terminal_grid_ref_track(
     _terminal: GhosttyTerminal,
     _point: GhosttyPoint,
@@ -1304,26 +1276,6 @@ pub unsafe extern "C" fn ghostty_terminal_selection_ordered(
     _selection: *const GhosttySelection,
     _desired: GhosttySelectionOrder,
     _out_selection: *mut GhosttySelection,
-) -> GhosttyResult {
-    GHOSTTY_UNSUPPORTED
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_terminal_set(
-    _terminal: GhosttyTerminal,
-    _option: GhosttyTerminalOption,
-    _value: *const core::ffi::c_void,
-) -> GhosttyResult {
-    GHOSTTY_UNSUPPORTED
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_terminal_vt_write_until(
-    _terminal: GhosttyTerminal,
-    _data: *const u8,
-    _len: usize,
-    _boundaries: u32,
-    _out: *mut GhosttyTerminalWriteStop,
 ) -> GhosttyResult {
     GHOSTTY_UNSUPPORTED
 }

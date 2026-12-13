@@ -469,6 +469,12 @@ impl Stream {
         self.continuation.is_some()
     }
 
+    /// Configured continuation byte cap (`0` when disabled).
+    #[inline]
+    pub fn continuation_max_bytes(&self) -> usize {
+        self.continuation.as_ref().map_or(0, Tracker::max_bytes)
+    }
+
     /// True if continuation tracking is enabled and currently broken (exceeded cap or OOM).
     #[inline]
     pub fn continuation_broken(&self) -> bool {
