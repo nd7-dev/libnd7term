@@ -3169,10 +3169,12 @@ impl Terminal {
                         CellWide::Narrow | CellWide::Wide => {}
                     }
                     let cp = cell.cp();
+                    if cp != 0 {
+                        has_text = true;
+                    }
                     if cp == 0 || (trim && cp == 0x20) {
                         s.push(' ');
                     } else {
-                        has_text = true;
                         let ch = char::from_u32(cp).unwrap_or('\u{FFFD}');
                         s.push(ch);
                         if cell.has_grapheme()
@@ -3604,7 +3606,7 @@ impl ActionHandler for Terminal {
                 bank,
                 charset,
                 locking,
-            } => self.charset.invoke(bank, charset, !locking),
+            } => self.charset.invoke(bank, charset, locking),
             Action::Linefeed => self.linefeed(),
             Action::Index => self.index(),
             Action::CarriageReturn => self.carriage_return(),
