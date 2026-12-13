@@ -740,20 +740,21 @@ impl Parser {
                 sink.esc_dispatch(esc);
             }
             TransitionAction::CsiDispatch => {
-                if self.param_acc_has_digits || self.params_len > 0 {
-                    let idx = self.params_len as usize;
-                    if idx < MAX_PARAMS {
+                // Match Ghostty (`Parser.zig`): ignore CSI when parameter count reaches MAX_PARAMS.
+                if (self.params_len as usize) < MAX_PARAMS {
+                    if self.param_acc_has_digits || self.params_len > 0 {
+                        let idx = self.params_len as usize;
                         self.params[idx] = self.param_acc;
                         self.params_len += 1;
                     }
+                    let csi = Csi {
+                        intermediates: &self.intermediates[..self.intermediates_len as usize],
+                        params: &self.params[..self.params_len as usize],
+                        params_sep: self.params_sep,
+                        final_byte: byte,
+                    };
+                    sink.csi_dispatch(csi);
                 }
-                let csi = Csi {
-                    intermediates: &self.intermediates[..self.intermediates_len as usize],
-                    params: &self.params[..self.params_len as usize],
-                    params_sep: self.params_sep,
-                    final_byte: byte,
-                };
-                sink.csi_dispatch(csi);
             }
             TransitionAction::Put => {
                 if self.dcs_bytes < MAX_DCS_LEN {
@@ -897,6 +898,20 @@ mod tests {
     fn caps_params_and_intermediates() {
         let mut p = Parser::new();
         let mut s = RecordSink::default();
+        // Exactly MAX_PARAMS dispatches cleanly.
+        let mut exact = b"\x1b[".to_vec();
+        for i in 0..MAX_PARAMS as u16 {
+            if i > 0 {
+                exact.push(b';');
+            }
+            exact.extend_from_slice(i.to_string().as_bytes());
+        }
+        exact.push(b'm');
+        p.advance_slice(&exact, &mut s);
+        assert_eq!(s.csis.len(), 1);
+        assert_eq!(s.csis[0].1.len(), MAX_PARAMS);
+
+        // Exceeding MAX_PARAMS drops the CSI dispatch (matching Ghostty's Parser.zig).
         let mut seq = b"\x1b[".to_vec();
         for i in 0..40u16 {
             if i > 0 {
@@ -907,7 +922,6 @@ mod tests {
         seq.push(b'm');
         p.advance_slice(&seq, &mut s);
         assert_eq!(s.csis.len(), 1);
-        assert_eq!(s.csis[0].1.len(), MAX_PARAMS);
 
         // Intermediates capped at MAX_INTERMEDIATES
         p.advance_slice(b"\x1b !\"#$%&0", &mut s);

@@ -372,24 +372,11 @@ impl Page {
         &mut self.cells[start..start + usize::from(self.cols)]
     }
 
-    /// Return the full `Style` of the cell at `(x, y)` (resolving inline bg cells too).
+    /// Return the style-table `Style` of the cell at `(x, y)` (matching Ghostty's
+    /// `grid_ref_style`, which looks up `cell.style_id` without expanding inline BCE colors).
     pub fn cell_style(&self, x: u16, y: u16) -> Option<Style> {
         let cell = self.cell(x, y)?;
-        match cell.content_tag() {
-            2 => Some(Style {
-                bg: StyleColor::Palette(((cell.0 >> 2) & 0xFF) as u8),
-                ..Style::default()
-            }),
-            3 => Some(Style {
-                bg: StyleColor::Rgb(
-                    ((cell.0 >> 2) & 0xFF) as u8,
-                    ((cell.0 >> 10) & 0xFF) as u8,
-                    ((cell.0 >> 18) & 0xFF) as u8,
-                ),
-                ..Style::default()
-            }),
-            _ => Some(self.styles.get(cell.style_id())),
-        }
+        Some(self.styles.get(cell.style_id()))
     }
 
     #[inline]
