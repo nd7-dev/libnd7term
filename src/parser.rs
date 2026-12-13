@@ -740,8 +740,10 @@ impl Parser {
                 sink.esc_dispatch(esc);
             }
             TransitionAction::CsiDispatch => {
-                // Match Ghostty (`Parser.zig`): ignore CSI when parameter count reaches MAX_PARAMS.
-                if (self.params_len as usize) < MAX_PARAMS {
+                // Match Ghostty (`Parser.zig`): ignore CSI when parameter count reaches MAX_PARAMS,
+                // or when colon sub-parameter separators are used on a non-'m' final byte.
+                if (self.params_len as usize) < MAX_PARAMS && (byte == b'm' || self.params_sep == 0)
+                {
                     if self.param_acc_has_digits || self.params_len > 0 {
                         let idx = self.params_len as usize;
                         self.params[idx] = self.param_acc;

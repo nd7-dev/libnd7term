@@ -339,7 +339,6 @@ c_abi::unicode::grapheme_width_emoji_sequence
 c_abi::unicode::grapheme_width_empty
 c_abi::unicode::grapheme_width_null_width
 c_abi::unicode::grapheme_width_out_of_range
-t0::parser::csi_colon_for_non_m_final
 t0::stream::ansi_set_mode_and_reset_mode
 t0::stream::ansi_set_mode_and_reset_mode_unknown_value
 t0::stream::change_window_title_with_invalid_utf8
