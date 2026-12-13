@@ -19,6 +19,7 @@ fn command_type_of(cmd: &OscCommand) -> GhosttyOscCommandType {
     match cmd {
         OscCommand::ChangeWindowTitle(_) => GHOSTTY_OSC_COMMAND_CHANGE_WINDOW_TITLE,
         OscCommand::ChangeWindowIcon(_) => GHOSTTY_OSC_COMMAND_CHANGE_WINDOW_ICON,
+        OscCommand::ColorOperation { .. } => GHOSTTY_OSC_COMMAND_COLOR_OPERATION,
         OscCommand::SemanticPrompt(_) => GHOSTTY_OSC_COMMAND_SEMANTIC_PROMPT,
         OscCommand::ClipboardContents { .. } => GHOSTTY_OSC_COMMAND_CLIPBOARD_CONTENTS,
         OscCommand::KittyClipboard { .. } => GHOSTTY_OSC_COMMAND_KITTY_CLIPBOARD_PROTOCOL,

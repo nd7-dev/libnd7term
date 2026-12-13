@@ -8,7 +8,7 @@
 //! (commit `58deb5fb92503433c9da25047f9e7932b0ef1a2c`, MIT).
 //! See `THIRD_PARTY_NOTICES`.
 
-use crate::osc::{OscCommand, OscParser, Terminator};
+use crate::osc::{ColorRequest, OscCommand, OscParser, Terminator};
 use crate::parser::{Csi, Dcs, Esc};
 use crate::sgr::SgrParser;
 use crate::stream::{BoundarySet, Handler, Stop, Stream};
@@ -643,6 +643,10 @@ pub enum Action<'a> {
     },
     MouseShape(&'a [u8]),
     MouseShapeReset,
+    ColorOperation {
+        requests: &'a [ColorRequest],
+        terminator: Terminator,
+    },
     SemanticPrompt(&'a [u8]),
     ProgramStatus(&'a [u8]),
     OscUnknown {
@@ -1623,6 +1627,15 @@ fn dispatch_osc(cmd: &OscCommand, handler: &mut impl ActionHandler) {
         }
         OscCommand::ChangeWindowIcon(_) => {
             // OSC 1 (change window icon) is ignored in Ghostty's stream dispatch.
+        }
+        OscCommand::ColorOperation {
+            requests,
+            terminator,
+        } => {
+            handler.handle(Action::ColorOperation {
+                requests,
+                terminator: *terminator,
+            });
         }
         OscCommand::ReportPwd(url) => {
             handler.handle(Action::ReportPwd(url));

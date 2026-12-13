@@ -9,10 +9,13 @@ use core::mem::size_of;
 use core::ptr;
 
 use nd7term::action::{Mode, ResizeWindow};
+use nd7term::color::{DEFAULT_PALETTE, Palette};
 use nd7term::grid::{
     ColorScheme, Config, DEFAULT_MAX_SCROLLBACK_BYTES, DeviceAttributes, Effects, Page, ScreenId,
     ScrollViewport, Style, StyleColor, Terminal, TrackedPin,
 };
+
+use crate::color_api::{rgb_from_c, rgb_to_c};
 use nd7term::modes::{ModeTag, default_configurable};
 use nd7term::size_report::{self, Size as SizeReportSize, Style as SizeReportStyle};
 use nd7term::stream::{BoundarySet, EndReason, Introducer, StringKind};
@@ -522,6 +525,54 @@ pub unsafe extern "C" fn ghostty_terminal_get(
             }
             GHOSTTY_TERMINAL_DATA_MODIFY_OTHER_KEYS_STATE_2 => {
                 *out.cast::<bool>() = term.modify_other_keys_2();
+            }
+            GHOSTTY_TERMINAL_DATA_COLOR_FOREGROUND => {
+                let Some(c) = term.colors().foreground.get() else {
+                    return GHOSTTY_NO_VALUE;
+                };
+                *out.cast::<GhosttyColorRgb>() = rgb_to_c(c);
+            }
+            GHOSTTY_TERMINAL_DATA_COLOR_BACKGROUND => {
+                let Some(c) = term.colors().background.get() else {
+                    return GHOSTTY_NO_VALUE;
+                };
+                *out.cast::<GhosttyColorRgb>() = rgb_to_c(c);
+            }
+            GHOSTTY_TERMINAL_DATA_COLOR_CURSOR => {
+                let Some(c) = term.colors().cursor.get() else {
+                    return GHOSTTY_NO_VALUE;
+                };
+                *out.cast::<GhosttyColorRgb>() = rgb_to_c(c);
+            }
+            GHOSTTY_TERMINAL_DATA_COLOR_PALETTE => {
+                let dst = out.cast::<GhosttyColorRgb>();
+                for (i, c) in term.colors().palette.current.iter().enumerate() {
+                    *dst.add(i) = rgb_to_c(*c);
+                }
+            }
+            GHOSTTY_TERMINAL_DATA_COLOR_FOREGROUND_DEFAULT => {
+                let Some(c) = term.colors().foreground.default else {
+                    return GHOSTTY_NO_VALUE;
+                };
+                *out.cast::<GhosttyColorRgb>() = rgb_to_c(c);
+            }
+            GHOSTTY_TERMINAL_DATA_COLOR_BACKGROUND_DEFAULT => {
+                let Some(c) = term.colors().background.default else {
+                    return GHOSTTY_NO_VALUE;
+                };
+                *out.cast::<GhosttyColorRgb>() = rgb_to_c(c);
+            }
+            GHOSTTY_TERMINAL_DATA_COLOR_CURSOR_DEFAULT => {
+                let Some(c) = term.colors().cursor.default else {
+                    return GHOSTTY_NO_VALUE;
+                };
+                *out.cast::<GhosttyColorRgb>() = rgb_to_c(c);
+            }
+            GHOSTTY_TERMINAL_DATA_COLOR_PALETTE_DEFAULT => {
+                let dst = out.cast::<GhosttyColorRgb>();
+                for (i, c) in term.colors().palette.original.iter().enumerate() {
+                    *dst.add(i) = rgb_to_c(*c);
+                }
             }
             GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS => return GHOSTTY_UNSUPPORTED,
             GHOSTTY_TERMINAL_DATA_MEMORY_USAGE => {
@@ -1471,6 +1522,51 @@ pub unsafe extern "C" fn ghostty_terminal_set(
                 unsafe { *value.cast::<usize>() }
             };
             handle.term.set_continuation_max_bytes(max_bytes);
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND => {
+            let color = if value.is_null() {
+                None
+            } else {
+                // SAFETY: `COLOR_FOREGROUND` takes `*const GhosttyColorRgb`.
+                Some(rgb_from_c(unsafe { *value.cast::<GhosttyColorRgb>() }))
+            };
+            handle.term.set_default_foreground(color);
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND => {
+            let color = if value.is_null() {
+                None
+            } else {
+                // SAFETY: `COLOR_BACKGROUND` takes `*const GhosttyColorRgb`.
+                Some(rgb_from_c(unsafe { *value.cast::<GhosttyColorRgb>() }))
+            };
+            handle.term.set_default_background(color);
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_TERMINAL_OPT_COLOR_CURSOR => {
+            let color = if value.is_null() {
+                None
+            } else {
+                // SAFETY: `COLOR_CURSOR` takes `*const GhosttyColorRgb`.
+                Some(rgb_from_c(unsafe { *value.cast::<GhosttyColorRgb>() }))
+            };
+            handle.term.set_default_cursor(color);
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_TERMINAL_OPT_COLOR_PALETTE => {
+            let pal = if value.is_null() {
+                None
+            } else {
+                let mut p: Palette = DEFAULT_PALETTE;
+                let src = value.cast::<GhosttyColorRgb>();
+                for (i, dst) in p.iter_mut().enumerate() {
+                    // SAFETY: `COLOR_PALETTE` takes a pointer to 256 `GhosttyColorRgb` entries.
+                    *dst = rgb_from_c(unsafe { *src.add(i) });
+                }
+                Some(p)
+            };
+            handle.term.set_default_palette(pal);
             GHOSTTY_SUCCESS
         }
         _ => GHOSTTY_UNSUPPORTED,

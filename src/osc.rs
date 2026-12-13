@@ -4,6 +4,8 @@
 //! (commit `58deb5fb92503433c9da25047f9e7932b0ef1a2c`, MIT).
 //! See `THIRD_PARTY_NOTICES`.
 
+use crate::color::Rgb;
+
 /// Inline buffer cap for standard OSC sequences (matches Ghostty `osc.zig::MAX_BUF`).
 pub const MAX_BUF: usize = 2048;
 
@@ -25,6 +27,34 @@ impl Terminator {
     pub const fn from_byte(byte: u8) -> Self {
         if byte == 0x07 { Self::Bel } else { Self::St }
     }
+
+    #[inline]
+    pub const fn as_bytes(self) -> &'static [u8] {
+        match self {
+            Self::Bel => b"\x07",
+            Self::St => b"\x1b\\",
+        }
+    }
+}
+
+/// Target of an OSC 4/5/10..19/104/105/110..119 color operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorTarget {
+    Palette(u8),
+    /// Dynamic color code `10..=19` (10 = fg, 11 = bg, 12 = cursor, ...).
+    Dynamic(u8),
+    /// XTerm special color `0..=4` (bold/underline/blink/reverse/italic).
+    Special(u8),
+}
+
+/// Individual request inside an OSC color operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorRequest {
+    Set(ColorTarget, Rgb),
+    Reset(ColorTarget),
+    Query(ColorTarget),
+    ResetPalette,
+    ResetSpecial,
 }
 
 /// Parsed OSC command produced by `OscParser::end`.
@@ -34,6 +64,11 @@ pub enum OscCommand {
     ChangeWindowTitle(Vec<u8>),
     /// OSC 1: set window icon name.
     ChangeWindowIcon(Vec<u8>),
+    /// OSC 4/5/10..19/104/105/110..119: color query/set/reset operations.
+    ColorOperation {
+        requests: Vec<ColorRequest>,
+        terminator: Terminator,
+    },
     /// OSC 7: report current working directory.
     ReportPwd(Vec<u8>),
     /// OSC 8: start hyperlink (`id` optional, `uri` non-empty).
@@ -208,6 +243,26 @@ impl OscParser {
                     Some(OscCommand::ChangeWindowIcon(payload.to_vec()))
                 }
             }
+            Some(op @ (4 | 5 | 10..=19)) if semi.is_some() => {
+                if self.overflowed {
+                    None
+                } else {
+                    Some(OscCommand::ColorOperation {
+                        requests: parse_color_op(op, payload),
+                        terminator,
+                    })
+                }
+            }
+            Some(op @ (104 | 105 | 110..=119)) => {
+                if self.overflowed {
+                    None
+                } else {
+                    Some(OscCommand::ColorOperation {
+                        requests: parse_color_op(op, payload),
+                        terminator,
+                    })
+                }
+            }
             Some(7) if semi.is_some() => {
                 if self.overflowed {
                     None
@@ -374,6 +429,85 @@ fn parse_osc_777(payload: &[u8]) -> Option<OscCommand> {
         title: rest[..semi].to_vec(),
         body: rest[semi + 1..].to_vec(),
     })
+}
+
+fn parse_color_op(op: u32, payload: &[u8]) -> Vec<ColorRequest> {
+    // Match Zig `std.mem.tokenizeScalar(u8, buf, ';')` (skips empty tokens).
+    let mut tokens = payload.split(|&b| b == b';').filter(|s| !s.is_empty());
+    let mut out = Vec::new();
+    match op {
+        4 | 5 => {
+            while let (Some(c_str), Some(spec_str)) = (tokens.next(), tokens.next()) {
+                let Some(color) = parse_u32_ascii(c_str) else {
+                    break;
+                };
+                let target = if op == 5 {
+                    if color <= 4 {
+                        ColorTarget::Special(color as u8)
+                    } else {
+                        break;
+                    }
+                } else if color <= 255 {
+                    ColorTarget::Palette(color as u8)
+                } else if color <= 260 {
+                    ColorTarget::Special((color - 256) as u8)
+                } else {
+                    break;
+                };
+                if spec_str == b"?" {
+                    out.push(ColorRequest::Query(target));
+                } else if let Some(rgb) = Rgb::parse(spec_str) {
+                    out.push(ColorRequest::Set(target, rgb));
+                } else {
+                    break;
+                }
+            }
+        }
+        104 | 105 => {
+            for c_str in tokens {
+                let Some(color) = parse_u32_ascii(c_str) else {
+                    continue;
+                };
+                let target = if op == 105 {
+                    if color <= 4 {
+                        ColorTarget::Special(color as u8)
+                    } else {
+                        continue;
+                    }
+                } else if color <= 255 {
+                    ColorTarget::Palette(color as u8)
+                } else if color <= 260 {
+                    ColorTarget::Special((color - 256) as u8)
+                } else {
+                    continue;
+                };
+                out.push(ColorRequest::Reset(target));
+            }
+            if out.is_empty() {
+                out.push(if op == 104 {
+                    ColorRequest::ResetPalette
+                } else {
+                    ColorRequest::ResetSpecial
+                });
+            }
+        }
+        10..=19 => {
+            for (dyn_code, spec_str) in (op as u8..=19).zip(tokens) {
+                if spec_str == b"?" {
+                    out.push(ColorRequest::Query(ColorTarget::Dynamic(dyn_code)));
+                } else if let Some(rgb) = Rgb::parse(spec_str) {
+                    out.push(ColorRequest::Set(ColorTarget::Dynamic(dyn_code), rgb));
+                } else {
+                    break;
+                }
+            }
+        }
+        110..=119 if tokens.next().is_none() => {
+            out.push(ColorRequest::Reset(ColorTarget::Dynamic((op - 100) as u8)));
+        }
+        _ => {}
+    }
+    out
 }
 
 #[cfg(test)]

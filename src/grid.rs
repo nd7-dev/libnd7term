@@ -14,7 +14,9 @@ use crate::action::{
     SizeReportStyle as ActionSizeReportStyle,
 };
 use crate::charsets::{CharsetState, map_codepoint};
+use crate::color::{DynamicPalette, DynamicRgb, Palette, Rgb};
 use crate::modes::{ModeReport, ModeReportState, ModeState, ModeTag};
+use crate::osc::{ColorRequest, ColorTarget, Terminator as OscTerminator};
 use crate::sgr::{Attribute as SgrAttribute, Rgb as SgrRgb};
 use crate::size_report::{self, Size as SizeReportSize, Style as SizeReportStyle};
 use crate::stream::{BoundarySet, Stop};
@@ -1530,6 +1532,15 @@ enum ViewportState {
     Row(usize),
 }
 
+/// Dynamic terminal colors (fg, bg, cursor, and 256-entry palette with defaults & OSC overrides).
+#[derive(Debug, Clone, Default)]
+pub struct TerminalColors {
+    pub foreground: DynamicRgb,
+    pub background: DynamicRgb,
+    pub cursor: DynamicRgb,
+    pub palette: DynamicPalette,
+}
+
 /// Active terminal screen buffer (matching `GhosttyTerminalScreen`).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1728,6 +1739,8 @@ pub struct Terminal {
     modify_other_keys_2: bool,
     previous_char: Option<char>,
     active_hyperlink: Option<HyperlinkEntry>,
+    colors: TerminalColors,
+    colors_dirty: bool,
     dirty_rows: Vec<u64>,
     stream: ActionStream,
 }
@@ -1784,6 +1797,8 @@ impl Terminal {
             modify_other_keys_2: false,
             previous_char: None,
             active_hyperlink: None,
+            colors: TerminalColors::default(),
+            colors_dirty: false,
             dirty_rows: vec![0; dirty_words],
             stream: ActionStream::new(),
         }
@@ -2054,6 +2069,145 @@ impl Terminal {
     #[inline]
     pub fn scrolling_region(&self) -> ScrollingRegion {
         self.scrolling_region
+    }
+
+    /// Borrow the terminal's dynamic colors (fg, bg, cursor, palette).
+    #[inline]
+    pub fn colors(&self) -> &TerminalColors {
+        &self.colors
+    }
+
+    /// Set or clear the configured default foreground color (marks colors dirty).
+    pub fn set_default_foreground(&mut self, color: Option<Rgb>) {
+        self.colors.foreground.default = color;
+        self.colors_dirty = true;
+    }
+
+    /// Set or clear the configured default background color (marks colors dirty).
+    pub fn set_default_background(&mut self, color: Option<Rgb>) {
+        self.colors.background.default = color;
+        self.colors_dirty = true;
+    }
+
+    /// Set or clear the configured default cursor color (marks colors dirty).
+    pub fn set_default_cursor(&mut self, color: Option<Rgb>) {
+        self.colors.cursor.default = color;
+        self.colors_dirty = true;
+    }
+
+    /// Set or reset the configured default 256-color palette (marks colors dirty).
+    pub fn set_default_palette(&mut self, palette: Option<Palette>) {
+        match palette {
+            Some(p) => self.colors.palette.change_default(p),
+            None => self.colors.palette.reset_default(),
+        }
+        self.colors_dirty = true;
+    }
+
+    /// Take and clear the `colors_dirty` flag (consumed by render state updates).
+    #[inline]
+    pub fn take_colors_dirty(&mut self) -> bool {
+        core::mem::take(&mut self.colors_dirty)
+    }
+
+    /// Inspect whether terminal colors have changed since the last render sync.
+    #[inline]
+    pub fn colors_dirty(&self) -> bool {
+        self.colors_dirty
+    }
+
+    fn color_for_xterm(&self, target: ColorTarget) -> Option<Rgb> {
+        match target {
+            ColorTarget::Palette(i) => Some(self.colors.palette.current[usize::from(i)]),
+            ColorTarget::Dynamic(10) => self.colors.foreground.get(),
+            ColorTarget::Dynamic(11) => self.colors.background.get(),
+            ColorTarget::Dynamic(12) => self.colors.cursor.get(),
+            _ => None,
+        }
+    }
+
+    fn apply_color_operation(
+        &mut self,
+        requests: &[ColorRequest],
+        terminator: OscTerminator,
+        effects: Option<&mut dyn Effects>,
+    ) {
+        let mut response: Vec<u8> = Vec::new();
+        let can_reply = effects.as_ref().is_some_and(|e| e.has_write_pty());
+        for &req in requests {
+            match req {
+                ColorRequest::Set(target, rgb) => match target {
+                    ColorTarget::Palette(i) => {
+                        self.colors.palette.set(i, rgb);
+                        self.colors_dirty = true;
+                    }
+                    ColorTarget::Dynamic(10) => {
+                        self.colors.foreground.set(rgb);
+                        self.colors_dirty = true;
+                    }
+                    ColorTarget::Dynamic(11) => {
+                        self.colors.background.set(rgb);
+                        self.colors_dirty = true;
+                    }
+                    ColorTarget::Dynamic(12) => {
+                        self.colors.cursor.set(rgb);
+                        self.colors_dirty = true;
+                    }
+                    _ => {}
+                },
+                ColorRequest::Reset(target) => match target {
+                    ColorTarget::Palette(i) => {
+                        self.colors.palette.reset(i);
+                        self.colors_dirty = true;
+                    }
+                    ColorTarget::Dynamic(10) => {
+                        self.colors.foreground.reset();
+                        self.colors_dirty = true;
+                    }
+                    ColorTarget::Dynamic(11) => {
+                        self.colors.background.reset();
+                        self.colors_dirty = true;
+                    }
+                    ColorTarget::Dynamic(12) => {
+                        self.colors.cursor.reset();
+                        self.colors_dirty = true;
+                    }
+                    _ => {}
+                },
+                ColorRequest::ResetPalette => {
+                    if self.colors.palette.mask.count() > 0 {
+                        self.colors.palette.reset_all();
+                        self.colors_dirty = true;
+                    }
+                }
+                ColorRequest::ResetSpecial => {}
+                ColorRequest::Query(target) => {
+                    if !can_reply {
+                        continue;
+                    }
+                    let Some(c) = self.color_for_xterm(target) else {
+                        continue;
+                    };
+                    let encoded = c.encode_rgb16();
+                    match target {
+                        ColorTarget::Palette(i) => {
+                            response.extend_from_slice(format!("\x1b]4;{i};{encoded}").as_bytes());
+                            response.extend_from_slice(terminator.as_bytes());
+                        }
+                        ColorTarget::Dynamic(d @ 10..=12) => {
+                            response.extend_from_slice(format!("\x1b]{d};{encoded}").as_bytes());
+                            response.extend_from_slice(terminator.as_bytes());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if !response.is_empty()
+            && let Some(eff) = effects
+        {
+            eff.write_pty(&response);
+        }
     }
 
     /// Switch active screen (`Primary` <-> `Alternate`), returning `true` if the screen changed
@@ -2364,6 +2518,11 @@ impl Terminal {
         self.modify_other_keys_2 = false;
         self.previous_char = None;
         self.active_hyperlink = None;
+        self.colors.foreground.reset();
+        self.colors.background.reset();
+        self.colors.cursor.reset();
+        self.colors.palette.reset_all();
+        self.colors_dirty = true;
         for y in 0..self.rows {
             self.mark_active_dirty(y);
         }
@@ -5024,6 +5183,10 @@ impl Terminal {
                     effects.write_pty(reply);
                 }
             }
+            Action::ColorOperation {
+                requests,
+                terminator,
+            } => self.apply_color_operation(requests, terminator, Some(effects)),
             other => self.handle(other),
         }
     }
@@ -5054,7 +5217,8 @@ impl ActionHandler for EffectDispatch<'_> {
             | Action::DeviceStatus(_)
             | Action::XtVersion
             | Action::KittyKeyboardQuery
-            | Action::ModifyKeyQuery => self.term.handle_query_action(action, self.effects),
+            | Action::ModifyKeyQuery
+            | Action::ColorOperation { .. } => self.term.handle_query_action(action, self.effects),
             other => self.term.handle(other),
         }
     }
@@ -5228,6 +5392,10 @@ impl ActionHandler for Terminal {
                 self.active_hyperlink = None;
             }
             Action::SemanticPrompt(payload) => self.semantic_prompt(payload),
+            Action::ColorOperation {
+                requests,
+                terminator,
+            } => self.apply_color_operation(requests, terminator, None),
             _ => {}
         }
     }
