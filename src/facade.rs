@@ -21,7 +21,7 @@ impl Terminal {
     /// clipboard requests, resize requests, etc.).
     ///
     /// For zero-copy synchronous handling or custom query responses (DA, XTVERSION,
-    /// clipboard policy), use [`Terminal::feed_with_effects`] with a custom [`Effects`]
+    /// clipboard policy), use [`Terminal::feed_with_effects`] with a custom [`crate::Effects`]
     /// implementation instead.
     pub fn feed_events(&mut self, bytes: &[u8]) -> Vec<Event> {
         let mut collector = EventCollector::new();

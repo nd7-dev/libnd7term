@@ -54,6 +54,17 @@
 //! assert_eq!(term.encode_paste(b"hi"), b"\x1b[200~hi\x1b[201~");
 //! ```
 //!
+//! # Module overview
+//!
+//! Most Rust consumers (`nd7d`, `nd7-render`) only need the top-level re-exports
+//! ([`Terminal`], [`Config`], [`Event`], [`EventCollector`], [`Effects`],
+//! [`RenderState`], [`Selection`], [`TerminalSearch`], [`FormatterOptions`],
+//! [`SnapshotDecoder`]) and [`input`] (`key`, `mouse`, `paste`, `focus`).
+//!
+//! Lower-level protocol modules ([`parser`], [`stream`], [`action`], [`sgr`],
+//! [`osc`], [`modes`], [`clipboard`], [`unicode`], [`grid`]) remain public for
+//! custom embedders, fuzz harnesses, and `nd7term-vt-abi`.
+//!
 //! See `docs/DESIGN.md` for architecture, security defaults, and milestones.
 
 #![forbid(unsafe_code)]
@@ -81,6 +92,7 @@ pub mod sgr;
 pub mod size_report;
 pub mod snapshot;
 pub mod stream;
+#[doc(hidden)]
 pub mod stream_continuation;
 pub mod tabstops;
 pub mod unicode;

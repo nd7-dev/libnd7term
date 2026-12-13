@@ -12,7 +12,7 @@ use super::page::{
 };
 use super::types::{SavedCursor, ScreenId};
 
-/// Resize error returned by [`Terminal::resize`] when `cols == 0` or `rows == 0`.
+/// Resize error returned by [`crate::Terminal::resize`] when `cols == 0` or `rows == 0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvalidResize;
 

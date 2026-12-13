@@ -2,7 +2,7 @@
 //!
 //! `libnd7term` never performs OS I/O or acts on policy-bearing escape sequences
 //! (`AGENTS.md` §2). Embedders can either implement [`Effects`] directly for
-//! zero-copy synchronous handling or use [`EventCollector`] / [`Terminal::feed_events`]
+//! zero-copy synchronous handling or use [`EventCollector`] / [`crate::Terminal::feed_events`]
 //! to collect typed [`Event`] values from a VT byte slice.
 
 use crate::action::ResizeWindow;
