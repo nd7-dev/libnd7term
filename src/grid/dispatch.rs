@@ -5,8 +5,8 @@
 //! See `THIRD_PARTY_NOTICES`.
 
 use crate::action::{
-    Action, ActionHandler, CursorStyle, DeviceStatus, DeviceStatusRequest, Margin, Mode,
-    ModifyKeyFormat, ProtectedMode, SizeReportStyle as ActionSizeReportStyle,
+    Action, ActionHandler, CursorStyle, Margin, Mode, ModifyKeyFormat, ProtectedMode,
+    SizeReportStyle as ActionSizeReportStyle,
 };
 use crate::clipboard::{
     Base64Padding, ClipboardContent, ClipboardLocation, ClipboardReadReply, ClipboardReadRequest,
@@ -20,7 +20,7 @@ use crate::osc::Terminator as OscTerminator;
 use crate::size_report::{self, Style as SizeReportStyle};
 
 use super::Terminal;
-use super::effects::{ColorScheme, Effects};
+use super::effects::Effects;
 use super::page::{HyperlinkEntry, MAX_HYPERLINK_URI_LEN};
 use super::types::{MouseEventMode, MouseFormat, MouseShape, SwitchScreenMode};
 
@@ -122,7 +122,7 @@ impl Terminal {
         self.set_mode(mode, v);
     }
     /// Cursor position reported by CPR / DECXCPR (1-based `(row, col)` honoring origin mode).
-    fn cursor_report_pos(&self) -> (u16, u16) {
+    pub(super) fn cursor_report_pos(&self) -> (u16, u16) {
         if self.modes.get(Mode::Origin) {
             (
                 self.cursor_y.saturating_sub(self.scrolling_region.top) + 1,
@@ -234,53 +234,7 @@ impl Terminal {
                     effects.write_pty(&reply);
                 }
             }
-            Action::DeviceStatus(DeviceStatus { request, id }) => match request {
-                DeviceStatusRequest::OperatingStatus => effects.write_pty(b"\x1b[0n"),
-                DeviceStatusRequest::CursorPosition => {
-                    let (row, col) = self.cursor_report_pos();
-                    let reply = format!("\x1b[{row};{col}R");
-                    effects.write_pty(reply.as_bytes());
-                }
-                DeviceStatusRequest::CursorPositionExtended => {
-                    let (row, col) = self.cursor_report_pos();
-                    let reply = format!("\x1b[?{row};{col};1R");
-                    effects.write_pty(reply.as_bytes());
-                }
-                DeviceStatusRequest::PrinterStatus => effects.write_pty(b"\x1b[?13n"),
-                DeviceStatusRequest::UdkStatus => effects.write_pty(b"\x1b[?21n"),
-                DeviceStatusRequest::LocatorStatus => effects.write_pty(b"\x1b[?50n"),
-                DeviceStatusRequest::LocatorType => effects.write_pty(b"\x1b[?57;0n"),
-                DeviceStatusRequest::MacroSpace => effects.write_pty(b"\x1b[0*{"),
-                DeviceStatusRequest::DataIntegrity => effects.write_pty(b"\x1b[?70n"),
-                DeviceStatusRequest::MultipleSessions => effects.write_pty(b"\x1b[?83n"),
-                DeviceStatusRequest::KeyboardStatus => {
-                    let level = effects
-                        .device_attributes()
-                        .map_or(62, |a| a.primary_conformance_level);
-                    let reply: &[u8] = if level >= 64 {
-                        b"\x1b[?27;0;0;0n"
-                    } else if level >= 63 {
-                        b"\x1b[?27;0;0n"
-                    } else {
-                        b"\x1b[?27;0n"
-                    };
-                    effects.write_pty(reply);
-                }
-                DeviceStatusRequest::MemoryChecksum => {
-                    let reply = format!("\x1bP{id}!~0000\x1b\\");
-                    effects.write_pty(reply.as_bytes());
-                }
-                DeviceStatusRequest::ColorScheme => {
-                    if let Some(scheme) = effects.color_scheme() {
-                        let reply: &[u8] = match scheme {
-                            ColorScheme::Dark => b"\x1b[?997;1n",
-                            ColorScheme::Light => b"\x1b[?997;2n",
-                        };
-                        effects.write_pty(reply);
-                    }
-                }
-                DeviceStatusRequest::Visibility => {}
-            },
+            Action::DeviceStatus(status) => self.handle_device_status(status, effects),
             Action::XtVersion => {
                 let ver = effects.xtversion().unwrap_or_default();
                 let name = if ver.is_empty() {
