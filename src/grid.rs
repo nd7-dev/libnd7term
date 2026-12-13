@@ -1,0 +1,1421 @@
+//! Page-based terminal grid, SGR style interning, and prototype terminal state.
+//!
+//! Modelled on Ghostty's `src/terminal/{page,PageList,Screen,Terminal,sgr,style}.zig`
+//! at tag `vt-1.1.0` (commit `58deb5fb92503433c9da25047f9e7932b0ef1a2c`, MIT).
+//! Uses safe Rust (`Box<Page>` + `Vec`/index storage) with Ghostty-exact 64-bit
+//! `PackedCell` and `PackedRow` bit layouts so `nd7term-vt-abi` can expose
+//! stable page pointers in `GhosttyGridRef.node`. See `THIRD_PARTY_NOTICES`.
+
+use std::collections::{HashMap, VecDeque};
+
+use crate::parser::{Csi, Esc};
+use crate::stream::{Handler, Stream};
+use crate::width::codepoint_width;
+
+/// Default rows allocated per standard page.
+pub const PAGE_ROWS: u16 = 256;
+
+/// Default maximum scrollback pages in the S1 prototype (byte cap lands in T3).
+pub const DEFAULT_MAX_SCROLLBACK_PAGES: usize = 64;
+
+/// Style color representation matching `GhosttyStyleColor`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum StyleColor {
+    #[default]
+    None,
+    Palette(u8),
+    Rgb(u8, u8, u8),
+}
+
+/// Style attribute flags matching `GhosttyStyleFlags` exact bit layout.
+pub mod style_flags {
+    pub const BOLD: u16 = 1 << 0;
+    pub const ITALIC: u16 = 1 << 1;
+    pub const FAINT: u16 = 1 << 2;
+    pub const BLINK: u16 = 1 << 3;
+    pub const INVERSE: u16 = 1 << 4;
+    pub const INVISIBLE: u16 = 1 << 5;
+    pub const STRIKETHROUGH: u16 = 1 << 6;
+    pub const OVERLINE: u16 = 1 << 7;
+    pub const UNDERLINE_SHIFT: u16 = 8;
+    pub const UNDERLINE_MASK: u16 = 0x7 << UNDERLINE_SHIFT;
+}
+
+/// Complete cell style matching `GhosttyStyle`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Style {
+    pub fg: StyleColor,
+    pub bg: StyleColor,
+    pub underline_color: StyleColor,
+    pub flags: u16,
+}
+
+impl Style {
+    #[inline]
+    pub fn is_default(&self) -> bool {
+        self.fg == StyleColor::None
+            && self.bg == StyleColor::None
+            && self.underline_color == StyleColor::None
+            && (self.flags & 0x07FF) == 0
+    }
+
+    #[inline]
+    pub fn set_underline(&mut self, style: u8) {
+        self.flags = (self.flags & !style_flags::UNDERLINE_MASK)
+            | ((u16::from(style & 0x7)) << style_flags::UNDERLINE_SHIFT);
+    }
+
+    #[inline]
+    pub fn underline(&self) -> u8 {
+        ((self.flags & style_flags::UNDERLINE_MASK) >> style_flags::UNDERLINE_SHIFT) as u8
+    }
+}
+
+/// Cell width classification matching `GhosttyCellWide`.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellWide {
+    Narrow = 0,
+    Wide = 1,
+    SpacerTail = 2,
+    SpacerHead = 3,
+}
+
+/// Packed 64-bit terminal cell matching `GhosttyCell`'s exact bit layout:
+/// - bits 0..2: `content_tag` (0=codepoint, 1=grapheme, 2=bg_palette, 3=bg_rgb)
+/// - bits 2..26: `content` (u21 codepoint, u8 palette, or 24-bit RGB)
+/// - bits 26..42: `style_id` (u16, 0=default)
+/// - bits 42..44: `wide` (0=narrow, 1=wide, 2=spacer_tail, 3=spacer_head)
+/// - bit 44: `protected`
+/// - bit 45: `hyperlink`
+/// - bits 46..48: `semantic_content`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PackedCell(pub u64);
+
+impl PackedCell {
+    pub const EMPTY: Self = Self(0);
+
+    #[inline]
+    pub const fn codepoint(cp: u32, style_id: u16, wide: CellWide) -> Self {
+        let bits = (((cp & 0x001F_FFFF) as u64) << 2)
+            | ((style_id as u64) << 26)
+            | (((wide as u8) as u64) << 42);
+        Self(bits)
+    }
+
+    #[inline]
+    pub const fn spacer_tail(style_id: u16) -> Self {
+        Self(((style_id as u64) << 26) | (((CellWide::SpacerTail as u8) as u64) << 42))
+    }
+
+    #[inline]
+    pub const fn spacer_head(style_id: u16) -> Self {
+        Self(((style_id as u64) << 26) | (((CellWide::SpacerHead as u8) as u64) << 42))
+    }
+
+    #[inline]
+    pub const fn bg_palette(idx: u8) -> Self {
+        Self(2u64 | ((idx as u64) << 2))
+    }
+
+    #[inline]
+    pub const fn bg_rgb(r: u8, g: u8, b: u8) -> Self {
+        let rgb = (r as u64) | ((g as u64) << 8) | ((b as u64) << 16);
+        Self(3u64 | (rgb << 2))
+    }
+
+    #[inline]
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn content_tag(self) -> u8 {
+        (self.0 & 0x3) as u8
+    }
+
+    #[inline]
+    pub const fn cp(self) -> u32 {
+        if self.content_tag() <= 1 {
+            ((self.0 >> 2) & 0x001F_FFFF) as u32
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    pub const fn style_id(self) -> u16 {
+        ((self.0 >> 26) & 0xFFFF) as u16
+    }
+
+    #[inline]
+    pub const fn wide(self) -> CellWide {
+        match (self.0 >> 42) & 0x3 {
+            1 => CellWide::Wide,
+            2 => CellWide::SpacerTail,
+            3 => CellWide::SpacerHead,
+            _ => CellWide::Narrow,
+        }
+    }
+}
+
+/// Packed 64-bit row metadata matching `GhosttyRow`'s exact bit layout:
+/// - bits 0..32: `cell_start` (index into `Page.cells`)
+/// - bit 32: `wrap`
+/// - bit 33: `wrap_continuation`
+/// - bit 34: `grapheme`
+/// - bit 35: `styled`
+/// - bit 36: `hyperlink`
+/// - bits 37..39: `semantic_prompt`
+/// - bit 39: `kitty_virtual_placeholder`
+/// - bit 40: `dirty`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PackedRow(pub u64);
+
+impl PackedRow {
+    const WRAP_BIT: u64 = 1 << 32;
+    const WRAP_CONT_BIT: u64 = 1 << 33;
+    const STYLED_BIT: u64 = 1 << 35;
+    const DIRTY_BIT: u64 = 1 << 40;
+
+    #[inline]
+    pub const fn new(cell_start: u32) -> Self {
+        Self(cell_start as u64)
+    }
+
+    #[inline]
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn cell_start(self) -> usize {
+        (self.0 & 0xFFFF_FFFF) as usize
+    }
+
+    #[inline]
+    pub const fn wrap(self) -> bool {
+        (self.0 & Self::WRAP_BIT) != 0
+    }
+
+    #[inline]
+    pub fn set_wrap(&mut self, v: bool) {
+        if v {
+            self.0 |= Self::WRAP_BIT;
+        } else {
+            self.0 &= !Self::WRAP_BIT;
+        }
+    }
+
+    #[inline]
+    pub fn set_wrap_continuation(&mut self, v: bool) {
+        if v {
+            self.0 |= Self::WRAP_CONT_BIT;
+        } else {
+            self.0 &= !Self::WRAP_CONT_BIT;
+        }
+    }
+
+    #[inline]
+    pub fn set_styled(&mut self, v: bool) {
+        if v {
+            self.0 |= Self::STYLED_BIT;
+        } else {
+            self.0 &= !Self::STYLED_BIT;
+        }
+    }
+
+    #[inline]
+    pub fn set_dirty(&mut self, v: bool) {
+        if v {
+            self.0 |= Self::DIRTY_BIT;
+        } else {
+            self.0 &= !Self::DIRTY_BIT;
+        }
+    }
+
+    #[inline]
+    pub fn clear_flags_keep_cells(&mut self) {
+        self.0 = (self.0 & 0xFFFF_FFFF) | Self::DIRTY_BIT;
+    }
+}
+
+/// Per-page interned style table (`id 0` is always `Style::default()`).
+#[derive(Debug, Clone)]
+pub struct StyleSet {
+    styles: Vec<Style>,
+    index: HashMap<Style, u16>,
+}
+
+impl Default for StyleSet {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StyleSet {
+    pub fn new() -> Self {
+        Self {
+            styles: vec![Style::default()],
+            index: HashMap::new(),
+        }
+    }
+
+    #[inline]
+    pub fn intern(&mut self, style: Style) -> u16 {
+        if style.is_default() {
+            return 0;
+        }
+        if let Some(&id) = self.index.get(&style) {
+            return id;
+        }
+        if self.styles.len() >= usize::from(u16::MAX) {
+            return 0;
+        }
+        let id = self.styles.len() as u16;
+        self.styles.push(style);
+        self.index.insert(style, id);
+        id
+    }
+
+    #[inline]
+    pub fn get(&self, id: u16) -> Style {
+        self.styles
+            .get(usize::from(id))
+            .copied()
+            .unwrap_or_default()
+    }
+}
+
+/// Self-contained heap-allocated page of terminal rows, cells, and styles.
+///
+/// Stored as `Box<Page>` inside `Terminal` so its address stays stable across
+/// `VecDeque` growth, allowing `nd7term-vt-abi` to expose a raw `*const Page`
+/// in `GhosttyGridRef.node`.
+#[derive(Debug)]
+pub struct Page {
+    cols: u16,
+    rows_cap: u16,
+    rows: Vec<PackedRow>,
+    cells: Vec<PackedCell>,
+    styles: StyleSet,
+}
+
+impl Page {
+    /// Allocate a new page with `cols` columns and `rows_cap` row slots.
+    pub fn new(cols: u16, rows_cap: u16) -> Box<Self> {
+        let total_cells = usize::from(cols) * usize::from(rows_cap);
+        Box::new(Self {
+            cols,
+            rows_cap,
+            rows: Vec::with_capacity(usize::from(rows_cap)),
+            cells: vec![PackedCell::EMPTY; total_cells],
+            styles: StyleSet::new(),
+        })
+    }
+
+    #[inline]
+    pub fn cols(&self) -> u16 {
+        self.cols
+    }
+
+    #[inline]
+    pub fn rows_len(&self) -> u16 {
+        self.rows.len() as u16
+    }
+
+    #[inline]
+    pub fn has_capacity(&self) -> bool {
+        self.rows.len() < usize::from(self.rows_cap)
+    }
+
+    /// Push a blank row onto the page, returning its page-local row index.
+    #[inline]
+    pub fn push_blank_row(&mut self) -> u16 {
+        let idx = self.rows.len() as u16;
+        let start = usize::from(idx) * usize::from(self.cols);
+        self.rows.push(PackedRow::new(start as u32));
+        idx
+    }
+
+    #[inline]
+    pub fn row(&self, y: u16) -> Option<PackedRow> {
+        self.rows.get(usize::from(y)).copied()
+    }
+
+    #[inline]
+    pub fn row_mut(&mut self, y: u16) -> Option<&mut PackedRow> {
+        self.rows.get_mut(usize::from(y))
+    }
+
+    #[inline]
+    pub fn cell(&self, x: u16, y: u16) -> Option<PackedCell> {
+        if x >= self.cols {
+            return None;
+        }
+        let row = self.rows.get(usize::from(y))?;
+        let idx = row.cell_start() + usize::from(x);
+        self.cells.get(idx).copied()
+    }
+
+    #[inline]
+    pub fn row_cells(&self, y: u16) -> &[PackedCell] {
+        let row = self.rows[usize::from(y)];
+        let start = row.cell_start();
+        &self.cells[start..start + usize::from(self.cols)]
+    }
+
+    #[inline]
+    pub fn row_cells_mut(&mut self, y: u16) -> &mut [PackedCell] {
+        let row = self.rows[usize::from(y)];
+        let start = row.cell_start();
+        &mut self.cells[start..start + usize::from(self.cols)]
+    }
+
+    /// Return the full `Style` of the cell at `(x, y)` (resolving inline bg cells too).
+    pub fn cell_style(&self, x: u16, y: u16) -> Option<Style> {
+        let cell = self.cell(x, y)?;
+        match cell.content_tag() {
+            2 => Some(Style {
+                bg: StyleColor::Palette(((cell.0 >> 2) & 0xFF) as u8),
+                ..Style::default()
+            }),
+            3 => Some(Style {
+                bg: StyleColor::Rgb(
+                    ((cell.0 >> 2) & 0xFF) as u8,
+                    ((cell.0 >> 10) & 0xFF) as u8,
+                    ((cell.0 >> 18) & 0xFF) as u8,
+                ),
+                ..Style::default()
+            }),
+            _ => Some(self.styles.get(cell.style_id())),
+        }
+    }
+
+    #[inline]
+    pub fn intern_style(&mut self, style: Style) -> u16 {
+        self.styles.intern(style)
+    }
+
+    #[inline]
+    pub fn style(&self, id: u16) -> Style {
+        self.styles.get(id)
+    }
+}
+
+/// Configuration for creating a `Terminal`.
+#[derive(Debug, Clone, Copy)]
+pub struct Config {
+    pub cols: u16,
+    pub rows: u16,
+    pub max_scrollback_pages: usize,
+}
+
+impl Config {
+    pub fn new(cols: u16, rows: u16) -> Self {
+        Self {
+            cols,
+            rows,
+            max_scrollback_pages: DEFAULT_MAX_SCROLLBACK_PAGES,
+        }
+    }
+}
+
+/// Prototype headless terminal with page-based scrollback, SGR, and plain formatting.
+pub struct Terminal {
+    cols: u16,
+    rows: u16,
+    max_scrollback_pages: usize,
+    pages: VecDeque<Box<Page>>,
+    total_rows: usize,
+    cursor_x: u16,
+    cursor_y: u16,
+    pending_wrap: bool,
+    cursor_visible: bool,
+    cursor_style: Style,
+    dirty_rows: Vec<u64>,
+    stream: Stream,
+}
+
+impl Terminal {
+    /// Create a new terminal with dimensions `cols × rows` (both clamped >= 1).
+    pub fn new(config: Config) -> Self {
+        let cols = config.cols.max(1);
+        let rows = config.rows.max(1);
+        let page_cap = PAGE_ROWS.max(rows);
+        let mut page = Page::new(cols, page_cap);
+        for _ in 0..rows {
+            page.push_blank_row();
+        }
+        let mut pages = VecDeque::new();
+        pages.push_back(page);
+        let dirty_words = usize::from(rows).div_ceil(64);
+        Self {
+            cols,
+            rows,
+            max_scrollback_pages: config.max_scrollback_pages,
+            pages,
+            total_rows: usize::from(rows),
+            cursor_x: 0,
+            cursor_y: 0,
+            pending_wrap: false,
+            cursor_visible: true,
+            cursor_style: Style::default(),
+            dirty_rows: vec![0; dirty_words],
+            stream: Stream::new(),
+        }
+    }
+
+    #[inline]
+    pub fn cols(&self) -> u16 {
+        self.cols
+    }
+
+    #[inline]
+    pub fn rows(&self) -> u16 {
+        self.rows
+    }
+
+    #[inline]
+    pub fn total_rows(&self) -> usize {
+        self.total_rows
+    }
+
+    #[inline]
+    pub fn scrollback_rows(&self) -> usize {
+        self.total_rows.saturating_sub(usize::from(self.rows))
+    }
+
+    #[inline]
+    pub fn cursor_x(&self) -> u16 {
+        self.cursor_x
+    }
+
+    #[inline]
+    pub fn cursor_y(&self) -> u16 {
+        self.cursor_y
+    }
+
+    #[inline]
+    pub fn pending_wrap(&self) -> bool {
+        self.pending_wrap
+    }
+
+    #[inline]
+    pub fn cursor_visible(&self) -> bool {
+        self.cursor_visible
+    }
+
+    #[inline]
+    pub fn cursor_sgr_style(&self) -> Style {
+        self.cursor_style
+    }
+
+    #[inline]
+    pub fn is_vt_ground(&self) -> bool {
+        self.stream.is_ground()
+    }
+
+    /// Take and clear the active-row dirty bitset.
+    pub fn take_dirty(&mut self) -> Vec<u64> {
+        let out = self.dirty_rows.clone();
+        self.dirty_rows.fill(0);
+        out
+    }
+
+    #[inline]
+    fn mark_active_dirty(&mut self, y: u16) {
+        let yi = usize::from(y);
+        if yi < usize::from(self.rows) {
+            self.dirty_rows[yi / 64] |= 1u64 << (yi % 64);
+        }
+    }
+
+    /// Feed raw VT bytes into the terminal.
+    pub fn feed(&mut self, bytes: &[u8]) {
+        // Temporarily swap out `self.stream` to satisfy the borrow checker with zero allocation.
+        let mut stream = core::mem::take(&mut self.stream);
+        stream.feed(bytes, self);
+        self.stream = stream;
+    }
+
+    /// Locate `(page_index, page_local_y)` for a screen-absolute row `screen_y`
+    /// (`0` = oldest scrollback row, `total_rows - 1` = bottom active row).
+    fn locate_screen_row(&self, screen_y: usize) -> Option<(usize, u16)> {
+        if screen_y >= self.total_rows {
+            return None;
+        }
+        // Fast path: scan from the back because active rows are near the tail.
+        let mut rem_from_end = self.total_rows - 1 - screen_y;
+        for (idx, page) in self.pages.iter().enumerate().rev() {
+            let plen = usize::from(page.rows_len());
+            if rem_from_end < plen {
+                let local_y = (plen - 1 - rem_from_end) as u16;
+                return Some((idx, local_y));
+            }
+            rem_from_end -= plen;
+        }
+        None
+    }
+
+    /// Locate `(page_index, page_local_y)` for an active-area row `0..self.rows`.
+    #[inline]
+    fn locate_active_row(&self, active_y: u16) -> (usize, u16) {
+        let screen_y = self.scrollback_rows() + usize::from(active_y);
+        self.locate_screen_row(screen_y)
+            .expect("active row always exists")
+    }
+
+    /// Resolve a screen-absolute coordinate to `(&Page, page_local_y)` for grid refs.
+    pub fn resolve_screen_page(&self, screen_y: usize) -> Option<(&Page, u16)> {
+        let (pidx, ly) = self.locate_screen_row(screen_y)?;
+        Some((self.pages[pidx].as_ref(), ly))
+    }
+
+    /// Resolve an active-area row `0..self.rows` to `(&Page, page_local_y)`.
+    pub fn resolve_active_page(&self, active_y: u16) -> Option<(&Page, u16)> {
+        if active_y >= self.rows {
+            return None;
+        }
+        let screen_y = self.scrollback_rows() + usize::from(active_y);
+        self.resolve_screen_page(screen_y)
+    }
+
+    /// Convert a `Page` address and `page_local_y` back into a screen-absolute row index.
+    pub fn screen_y_from_page_ptr(&self, page_ptr: *const Page, local_y: u16) -> Option<usize> {
+        let mut base = 0usize;
+        for page in &self.pages {
+            if std::ptr::eq(page.as_ref(), page_ptr) {
+                if local_y < page.rows_len() {
+                    return Some(base + usize::from(local_y));
+                }
+                return None;
+            }
+            base += usize::from(page.rows_len());
+        }
+        None
+    }
+
+    /// Read a cell in active-area coordinates `(x, y)`.
+    pub fn active_cell(&self, x: u16, y: u16) -> Option<PackedCell> {
+        let (page, ly) = self.resolve_active_page(y)?;
+        page.cell(x, ly)
+    }
+
+    /// Read the full style of a cell in active-area coordinates `(x, y)`.
+    pub fn active_cell_style(&self, x: u16, y: u16) -> Option<Style> {
+        let (page, ly) = self.resolve_active_page(y)?;
+        page.cell_style(x, ly)
+    }
+
+    /// Blank cell for erasures (BCE: preserves cursor background color inline).
+    #[inline]
+    fn blank_cell(&self) -> PackedCell {
+        match self.cursor_style.bg {
+            StyleColor::None => PackedCell::EMPTY,
+            StyleColor::Palette(idx) => PackedCell::bg_palette(idx),
+            StyleColor::Rgb(r, g, b) => PackedCell::bg_rgb(r, g, b),
+        }
+    }
+
+    /// Append one blank row to the bottom of the terminal, scrolling the active area up by 1
+    /// and pruning oldest scrollback pages if `max_scrollback_pages` is exceeded.
+    fn scroll_up_one(&mut self) {
+        let needs_new_page = self.pages.back().is_none_or(|p| !p.has_capacity());
+        if needs_new_page {
+            let cap = PAGE_ROWS.max(self.rows);
+            self.pages.push_back(Page::new(self.cols, cap));
+        }
+        let blank = self.blank_cell();
+        let tail = self.pages.back_mut().expect("tail page exists");
+        let ly = tail.push_blank_row();
+        if blank != PackedCell::EMPTY {
+            tail.row_cells_mut(ly).fill(blank);
+            tail.row_mut(ly).expect("row exists").set_styled(true);
+        }
+        tail.row_mut(ly).expect("row exists").set_dirty(true);
+        self.total_rows += 1;
+
+        // Prune oldest scrollback pages beyond page cap (always keep active rows intact).
+        while self.pages.len() > self.max_scrollback_pages + 1 {
+            let front_rows = usize::from(self.pages.front().map_or(0, |p| p.rows_len()));
+            if self.total_rows.saturating_sub(front_rows) < usize::from(self.rows) {
+                break;
+            }
+            self.pages.pop_front();
+            self.total_rows -= front_rows;
+        }
+
+        // All active rows shifted visually.
+        for y in 0..self.rows {
+            self.mark_active_dirty(y);
+        }
+    }
+
+    /// Scroll the active area down by `n` rows (inserting blank lines at the top of active area).
+    fn scroll_down(&mut self, n: u16) {
+        let count = n.min(self.rows);
+        if count == 0 {
+            return;
+        }
+        let blank = self.blank_cell();
+        // Shift rows downward within active area.
+        for y in (count..self.rows).rev() {
+            let src_y = y - count;
+            let (sp, sly) = self.locate_active_row(src_y);
+            let (dp, dly) = self.locate_active_row(y);
+            let src_row = self.pages[sp].row(sly).expect("src row");
+            let src_cells: Vec<PackedCell> = self.pages[sp].row_cells(sly).to_vec();
+            let dst_page = &mut self.pages[dp];
+            dst_page.row_cells_mut(dly).copy_from_slice(&src_cells);
+            let drow = dst_page.row_mut(dly).expect("dst row");
+            let start = drow.cell_start() as u64;
+            drow.0 = start | (src_row.0 & !0xFFFF_FFFF) | PackedRow::DIRTY_BIT;
+            self.mark_active_dirty(y);
+        }
+        // Clear top `count` rows.
+        for y in 0..count {
+            let (dp, dly) = self.locate_active_row(y);
+            let dst_page = &mut self.pages[dp];
+            dst_page.row_cells_mut(dly).fill(blank);
+            let drow = dst_page.row_mut(dly).expect("dst row");
+            drow.clear_flags_keep_cells();
+            if blank != PackedCell::EMPTY {
+                drow.set_styled(true);
+            }
+            self.mark_active_dirty(y);
+        }
+    }
+
+    /// Move cursor down one line, scrolling if at the bottom row.
+    #[inline]
+    fn linefeed(&mut self) {
+        self.pending_wrap = false;
+        if self.cursor_y + 1 < self.rows {
+            self.cursor_y += 1;
+        } else {
+            self.scroll_up_one();
+        }
+    }
+
+    /// Clear any half of a split wide character at `x` in `cells`.
+    #[inline]
+    fn fixup_wide_overwrite(cells: &mut [PackedCell], x: usize) {
+        match cells[x].wide() {
+            CellWide::Wide => {
+                if x + 1 < cells.len() && cells[x + 1].wide() == CellWide::SpacerTail {
+                    cells[x + 1] = PackedCell::EMPTY;
+                }
+            }
+            CellWide::SpacerTail => {
+                if x > 0 && cells[x - 1].wide() == CellWide::Wide {
+                    cells[x - 1] = PackedCell::EMPTY;
+                }
+            }
+            CellWide::Narrow | CellWide::SpacerHead => {}
+        }
+    }
+
+    /// Perform soft-wrap from the current row onto the next line.
+    fn perform_wrap(&mut self) {
+        let (pidx, ly) = self.locate_active_row(self.cursor_y);
+        self.pages[pidx].row_mut(ly).expect("row").set_wrap(true);
+        self.mark_active_dirty(self.cursor_y);
+
+        if self.cursor_y + 1 < self.rows {
+            self.cursor_y += 1;
+        } else {
+            self.scroll_up_one();
+        }
+        let (npidx, nly) = self.locate_active_row(self.cursor_y);
+        self.pages[npidx]
+            .row_mut(nly)
+            .expect("next row")
+            .set_wrap_continuation(true);
+        self.cursor_x = 0;
+        self.pending_wrap = false;
+    }
+
+    fn print_char(&mut self, ch: char) {
+        let cp = ch as u32;
+        let width = codepoint_width(cp);
+        if width == 0 {
+            return;
+        }
+        if width == 2 && self.cols < 2 {
+            // 1-column terminal cannot fit a 2-cell glyph; ignore.
+            return;
+        }
+
+        if self.pending_wrap {
+            self.perform_wrap();
+        }
+
+        if width == 2 && self.cursor_x + 1 >= self.cols {
+            // Wide char at right margin: place SpacerHead at last column and wrap.
+            let (pidx, ly) = self.locate_active_row(self.cursor_y);
+            let style_id = self.pages[pidx].intern_style(self.cursor_style);
+            let x = usize::from(self.cursor_x);
+            let cells = self.pages[pidx].row_cells_mut(ly);
+            Self::fixup_wide_overwrite(cells, x);
+            cells[x] = PackedCell::spacer_head(style_id);
+            let row = self.pages[pidx].row_mut(ly).expect("row");
+            if style_id != 0 {
+                row.set_styled(true);
+            }
+            row.set_dirty(true);
+            self.perform_wrap();
+        }
+
+        let (pidx, ly) = self.locate_active_row(self.cursor_y);
+        let style_id = self.pages[pidx].intern_style(self.cursor_style);
+        let x = usize::from(self.cursor_x);
+        let cells = self.pages[pidx].row_cells_mut(ly);
+        if width == 2 {
+            Self::fixup_wide_overwrite(cells, x);
+            Self::fixup_wide_overwrite(cells, x + 1);
+            cells[x] = PackedCell::codepoint(cp, style_id, CellWide::Wide);
+            cells[x + 1] = PackedCell::spacer_tail(style_id);
+            let row = self.pages[pidx].row_mut(ly).expect("row");
+            if style_id != 0 {
+                row.set_styled(true);
+            }
+            row.set_dirty(true);
+            self.mark_active_dirty(self.cursor_y);
+            if self.cursor_x + 2 >= self.cols {
+                self.cursor_x = self.cols - 1;
+                self.pending_wrap = true;
+            } else {
+                self.cursor_x += 2;
+            }
+        } else {
+            Self::fixup_wide_overwrite(cells, x);
+            cells[x] = PackedCell::codepoint(cp, style_id, CellWide::Narrow);
+            let row = self.pages[pidx].row_mut(ly).expect("row");
+            if style_id != 0 {
+                row.set_styled(true);
+            }
+            row.set_dirty(true);
+            self.mark_active_dirty(self.cursor_y);
+            if self.cursor_x + 1 >= self.cols {
+                self.pending_wrap = true;
+            } else {
+                self.cursor_x += 1;
+            }
+        }
+    }
+
+    fn erase_row_range(&mut self, active_y: u16, start_x: u16, end_x_excl: u16) {
+        let blank = self.blank_cell();
+        let (pidx, ly) = self.locate_active_row(active_y);
+        let s = usize::from(start_x.min(self.cols));
+        let e = usize::from(end_x_excl.min(self.cols));
+        if s >= e {
+            return;
+        }
+        let cells = self.pages[pidx].row_cells_mut(ly);
+        if s > 0 && cells[s].wide() == CellWide::SpacerTail && cells[s - 1].wide() == CellWide::Wide
+        {
+            cells[s - 1] = PackedCell::EMPTY;
+        }
+        if e < cells.len()
+            && cells[e - 1].wide() == CellWide::Wide
+            && cells[e].wide() == CellWide::SpacerTail
+        {
+            cells[e] = PackedCell::EMPTY;
+        }
+        cells[s..e].fill(blank);
+        let row = self.pages[pidx].row_mut(ly).expect("row");
+        if blank != PackedCell::EMPTY {
+            row.set_styled(true);
+        }
+        if e == usize::from(self.cols) {
+            row.set_wrap(false);
+        }
+        if s == 0 && e == usize::from(self.cols) {
+            row.set_wrap_continuation(false);
+        }
+        row.set_dirty(true);
+        self.mark_active_dirty(active_y);
+    }
+
+    fn erase_display(&mut self, mode: u16) {
+        self.pending_wrap = false;
+        match mode {
+            0 => {
+                // Cursor to end of display.
+                self.erase_row_range(self.cursor_y, self.cursor_x, self.cols);
+                for y in (self.cursor_y + 1)..self.rows {
+                    self.erase_row_range(y, 0, self.cols);
+                }
+            }
+            1 => {
+                // Start of display to cursor inclusive.
+                for y in 0..self.cursor_y {
+                    self.erase_row_range(y, 0, self.cols);
+                }
+                self.erase_row_range(self.cursor_y, 0, self.cursor_x + 1);
+            }
+            2 => {
+                // Entire active display.
+                for y in 0..self.rows {
+                    self.erase_row_range(y, 0, self.cols);
+                }
+            }
+            3 => {
+                // Erase scrollback history (keep active rows).
+                let active_cells: Vec<(PackedRow, Vec<PackedCell>, StyleSet)> = (0..self.rows)
+                    .map(|y| {
+                        let (pidx, ly) = self.locate_active_row(y);
+                        let p = &self.pages[pidx];
+                        (
+                            p.row(ly).expect("row"),
+                            p.row_cells(ly).to_vec(),
+                            p.styles.clone(),
+                        )
+                    })
+                    .collect();
+                let cap = PAGE_ROWS.max(self.rows);
+                let mut fresh = Page::new(self.cols, cap);
+                for (old_row, old_cells, old_styles) in active_cells {
+                    let ly = fresh.push_blank_row();
+                    let remapped: Vec<PackedCell> = old_cells
+                        .iter()
+                        .map(|&src_c| {
+                            let sid = src_c.style_id();
+                            if sid != 0 {
+                                let new_sid = fresh.intern_style(old_styles.get(sid));
+                                let cleared = src_c.0 & !(0xFFFFu64 << 26);
+                                PackedCell(cleared | ((new_sid as u64) << 26))
+                            } else {
+                                src_c
+                            }
+                        })
+                        .collect();
+                    fresh.row_cells_mut(ly).copy_from_slice(&remapped);
+                    let drow = fresh.row_mut(ly).expect("row");
+                    let start = drow.cell_start() as u64;
+                    drow.0 = start | (old_row.0 & !0xFFFF_FFFF) | PackedRow::DIRTY_BIT;
+                }
+                self.pages.clear();
+                self.pages.push_back(fresh);
+                self.total_rows = usize::from(self.rows);
+            }
+            _ => {}
+        }
+    }
+
+    fn erase_line(&mut self, mode: u16) {
+        self.pending_wrap = false;
+        match mode {
+            0 => self.erase_row_range(self.cursor_y, self.cursor_x, self.cols),
+            1 => self.erase_row_range(self.cursor_y, 0, self.cursor_x + 1),
+            2 => self.erase_row_range(self.cursor_y, 0, self.cols),
+            _ => {}
+        }
+    }
+
+    fn apply_sgr(&mut self, csi: Csi<'_>) {
+        if csi.params.is_empty() {
+            self.cursor_style = Style::default();
+            return;
+        }
+        let params = csi.params;
+        let mut i = 0;
+        while i < params.len() {
+            let p = params[i];
+            match p {
+                0 => self.cursor_style = Style::default(),
+                1 => self.cursor_style.flags |= style_flags::BOLD,
+                2 => self.cursor_style.flags |= style_flags::FAINT,
+                3 => self.cursor_style.flags |= style_flags::ITALIC,
+                4 => {
+                    if csi.is_colon_after(i) && i + 1 < params.len() {
+                        i += 1;
+                        let ul = params[i];
+                        if ul <= 5 {
+                            self.cursor_style.set_underline(ul as u8);
+                        }
+                    } else {
+                        self.cursor_style.set_underline(1);
+                    }
+                }
+                5 | 6 => self.cursor_style.flags |= style_flags::BLINK,
+                7 => self.cursor_style.flags |= style_flags::INVERSE,
+                8 => self.cursor_style.flags |= style_flags::INVISIBLE,
+                9 => self.cursor_style.flags |= style_flags::STRIKETHROUGH,
+                21 => self.cursor_style.set_underline(2),
+                22 => {
+                    self.cursor_style.flags &= !(style_flags::BOLD | style_flags::FAINT);
+                }
+                23 => self.cursor_style.flags &= !style_flags::ITALIC,
+                24 => self.cursor_style.set_underline(0),
+                25 => self.cursor_style.flags &= !style_flags::BLINK,
+                27 => self.cursor_style.flags &= !style_flags::INVERSE,
+                28 => self.cursor_style.flags &= !style_flags::INVISIBLE,
+                29 => self.cursor_style.flags &= !style_flags::STRIKETHROUGH,
+                30..=37 => self.cursor_style.fg = StyleColor::Palette((p - 30) as u8),
+                39 => self.cursor_style.fg = StyleColor::None,
+                40..=47 => self.cursor_style.bg = StyleColor::Palette((p - 40) as u8),
+                49 => self.cursor_style.bg = StyleColor::None,
+                53 => self.cursor_style.flags |= style_flags::OVERLINE,
+                55 => self.cursor_style.flags &= !style_flags::OVERLINE,
+                59 => self.cursor_style.underline_color = StyleColor::None,
+                90..=97 => self.cursor_style.fg = StyleColor::Palette((p - 90 + 8) as u8),
+                100..=107 => self.cursor_style.bg = StyleColor::Palette((p - 100 + 8) as u8),
+                38 | 48 | 58 => {
+                    if let Some((color, consumed)) = parse_extended_color(csi, i) {
+                        match p {
+                            38 => self.cursor_style.fg = color,
+                            48 => self.cursor_style.bg = color,
+                            58 => self.cursor_style.underline_color = color,
+                            _ => {}
+                        }
+                        i += consumed;
+                    } else if csi.is_colon_after(i) {
+                        // Skip remaining colon sub-params of a malformed colon sequence.
+                        while csi.is_colon_after(i) && i + 1 < params.len() {
+                            i += 1;
+                        }
+                    }
+                }
+                _ => {
+                    while csi.is_colon_after(i) && i + 1 < params.len() {
+                        i += 1;
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
+    /// Format screen contents (including scrollback) as plain UTF-8 text,
+    /// matching Ghostty's `formatter.zig` plain output rules.
+    pub fn format_plain(&self, trim: bool, unwrap: bool) -> Vec<u8> {
+        // Collect all rows in order.
+        let mut lines: Vec<(String, bool, bool)> = Vec::with_capacity(self.total_rows);
+        for page in &self.pages {
+            for ly in 0..page.rows_len() {
+                let row = page.row(ly).expect("row");
+                let cells = page.row_cells(ly);
+                let mut s = String::new();
+                let mut has_text = false;
+                let mut last_non_empty = 0usize;
+
+                for &cell in cells {
+                    match cell.wide() {
+                        CellWide::SpacerTail | CellWide::SpacerHead => continue,
+                        CellWide::Narrow | CellWide::Wide => {}
+                    }
+                    let cp = cell.cp();
+                    if cp == 0 {
+                        s.push(' ');
+                    } else {
+                        has_text = true;
+                        let ch = char::from_u32(cp).unwrap_or('\u{FFFD}');
+                        s.push(ch);
+                        last_non_empty = s.len();
+                    }
+                }
+
+                if trim {
+                    if has_text {
+                        let trimmed_len = s[..last_non_empty].trim_end_matches(' ').len();
+                        s.truncate(trimmed_len);
+                    } else {
+                        s.clear();
+                    }
+                } else if !has_text {
+                    s.clear();
+                } else {
+                    s.truncate(last_non_empty);
+                }
+
+                lines.push((s, row.wrap(), has_text));
+            }
+        }
+
+        // Trailing blank lines are always trimmed in plain output (matching Ghostty).
+        while let Some((s, _, has_text)) = lines.last() {
+            if !*has_text && s.is_empty() {
+                lines.pop();
+            } else {
+                break;
+            }
+        }
+
+        let mut out = Vec::new();
+        for (idx, (line, wrap, _)) in lines.iter().enumerate() {
+            out.extend_from_slice(line.as_bytes());
+            if idx + 1 < lines.len() && !(unwrap && *wrap) {
+                out.push(b'\n');
+            }
+        }
+        out
+    }
+}
+
+fn parse_extended_color(csi: Csi<'_>, idx: usize) -> Option<(StyleColor, usize)> {
+    let params = csi.params;
+    if idx + 1 >= params.len() {
+        return None;
+    }
+    let colon_mode = csi.is_colon_after(idx);
+    match params[idx + 1] {
+        // 256-color: 38;5;N or 38:5:N
+        5 => {
+            if idx + 2 >= params.len() {
+                return None;
+            }
+            let n = params[idx + 2];
+            if n > 255 {
+                return None;
+            }
+            Some((StyleColor::Palette(n as u8), 2))
+        }
+        // Truecolor: 38;2;R;G;B or 38:2:CS:R:G:B or 38:2:R:G:B
+        2 => {
+            if colon_mode {
+                // Count how many colon-joined subparams follow `2`.
+                let mut sub = 0usize;
+                while idx + 1 + sub < params.len() && csi.is_colon_after(idx + 1 + sub) {
+                    sub += 1;
+                }
+                if sub >= 4 && idx + 5 < params.len() {
+                    // 38:2:<colorspace>:R:G:B (extra trailing subparams skipped)
+                    let r = params[idx + 3].min(255) as u8;
+                    let g = params[idx + 4].min(255) as u8;
+                    let b = params[idx + 5].min(255) as u8;
+                    return Some((StyleColor::Rgb(r, g, b), 1 + sub));
+                } else if sub == 3 && idx + 4 < params.len() {
+                    // 38:2:R:G:B
+                    let r = params[idx + 2].min(255) as u8;
+                    let g = params[idx + 3].min(255) as u8;
+                    let b = params[idx + 4].min(255) as u8;
+                    return Some((StyleColor::Rgb(r, g, b), 4));
+                }
+                None
+            } else {
+                if idx + 4 >= params.len() {
+                    return None;
+                }
+                let r = params[idx + 2].min(255) as u8;
+                let g = params[idx + 3].min(255) as u8;
+                let b = params[idx + 4].min(255) as u8;
+                Some((StyleColor::Rgb(r, g, b), 4))
+            }
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn param_or(params: &[u16], idx: usize, default: u16) -> u16 {
+    match params.get(idx).copied() {
+        Some(0) | None => default,
+        Some(v) => v,
+    }
+}
+
+impl Handler for Terminal {
+    #[inline]
+    fn print(&mut self, ch: char) {
+        self.print_char(ch);
+    }
+
+    fn print_ascii(&mut self, bytes: &[u8]) {
+        let mut offset = 0;
+        let cols = usize::from(self.cols);
+
+        while offset < bytes.len() {
+            if self.pending_wrap {
+                self.perform_wrap();
+            }
+
+            let (pidx, ly) = self.locate_active_row(self.cursor_y);
+            let style_id = self.pages[pidx].intern_style(self.cursor_style);
+            let style_bits = (style_id as u64) << 26;
+            let start_x = usize::from(self.cursor_x);
+            let avail = cols - start_x;
+            let run = avail.min(bytes.len() - offset);
+
+            let cells = self.pages[pidx].row_cells_mut(ly);
+            // Fix up wide characters only at run boundaries (and inside if any).
+            if start_x > 0 && cells[start_x].wide() == CellWide::SpacerTail {
+                cells[start_x - 1] = PackedCell::EMPTY;
+            }
+            let end_x = start_x + run;
+            if end_x < cols
+                && cells[end_x - 1].wide() == CellWide::Wide
+                && cells[end_x].wide() == CellWide::SpacerTail
+            {
+                cells[end_x] = PackedCell::EMPTY;
+            }
+
+            let dst = &mut cells[start_x..end_x];
+            let src = &bytes[offset..offset + run];
+            for (cell, &b) in dst.iter_mut().zip(src.iter()) {
+                *cell = PackedCell(((b as u64) << 2) | style_bits);
+            }
+
+            let row = self.pages[pidx].row_mut(ly).expect("row");
+            if style_id != 0 {
+                row.set_styled(true);
+            }
+            row.set_dirty(true);
+            self.mark_active_dirty(self.cursor_y);
+
+            offset += run;
+            if end_x >= cols {
+                self.cursor_x = self.cols - 1;
+                self.pending_wrap = true;
+            } else {
+                self.cursor_x = end_x as u16;
+            }
+        }
+    }
+
+    fn execute(&mut self, byte: u8) {
+        match byte {
+            0x08 => {
+                // BS
+                self.pending_wrap = false;
+                self.cursor_x = self.cursor_x.saturating_sub(1);
+            }
+            0x09 => {
+                // HT (fixed 8-column tabstops in S1 prototype)
+                self.pending_wrap = false;
+                let next_tab = ((self.cursor_x / 8) + 1).saturating_mul(8);
+                self.cursor_x = next_tab.min(self.cols - 1);
+            }
+            0x0A..=0x0C => {
+                // LF, VT, FF
+                self.linefeed();
+            }
+            0x0D => {
+                // CR
+                self.pending_wrap = false;
+                self.cursor_x = 0;
+            }
+            _ => {}
+        }
+    }
+
+    fn esc_dispatch(&mut self, esc: Esc<'_>) {
+        if !esc.intermediates.is_empty() {
+            return;
+        }
+        match esc.final_byte {
+            b'D' => self.linefeed(), // IND
+            b'E' => {
+                // NEL
+                self.cursor_x = 0;
+                self.linefeed();
+            }
+            b'M' => {
+                // RI
+                self.pending_wrap = false;
+                if self.cursor_y > 0 {
+                    self.cursor_y -= 1;
+                } else {
+                    self.scroll_down(1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn csi_dispatch(&mut self, csi: Csi<'_>) {
+        if !csi.intermediates.is_empty() {
+            return;
+        }
+        match csi.final_byte {
+            b'A' => {
+                // CUU
+                self.pending_wrap = false;
+                let n = param_or(csi.params, 0, 1);
+                self.cursor_y = self.cursor_y.saturating_sub(n);
+            }
+            b'B' => {
+                // CUD
+                self.pending_wrap = false;
+                let n = param_or(csi.params, 0, 1);
+                self.cursor_y = self.cursor_y.saturating_add(n).min(self.rows - 1);
+            }
+            b'C' => {
+                // CUF
+                self.pending_wrap = false;
+                let n = param_or(csi.params, 0, 1);
+                self.cursor_x = self.cursor_x.saturating_add(n).min(self.cols - 1);
+            }
+            b'D' => {
+                // CUB
+                self.pending_wrap = false;
+                let n = param_or(csi.params, 0, 1);
+                self.cursor_x = self.cursor_x.saturating_sub(n);
+            }
+            b'E' => {
+                // CNL
+                self.pending_wrap = false;
+                let n = param_or(csi.params, 0, 1);
+                self.cursor_x = 0;
+                self.cursor_y = self.cursor_y.saturating_add(n).min(self.rows - 1);
+            }
+            b'F' => {
+                // CPL
+                self.pending_wrap = false;
+                let n = param_or(csi.params, 0, 1);
+                self.cursor_x = 0;
+                self.cursor_y = self.cursor_y.saturating_sub(n);
+            }
+            b'G' | b'`' => {
+                // CHA / HPA
+                self.pending_wrap = false;
+                let col = param_or(csi.params, 0, 1).saturating_sub(1);
+                self.cursor_x = col.min(self.cols - 1);
+            }
+            b'd' => {
+                // VPA
+                self.pending_wrap = false;
+                let row = param_or(csi.params, 0, 1).saturating_sub(1);
+                self.cursor_y = row.min(self.rows - 1);
+            }
+            b'H' | b'f' => {
+                // CUP / HVP
+                self.pending_wrap = false;
+                let row = param_or(csi.params, 0, 1).saturating_sub(1);
+                let col = param_or(csi.params, 1, 1).saturating_sub(1);
+                self.cursor_y = row.min(self.rows - 1);
+                self.cursor_x = col.min(self.cols - 1);
+            }
+            b'J' => {
+                let mode = csi.params.first().copied().unwrap_or(0);
+                self.erase_display(mode);
+            }
+            b'K' => {
+                let mode = csi.params.first().copied().unwrap_or(0);
+                self.erase_line(mode);
+            }
+            b'X' => {
+                // ECH
+                self.pending_wrap = false;
+                let n = param_or(csi.params, 0, 1);
+                let end = self.cursor_x.saturating_add(n).min(self.cols);
+                self.erase_row_range(self.cursor_y, self.cursor_x, end);
+            }
+            b'S' => {
+                // SU
+                let n = param_or(csi.params, 0, 1);
+                for _ in 0..n {
+                    self.scroll_up_one();
+                }
+            }
+            b'T' => {
+                // SD
+                let n = param_or(csi.params, 0, 1);
+                self.scroll_down(n);
+            }
+            b'm' => self.apply_sgr(csi),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hello_world_with_sgr_formats_plain() {
+        let mut t = Terminal::new(Config::new(80, 24));
+        t.feed(b"Hello, \x1b[1;32mworld\x1b[0m!\r\n");
+        assert_eq!(
+            String::from_utf8(t.format_plain(true, false)).unwrap(),
+            "Hello, world!"
+        );
+        assert_eq!(t.cursor_x(), 0);
+        assert_eq!(t.cursor_y(), 1);
+        let style = t.active_cell_style(7, 0).unwrap();
+        assert_eq!(style.fg, StyleColor::Palette(2));
+        assert_ne!(style.flags & style_flags::BOLD, 0);
+        let plain_style = t.active_cell_style(0, 0).unwrap();
+        assert!(plain_style.is_default());
+    }
+
+    #[test]
+    fn pending_wrap_and_autowrap() {
+        let mut t = Terminal::new(Config::new(5, 3));
+        t.feed(b"abcde");
+        assert_eq!(t.cursor_x(), 4);
+        assert_eq!(t.cursor_y(), 0);
+        assert!(t.pending_wrap());
+        t.feed(b"f");
+        assert_eq!(t.cursor_x(), 1);
+        assert_eq!(t.cursor_y(), 1);
+        assert!(!t.pending_wrap());
+        assert_eq!(
+            String::from_utf8(t.format_plain(true, false)).unwrap(),
+            "abcde\nf"
+        );
+        assert_eq!(
+            String::from_utf8(t.format_plain(true, true)).unwrap(),
+            "abcdef"
+        );
+    }
+
+    #[test]
+    fn wide_char_wraps_at_right_margin() {
+        let mut t = Terminal::new(Config::new(5, 3));
+        t.feed("abcd中".as_bytes());
+        assert_eq!(t.active_cell(4, 0).unwrap().wide(), CellWide::SpacerHead);
+        assert_eq!(t.active_cell(0, 1).unwrap().wide(), CellWide::Wide);
+        assert_eq!(t.active_cell(1, 1).unwrap().wide(), CellWide::SpacerTail);
+        assert_eq!(t.cursor_x(), 2);
+        assert_eq!(t.cursor_y(), 1);
+        assert_eq!(
+            String::from_utf8(t.format_plain(true, true)).unwrap(),
+            "abcd中"
+        );
+    }
+
+    #[test]
+    fn cursor_movement_and_erase() {
+        let mut t = Terminal::new(Config::new(10, 4));
+        t.feed(b"0123456789\r\nabcdefghij\x1b[1;5H\x1b[K");
+        assert_eq!(
+            String::from_utf8(t.format_plain(true, false)).unwrap(),
+            "0123\nabcdefghij"
+        );
+        t.feed(b"\x1b[2;3H\x1b[1K");
+        assert_eq!(
+            String::from_utf8(t.format_plain(true, false)).unwrap(),
+            "0123\n   defghij"
+        );
+    }
+
+    #[test]
+    fn sgr_256_and_truecolor_semicolon_and_colon() {
+        let mut t = Terminal::new(Config::new(20, 4));
+        t.feed(b"\x1b[38;5;196;48;2;10;20;30mA\x1b[4:3;58:2::1:2:3mB");
+        let a = t.active_cell_style(0, 0).unwrap();
+        assert_eq!(a.fg, StyleColor::Palette(196));
+        assert_eq!(a.bg, StyleColor::Rgb(10, 20, 30));
+        let b = t.active_cell_style(1, 0).unwrap();
+        assert_eq!(b.underline(), 3);
+        assert_eq!(b.underline_color, StyleColor::Rgb(1, 2, 3));
+    }
+
+    #[test]
+    fn scrollback_is_capped_by_page_count() {
+        let mut t = Terminal::new(Config {
+            cols: 10,
+            rows: 4,
+            max_scrollback_pages: 2,
+        });
+        for i in 0..1500 {
+            t.feed(format!("line {i}\r\n").as_bytes());
+        }
+        assert!(t.pages.len() <= 3);
+        assert!(t.scrollback_rows() > 0);
+    }
+}

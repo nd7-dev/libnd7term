@@ -9,8 +9,10 @@
 
 #![forbid(unsafe_code)]
 
+pub mod grid;
 pub mod parser;
 pub mod stream;
+pub mod width;
 
 /// The crate version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
