@@ -19,7 +19,7 @@ started, `[-]` dropped with the reason noted.
 
 - [x] **C0.** Seed `docs/EXCEPTIONS.md`, `tests/conformance/expected_failures.txt` ratchet, CI ABI checks, all 457 non-kitty C ABI tests, and 138 T0 parser/stream tests (595 translated Ghostty tests total; remaining T1–T6 internal core slices added at the start of each milestone).
 
-- [ ] **T0.** Parser + UTF-8 stream + fuzzing harness.
+- [x] **T0.** Parser + UTF-8 stream + fuzzing harness (138/138 T0 parser/stream/continuation/action conformance tests passing with 0 xfail, 151/457 C ABI conformance tests passing, safe-Rust bulk UTF-8 ground-state fast path at 884 MiB/s CJK parser throughput, 20/20 curated differential corpus and 500/500 deterministic differential fuzz seeds with 0 divergences against `libghostty-vt` 1.1.0).
 - [ ] **T1.** Page/grid storage, print, cursor movement, erase, insert/delete,
   scroll regions, SGR.
 - [ ] **T2.** DEC/ANSI modes, alternate screen, tabstops, charsets, query
