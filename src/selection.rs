@@ -782,6 +782,17 @@ pub fn select_output(term: &Terminal, pin: ScreenPoint) -> Option<Selection> {
         end = next;
     }
 
+    // Skip leading empty cells (default semantic_content is Output, matching Ghostty
+    // `PageList.highlightSemanticContent(..., .output)`).
+    while start != end {
+        if let Some(c) = term.screen_cell(start.y, start.x)
+            && c.has_text()
+        {
+            break;
+        }
+        start = right_wrap(start, cols, total)?;
+    }
+
     // Trim trailing blank rows/cells from the output block.
     while end != start {
         if let Some(c) = term.screen_cell(end.y, end.x)

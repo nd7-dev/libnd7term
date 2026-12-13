@@ -125,7 +125,7 @@ mod selection_tests {
                 let mut t = Terminal::new(Config::new(20, 6));
                 t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07ls\x1b]133;C\x07\r\nfile1\r\nfile2\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ ");
                 let out = select_output(&t, ScreenPoint::new(1, 0)).expect("output");
-                assert_eq!(plain(&t, Some(out)).trim(), "file1\nfile2");
+                assert_eq!(plain(&t, Some(out)), "file1\nfile2");
             }),
             case("t6::selection::linear_and_rectangular_bounds", || {
                 let lin = Selection::new(ScreenPoint::new(2, 5), ScreenPoint::new(0, 2), false);

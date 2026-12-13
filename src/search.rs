@@ -412,18 +412,22 @@ impl TerminalSearch {
         out
     }
 
-    /// Collect resolved matches intersecting the current viewport (newest to oldest).
+    /// Collect resolved matches intersecting the current viewport (top-to-bottom, left-to-right,
+    /// matching Ghostty `TerminalSearch.viewportMatches`).
     pub fn viewport_matches(&self, term: &Terminal) -> Vec<Selection> {
         let vp_start = term.viewport_row_offset();
         let vp_end = vp_start + usize::from(term.rows());
-        self.matches(term)
+        let mut out: Vec<Selection> = self
+            .matches(term)
             .into_iter()
             .filter(|sel| {
                 let min_y = sel.start.y.min(sel.end.y);
                 let max_y = sel.start.y.max(sel.end.y);
                 max_y >= vp_start && min_y < vp_end
             })
-            .collect()
+            .collect();
+        out.sort_by_key(|sel| (sel.start.y, sel.start.x));
+        out
     }
 
     /// Advance the selected match in `direction`, wrapping around at both ends.
