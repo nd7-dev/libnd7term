@@ -48,6 +48,12 @@ pub enum OscCommand {
         data: Vec<u8>,
         terminator: Terminator,
     },
+    /// OSC 5522: Kitty clipboard protocol.
+    KittyClipboard {
+        metadata: Vec<u8>,
+        payload: Option<Vec<u8>>,
+        terminator: Terminator,
+    },
     /// OSC 133: semantic prompt command payload (parsed further in T4).
     SemanticPrompt(Vec<u8>),
     /// OSC 9 or OSC 777: desktop notification.
@@ -110,8 +116,11 @@ impl OscParser {
     /// Effective cap for the OSC number currently being accumulated.
     #[inline]
     fn current_cap(&self) -> usize {
-        // OSC 52 clipboard payloads may allocate up to MAX_ALLOCATING_BUF (8 MiB).
-        if self.buf.starts_with(b"52;") {
+        // OSC 52, 5522, and 7501 payloads may allocate up to MAX_ALLOCATING_BUF (8 MiB).
+        if self.buf.starts_with(b"52;")
+            || self.buf.starts_with(b"5522;")
+            || self.buf.starts_with(b"7501;")
+        {
             MAX_ALLOCATING_BUF
         } else {
             MAX_BUF.max(self.unknown_max_bytes)
@@ -137,9 +146,10 @@ impl OscParser {
         if self.overflowed || bytes.is_empty() {
             return;
         }
-        // Check header bytes first so `52;` unlocks the allocating cap before bulk copy.
+        // Check header bytes first so allocating prefixes (`52;`, `5522;`, `7501;`)
+        // unlock MAX_ALLOCATING_BUF before bulk copy.
         let mut idx = 0usize;
-        while idx < bytes.len() && self.buf.len() < 3 {
+        while idx < bytes.len() && self.buf.len() < 5 {
             self.next(bytes[idx]);
             idx += 1;
         }
@@ -160,6 +170,10 @@ impl OscParser {
     /// Finish the current OSC sequence with the terminating byte (`0x07` for BEL, else ST)
     /// and return the parsed `OscCommand`, if valid.
     pub fn end(&mut self, terminator_byte: u8) -> Option<&OscCommand> {
+        if terminator_byte == 0x18 || terminator_byte == 0x1A {
+            self.last_command = None;
+            return None;
+        }
         let terminator = Terminator::from_byte(terminator_byte);
         let cmd = self.parse_buffer(terminator);
         self.last_command = cmd;
@@ -180,17 +194,38 @@ impl OscParser {
 
         let num = parse_u32_ascii(num_bytes);
         match num {
-            Some(0) | Some(2) if semi.is_some() && !self.overflowed => {
-                Some(OscCommand::ChangeWindowTitle(payload.to_vec()))
+            Some(0) | Some(2) if semi.is_some() => {
+                if self.overflowed {
+                    None
+                } else {
+                    Some(OscCommand::ChangeWindowTitle(payload.to_vec()))
+                }
             }
-            Some(1) if semi.is_some() && !self.overflowed => {
-                Some(OscCommand::ChangeWindowIcon(payload.to_vec()))
+            Some(1) if semi.is_some() => {
+                if self.overflowed {
+                    None
+                } else {
+                    Some(OscCommand::ChangeWindowIcon(payload.to_vec()))
+                }
             }
-            Some(7) if semi.is_some() && !self.overflowed => {
-                Some(OscCommand::ReportPwd(payload.to_vec()))
+            Some(7) if semi.is_some() => {
+                if self.overflowed {
+                    None
+                } else {
+                    Some(OscCommand::ReportPwd(payload.to_vec()))
+                }
             }
-            Some(8) if semi.is_some() && !self.overflowed => parse_osc_8(payload),
-            Some(9) if semi.is_some() && !self.overflowed => {
+            Some(8) if semi.is_some() => {
+                if self.overflowed {
+                    None
+                } else {
+                    parse_osc_8(payload)
+                }
+            }
+            Some(9) if semi.is_some() => {
+                if self.overflowed {
+                    return None;
+                }
                 // Plain OSC 9;<msg> desktop notification (ConEmu 9;1..11 handled in T4).
                 if payload.starts_with(b"1;")
                     || payload.starts_with(b"2;")
@@ -206,16 +241,47 @@ impl OscParser {
                     })
                 }
             }
-            Some(22) if semi.is_some() && !self.overflowed => {
-                Some(OscCommand::MouseShape(payload.to_vec()))
+            Some(22) if semi.is_some() => {
+                if self.overflowed {
+                    None
+                } else {
+                    Some(OscCommand::MouseShape(payload.to_vec()))
+                }
             }
-            Some(52) if semi.is_some() && !self.overflowed => parse_osc_52(payload, terminator),
-            Some(133) if semi.is_some() && !self.overflowed => {
-                Some(OscCommand::SemanticPrompt(payload.to_vec()))
+            Some(52) if semi.is_some() => {
+                if self.overflowed {
+                    None
+                } else {
+                    parse_osc_52(payload, terminator)
+                }
             }
-            Some(777) if semi.is_some() && !self.overflowed => parse_osc_777(payload),
-            Some(7501) if semi.is_some() && !self.overflowed => {
-                Some(OscCommand::ProgramStatus(payload.to_vec()))
+            Some(133) if semi.is_some() => {
+                if self.overflowed {
+                    None
+                } else {
+                    Some(OscCommand::SemanticPrompt(payload.to_vec()))
+                }
+            }
+            Some(777) if semi.is_some() => {
+                if self.overflowed {
+                    None
+                } else {
+                    parse_osc_777(payload)
+                }
+            }
+            Some(5522) if semi.is_some() => {
+                if self.overflowed {
+                    None
+                } else {
+                    Some(parse_osc_5522(payload, terminator))
+                }
+            }
+            Some(7501) if semi.is_some() => {
+                if self.overflowed {
+                    None
+                } else {
+                    Some(OscCommand::ProgramStatus(payload.to_vec()))
+                }
             }
             _ => self.capture_unknown(terminator),
         }
@@ -273,6 +339,9 @@ fn parse_osc_8(payload: &[u8]) -> Option<OscCommand> {
 fn parse_osc_52(payload: &[u8], terminator: Terminator) -> Option<OscCommand> {
     let semi = payload.iter().position(|&b| b == b';')?;
     let kind_bytes = &payload[..semi];
+    if kind_bytes.len() > 1 {
+        return None;
+    }
     let data = &payload[semi + 1..];
     // Ghostty uses first byte of selection kind (defaulting to b'c' when empty).
     let kind = kind_bytes.first().copied().unwrap_or(b'c');
@@ -281,6 +350,21 @@ fn parse_osc_52(payload: &[u8], terminator: Terminator) -> Option<OscCommand> {
         data: data.to_vec(),
         terminator,
     })
+}
+
+fn parse_osc_5522(payload: &[u8], terminator: Terminator) -> OscCommand {
+    match payload.iter().position(|&b| b == b';') {
+        Some(pos) => OscCommand::KittyClipboard {
+            metadata: payload[..pos].to_vec(),
+            payload: Some(payload[pos + 1..].to_vec()),
+            terminator,
+        },
+        None => OscCommand::KittyClipboard {
+            metadata: payload.to_vec(),
+            payload: None,
+            terminator,
+        },
+    }
 }
 
 fn parse_osc_777(payload: &[u8]) -> Option<OscCommand> {

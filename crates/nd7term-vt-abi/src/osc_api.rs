@@ -21,6 +21,7 @@ fn command_type_of(cmd: &OscCommand) -> GhosttyOscCommandType {
         OscCommand::ChangeWindowIcon(_) => GHOSTTY_OSC_COMMAND_CHANGE_WINDOW_ICON,
         OscCommand::SemanticPrompt(_) => GHOSTTY_OSC_COMMAND_SEMANTIC_PROMPT,
         OscCommand::ClipboardContents { .. } => GHOSTTY_OSC_COMMAND_CLIPBOARD_CONTENTS,
+        OscCommand::KittyClipboard { .. } => GHOSTTY_OSC_COMMAND_KITTY_CLIPBOARD_PROTOCOL,
         OscCommand::ReportPwd(_) => GHOSTTY_OSC_COMMAND_REPORT_PWD,
         OscCommand::MouseShape(_) => GHOSTTY_OSC_COMMAND_MOUSE_SHAPE,
         OscCommand::ShowDesktopNotification { .. } => GHOSTTY_OSC_COMMAND_SHOW_DESKTOP_NOTIFICATION,

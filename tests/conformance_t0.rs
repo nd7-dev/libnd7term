@@ -977,7 +977,14 @@ mod utf8_decoder_tests {
 
 mod stream_tests {
     use super::*;
+    use nd7term::action::{
+        Action, ActionHandler, ActionStream, CursorStyle, DeviceStatus, DeviceStatusRequest,
+        EraseDisplay, EraseLine, Mode, ProtectedMode, RawMode, ResizeWindow, SizeReportStyle,
+        XtChecksumFlags, XtChecksumRequest,
+    };
+    use nd7term::osc::Terminator;
     use nd7term::parser::{Csi, Esc};
+    use nd7term::sgr::Attribute;
     use nd7term::stream::{Handler, Stream};
     use std::fmt::Write as _;
 
@@ -1583,219 +1590,880 @@ mod stream_tests {
 
     // Ghostty: test "stream: cursor right (CUF)"
     fn cursor_right_cuf() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
-        s.feed(b"\x1b[C\x1b[5C\x1b[5;4C\x1b[?3C", &mut h);
-        panic!(
-            "TODO(T0): high-level Stream Action::CursorRight (CUF) dispatch not yet implemented"
-        );
+        #[derive(Default)]
+        struct H {
+            amount: u16,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                if let Action::CursorRight(v) = action {
+                    self.amount = v;
+                }
+            }
+        }
+
+        let mut s = ActionStream::new();
+        let mut h = H::default();
+        s.feed(b"\x1b[C", &mut h);
+        assert_eq!(h.amount, 1);
+
+        s.feed(b"\x1b[5C", &mut h);
+        assert_eq!(h.amount, 5);
+
+        h.amount = 0;
+        s.feed(b"\x1b[5;4C", &mut h);
+        assert_eq!(h.amount, 0);
+
+        h.amount = 0;
+        s.feed(b"\x1b[?3C", &mut h);
+        assert_eq!(h.amount, 0);
     }
 
     // Ghostty: test "stream: XTQMODKEYS query modifyOtherKeys (CSI ? 4 m)"
     fn xtqmodkeys_query_modify_other_keys() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
-        s.feed(b"\x1b[?4m\x1b[?0m\x1b[?1m\x1b[?2m\x1b[?4;2m", &mut h);
-        panic!(
-            "TODO(T0): high-level Stream Action::ModifyKeyQuery (XTQMODKEYS) dispatch not yet implemented"
-        );
+        #[derive(Default)]
+        struct H {
+            queries: u32,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                if matches!(action, Action::ModifyKeyQuery) {
+                    self.queries += 1;
+                }
+            }
+        }
+
+        let mut s = ActionStream::new();
+        let mut h = H::default();
+
+        s.feed(b"\x1b[?4m", &mut h);
+        assert_eq!(h.queries, 1);
+
+        s.feed(b"\x1b[?0m", &mut h);
+        s.feed(b"\x1b[?1m", &mut h);
+        s.feed(b"\x1b[?2m", &mut h);
+        assert_eq!(h.queries, 1);
+
+        s.feed(b"\x1b[?4;2m", &mut h);
+        assert_eq!(h.queries, 1);
     }
 
     // Ghostty: test "stream: dec set mode (SM) and reset mode (RM)"
     fn dec_set_mode_and_reset_mode() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
-        s.feed(b"\x1b[?6h\x1b[?6l\x1b[6 h", &mut h);
-        panic!(
-            "TODO(T0): high-level Stream Action::SetMode/ResetMode (DEC) dispatch not yet implemented"
-        );
+        struct H {
+            mode: Mode,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                match action {
+                    Action::SetMode(m) => self.mode = m,
+                    Action::ResetMode(_) => self.mode = Mode::CursorKeys,
+                    _ => {}
+                }
+            }
+        }
+
+        let mut s = ActionStream::new();
+        let mut h = H {
+            mode: Mode::CursorKeys,
+        };
+        s.feed(b"\x1b[?6h", &mut h);
+        assert_eq!(h.mode, Mode::Origin);
+
+        s.feed(b"\x1b[?6l", &mut h);
+        assert_eq!(h.mode, Mode::CursorKeys);
+
+        h.mode = Mode::CursorKeys;
+        s.feed(b"\x1b[6 h", &mut h);
+        assert_eq!(h.mode, Mode::CursorKeys);
     }
 
     // Ghostty: test "stream: ansi set mode (SM) and reset mode (RM)"
     fn ansi_set_mode_and_reset_mode() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
-        s.feed(b"\x1b[4h\x1b[4l\x1b[>5h", &mut h);
-        panic!(
-            "TODO(T0): high-level Stream Action::SetMode/ResetMode (ANSI) dispatch not yet implemented"
-        );
+        #[derive(Default)]
+        struct H {
+            mode: Option<Mode>,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                match action {
+                    Action::SetMode(m) => self.mode = Some(m),
+                    Action::ResetMode(_) => self.mode = None,
+                    _ => {}
+                }
+            }
+        }
+
+        let mut s = ActionStream::new();
+        let mut h = H::default();
+        s.feed(b"\x1b[4h", &mut h);
+        assert_eq!(h.mode, Some(Mode::Insert));
+
+        s.feed(b"\x1b[4l", &mut h);
+        assert_eq!(h.mode, None);
+
+        h.mode = None;
+        s.feed(b"\x1b[>5h", &mut h);
+        assert_eq!(h.mode, None);
     }
 
     // Ghostty: test "stream: DECSTR dispatch"
     fn decstr_dispatch() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
-        s.feed(b"\x1b[!p\x1b[1!p\x1b[?!p\x1b[$p", &mut h);
-        panic!(
-            "TODO(T0): high-level Stream Action::SoftReset (DECSTR) dispatch not yet implemented"
-        );
+        #[derive(Default)]
+        struct H {
+            calls: usize,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                if matches!(action, Action::SoftReset) {
+                    self.calls += 1;
+                }
+            }
+        }
+
+        let cases: &[(&[u8], usize)] = &[
+            (b"\x1b[!p", 1),
+            (b"\x1b[1!p", 0),
+            (b"\x1b[?!p", 0),
+            (b"\x1b[$p", 0),
+        ];
+        for &(input, expected) in cases {
+            let mut s = ActionStream::new();
+            let mut h = H::default();
+            s.feed(input, &mut h);
+            assert_eq!(h.calls, expected, "input={input:?}");
+        }
     }
 
     // Ghostty: test "stream: device status dispatch"
     fn device_status_dispatch() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
-        s.feed(
-            b"\x1b[5n\x1b[?26n\x1b[?63;123n\x1b[?63n\x1b[?26;1n\x1b[?63;1;2n\x1b[n\x1b[?64n",
-            &mut h,
-        );
-        panic!(
-            "TODO(T0): high-level Stream Action::DeviceStatus (DSR/DECCKSR) dispatch not yet implemented"
-        );
+        #[derive(Default)]
+        struct H {
+            calls: usize,
+            value: Option<DeviceStatus>,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                if let Action::DeviceStatus(v) = action {
+                    self.calls += 1;
+                    self.value = Some(v);
+                }
+            }
+        }
+
+        let cases: &[(&[u8], Option<DeviceStatus>)] = &[
+            (
+                b"\x1b[5n",
+                Some(DeviceStatus {
+                    request: DeviceStatusRequest::OperatingStatus,
+                    id: 0,
+                }),
+            ),
+            (
+                b"\x1b[?26n",
+                Some(DeviceStatus {
+                    request: DeviceStatusRequest::KeyboardStatus,
+                    id: 0,
+                }),
+            ),
+            (
+                b"\x1b[?63;123n",
+                Some(DeviceStatus {
+                    request: DeviceStatusRequest::MemoryChecksum,
+                    id: 123,
+                }),
+            ),
+            (
+                b"\x1b[?63n",
+                Some(DeviceStatus {
+                    request: DeviceStatusRequest::MemoryChecksum,
+                    id: 0,
+                }),
+            ),
+            (b"\x1b[?26;1n", None),
+            (b"\x1b[?63;1;2n", None),
+            (b"\x1b[n", None),
+            (b"\x1b[?64n", None),
+        ];
+
+        for &(input, expected) in cases {
+            let mut s = ActionStream::new();
+            let mut h = H::default();
+            s.feed(input, &mut h);
+            assert_eq!(h.calls, usize::from(expected.is_some()), "input={input:?}");
+            assert_eq!(h.value, expected, "input={input:?}");
+        }
     }
 
     // Ghostty: test "stream: DECRQCRA dispatch"
     fn decrqcra_dispatch() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
-        s.feed(
-            b"\x1b[7;1;2;3;4;5*y\x1b[7*y\x1b[*y\x1b[1;1;2;3*y\x1b[1;1;1;1;1;1;1*y\x1b[1;1;1;1;1;1y\x1b[1;1;1;1;1;1\"y",
-            &mut h,
-        );
-        panic!(
-            "TODO(T0): high-level Stream Action::RequestXtChecksum (DECRQCRA) dispatch not yet implemented"
-        );
+        #[derive(Default)]
+        struct H {
+            calls: usize,
+            req: Option<XtChecksumRequest>,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                if let Action::RequestXtChecksum(req) = action {
+                    self.calls += 1;
+                    self.req = Some(req);
+                }
+            }
+        }
+
+        let cases: &[(&[u8], Option<XtChecksumRequest>)] = &[
+            (
+                b"\x1b[7;1;2;3;4;5*y",
+                Some(XtChecksumRequest {
+                    id: 7,
+                    top: 2,
+                    left: 3,
+                    bottom: 4,
+                    right: 5,
+                }),
+            ),
+            (
+                b"\x1b[7*y",
+                Some(XtChecksumRequest {
+                    id: 7,
+                    ..XtChecksumRequest::default()
+                }),
+            ),
+            (b"\x1b[*y", Some(XtChecksumRequest::default())),
+            (
+                b"\x1b[1;1;2;3*y",
+                Some(XtChecksumRequest {
+                    id: 1,
+                    top: 2,
+                    left: 3,
+                    bottom: 0,
+                    right: 0,
+                }),
+            ),
+            (b"\x1b[1;1;1;1;1;1;1*y", None),
+            (b"\x1b[1;1;1;1;1;1y", None),
+            (b"\x1b[1;1;1;1;1;1\"y", None),
+        ];
+
+        for &(input, expected) in cases {
+            let mut s = ActionStream::new();
+            let mut h = H::default();
+            s.feed(input, &mut h);
+            if let Some(req) = expected {
+                assert_eq!(h.calls, 1, "input={input:?}");
+                assert_eq!(h.req, Some(req), "input={input:?}");
+            } else {
+                assert_eq!(h.calls, 0, "input={input:?}");
+            }
+        }
     }
 
     // Ghostty: test "stream: XTCHECKSUM dispatch"
     fn xtchecksum_dispatch() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
-        s.feed(b"\x1b[#y\x1b[0#y\x1b[5#y\x1b[48#y\x1b[1;2#y", &mut h);
-        panic!(
-            "TODO(T0): high-level Stream Action::XtChecksumExtension (XTCHECKSUM) dispatch not yet implemented"
-        );
+        #[derive(Default)]
+        struct H {
+            calls: usize,
+            flags: Option<XtChecksumFlags>,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                if let Action::XtChecksumExtension(flags) = action {
+                    self.calls += 1;
+                    self.flags = Some(flags);
+                }
+            }
+        }
+
+        let cases: &[(&[u8], Option<XtChecksumFlags>)] = &[
+            (b"\x1b[#y", Some(XtChecksumFlags::default())),
+            (b"\x1b[0#y", Some(XtChecksumFlags::default())),
+            (
+                b"\x1b[5#y",
+                Some(XtChecksumFlags {
+                    positive: true,
+                    no_trim: true,
+                    ..XtChecksumFlags::default()
+                }),
+            ),
+            (
+                b"\x1b[48#y",
+                Some(XtChecksumFlags {
+                    full: true,
+                    ..XtChecksumFlags::default()
+                }),
+            ),
+            (b"\x1b[1;2#y", None),
+        ];
+
+        for &(input, expected) in cases {
+            let mut s = ActionStream::new();
+            let mut h = H::default();
+            s.feed(input, &mut h);
+            if let Some(flags) = expected {
+                assert_eq!(h.calls, 1, "input={input:?}");
+                assert_eq!(h.flags, Some(flags), "input={input:?}");
+            } else {
+                assert_eq!(h.calls, 0, "input={input:?}");
+            }
+        }
     }
 
     // Ghostty: test "stream: DECRQM dispatch"
     fn decrqm_dispatch() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
-        s.feed(
-            b"\x1b[4$p\x1b[?4$p\x1b[9999$p\x1b[?9999$p\x1b[4p\x1b[?4p\x1b[4!p\x1b[4 p\x1b[>4$p\x1b[?4!p\x1b[$p\x1b[?$p\x1b[4;20$p\x1b[?4;7$p\x1b[4:20$p",
-            &mut h,
-        );
-        panic!(
-            "TODO(T0): high-level Stream Action::RequestMode/RequestModeUnknown (DECRQM) dispatch not yet implemented"
-        );
+        #[derive(Default)]
+        struct H {
+            calls: usize,
+            mode: Option<Mode>,
+            raw: Option<RawMode>,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                match action {
+                    Action::RequestMode(m) => {
+                        self.calls += 1;
+                        self.mode = Some(m);
+                    }
+                    Action::RequestModeUnknown(raw) => {
+                        self.calls += 1;
+                        self.raw = Some(raw);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let cases: &[(&[u8], Option<Mode>, Option<RawMode>)] = &[
+            (b"\x1b[4$p", Some(Mode::Insert), None),
+            (b"\x1b[?4$p", Some(Mode::SlowScroll), None),
+            (
+                b"\x1b[9999$p",
+                None,
+                Some(RawMode {
+                    mode: 9999,
+                    ansi: true,
+                }),
+            ),
+            (
+                b"\x1b[?9999$p",
+                None,
+                Some(RawMode {
+                    mode: 9999,
+                    ansi: false,
+                }),
+            ),
+            (b"\x1b[4p", None, None),
+            (b"\x1b[?4p", None, None),
+            (b"\x1b[4!p", None, None),
+            (b"\x1b[4 p", None, None),
+            (b"\x1b[>4$p", None, None),
+            (b"\x1b[?4!p", None, None),
+            (b"\x1b[$p", None, None),
+            (b"\x1b[?$p", None, None),
+            (b"\x1b[4;20$p", None, None),
+            (b"\x1b[?4;7$p", None, None),
+            (b"\x1b[4:20$p", None, None),
+        ];
+
+        for &(input, mode, raw) in cases {
+            for split in 0..=input.len() {
+                let mut s = ActionStream::new();
+                let mut h = H::default();
+                s.feed(&input[..split], &mut h);
+                if split < input.len() {
+                    assert_eq!(h.calls, 0, "input={input:?} split={split}");
+                }
+                s.feed(&input[split..], &mut h);
+                let expected_calls = usize::from(mode.is_some() || raw.is_some());
+                assert_eq!(h.calls, expected_calls, "input={input:?} split={split}");
+                assert_eq!(h.mode, mode, "input={input:?} split={split}");
+                assert_eq!(h.raw, raw, "input={input:?} split={split}");
+            }
+        }
     }
 
     // Ghostty: test "stream: ansi set mode (SM) and reset mode (RM) with unknown value"
     fn ansi_set_mode_and_reset_mode_unknown_value() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
-        s.feed(b"\x1b[6h\x1b[6l", &mut h);
-        panic!(
-            "TODO(T0): high-level Stream Action::SetMode/ResetMode unknown ANSI mode filtering not yet implemented"
-        );
+        #[derive(Default)]
+        struct H {
+            mode: Option<Mode>,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                match action {
+                    Action::SetMode(m) => self.mode = Some(m),
+                    Action::ResetMode(_) => self.mode = None,
+                    _ => {}
+                }
+            }
+        }
+
+        let mut s = ActionStream::new();
+        let mut h = H::default();
+        s.feed(b"\x1b[6h", &mut h);
+        assert_eq!(h.mode, None);
+
+        s.feed(b"\x1b[6l", &mut h);
+        assert_eq!(h.mode, None);
     }
 
     // Ghostty: test "stream: restore mode"
     fn restore_mode() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
-        s.feed(b"\x1b[?42r", &mut h);
-        panic!(
-            "TODO(T0): high-level Stream Action::RestoreMode vs TopAndBottomMargin dispatch not yet implemented"
-        );
+        #[derive(Default)]
+        struct H {
+            called: bool,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                if matches!(action, Action::TopAndBottomMargin(_)) {
+                    self.called = true;
+                }
+            }
+        }
+
+        let mut s = ActionStream::new();
+        let mut h = H::default();
+        for &b in b"\x1b[?42r" {
+            s.feed_byte(b, &mut h);
+        }
+        assert!(!h.called);
     }
 
     // Ghostty: test "stream: pop kitty keyboard with no params defaults to 1"
     fn pop_kitty_keyboard_no_params_defaults_to_1() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
-        s.feed(b"\x1b[<u", &mut h);
-        panic!("TODO(T0): high-level Stream Action::KittyKeyboardPop dispatch not yet implemented");
+        #[derive(Default)]
+        struct H {
+            n: u16,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                if let Action::KittyKeyboardPop(n) = action {
+                    self.n = n;
+                }
+            }
+        }
+
+        let mut s = ActionStream::new();
+        let mut h = H::default();
+        for &b in b"\x1b[<u" {
+            s.feed_byte(b, &mut h);
+        }
+        assert_eq!(h.n, 1);
     }
 
     // Ghostty: test "stream: DECSCA"
     fn decsca() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
-        s.feed(b"\x1b[\"q\x1b[0\"q\x1b[2\"q\x1b[1\"q", &mut h);
-        panic!(
-            "TODO(T0): high-level Stream Action::ProtectedMode* (DECSCA) dispatch not yet implemented"
-        );
+        #[derive(Default)]
+        struct H {
+            v: Option<ProtectedMode>,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                match action {
+                    Action::ProtectedModeOff => self.v = Some(ProtectedMode::Off),
+                    Action::ProtectedModeIso => self.v = Some(ProtectedMode::Iso),
+                    Action::ProtectedModeDec => self.v = Some(ProtectedMode::Dec),
+                    _ => {}
+                }
+            }
+        }
+
+        let mut s = ActionStream::new();
+        let mut h = H::default();
+        for &b in b"\x1b[\"q" {
+            s.feed_byte(b, &mut h);
+        }
+        assert_eq!(h.v, Some(ProtectedMode::Off));
+
+        for &b in b"\x1b[0\"q" {
+            s.feed_byte(b, &mut h);
+        }
+        assert_eq!(h.v, Some(ProtectedMode::Off));
+
+        for &b in b"\x1b[2\"q" {
+            s.feed_byte(b, &mut h);
+        }
+        assert_eq!(h.v, Some(ProtectedMode::Off));
+
+        for &b in b"\x1b[1\"q" {
+            s.feed_byte(b, &mut h);
+        }
+        assert_eq!(h.v, Some(ProtectedMode::Dec));
     }
 
     // Ghostty: test "stream: DECED, DECSED"
     fn deced_decsed() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
-        s.feed(
-            b"\x1b[?J\x1b[?0J\x1b[?1J\x1b[?2J\x1b[?3J\x1b[J\x1b[0J\x1b[1J\x1b[2J\x1b[3J\x1b[>0J",
-            &mut h,
-        );
-        panic!(
-            "TODO(T0): high-level Stream Action::EraseDisplay* (DECED/DECSED) dispatch not yet implemented"
-        );
+        #[derive(Default)]
+        struct H {
+            mode: Option<EraseDisplay>,
+            protected: Option<bool>,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                match action {
+                    Action::EraseDisplayBelow { protected } => {
+                        self.mode = Some(EraseDisplay::Below);
+                        self.protected = Some(protected);
+                    }
+                    Action::EraseDisplayAbove { protected } => {
+                        self.mode = Some(EraseDisplay::Above);
+                        self.protected = Some(protected);
+                    }
+                    Action::EraseDisplayComplete { protected } => {
+                        self.mode = Some(EraseDisplay::Complete);
+                        self.protected = Some(protected);
+                    }
+                    Action::EraseDisplayScrollback { protected } => {
+                        self.mode = Some(EraseDisplay::Scrollback);
+                        self.protected = Some(protected);
+                    }
+                    Action::EraseDisplayScrollComplete { protected } => {
+                        self.mode = Some(EraseDisplay::ScrollComplete);
+                        self.protected = Some(protected);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut s = ActionStream::new();
+        let mut h = H::default();
+        let seqs: &[(&[u8], EraseDisplay, bool)] = &[
+            (b"\x1b[?J", EraseDisplay::Below, true),
+            (b"\x1b[?0J", EraseDisplay::Below, true),
+            (b"\x1b[?1J", EraseDisplay::Above, true),
+            (b"\x1b[?2J", EraseDisplay::Complete, true),
+            (b"\x1b[?3J", EraseDisplay::Scrollback, true),
+            (b"\x1b[J", EraseDisplay::Below, false),
+            (b"\x1b[0J", EraseDisplay::Below, false),
+            (b"\x1b[1J", EraseDisplay::Above, false),
+            (b"\x1b[2J", EraseDisplay::Complete, false),
+            (b"\x1b[3J", EraseDisplay::Scrollback, false),
+            // Invalid and ignored; previous state retained
+            (b"\x1b[>0J", EraseDisplay::Scrollback, false),
+        ];
+        for &(input, mode, protected) in seqs {
+            for &b in input {
+                s.feed_byte(b, &mut h);
+            }
+            assert_eq!(h.mode, Some(mode), "input={input:?}");
+            assert_eq!(h.protected, Some(protected), "input={input:?}");
+        }
     }
 
     // Ghostty: test "stream: DECEL, DECSEL"
     fn decel_decsel() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
-        s.feed(
-            b"\x1b[?K\x1b[?0K\x1b[?1K\x1b[?2K\x1b[K\x1b[0K\x1b[1K\x1b[2K\x1b[<1K",
-            &mut h,
-        );
-        panic!(
-            "TODO(T0): high-level Stream Action::EraseLine* (DECEL/DECSEL) dispatch not yet implemented"
-        );
+        #[derive(Default)]
+        struct H {
+            mode: Option<EraseLine>,
+            protected: Option<bool>,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                match action {
+                    Action::EraseLineRight { protected } => {
+                        self.mode = Some(EraseLine::Right);
+                        self.protected = Some(protected);
+                    }
+                    Action::EraseLineLeft { protected } => {
+                        self.mode = Some(EraseLine::Left);
+                        self.protected = Some(protected);
+                    }
+                    Action::EraseLineComplete { protected } => {
+                        self.mode = Some(EraseLine::Complete);
+                        self.protected = Some(protected);
+                    }
+                    Action::EraseLineRightUnlessPendingWrap { protected } => {
+                        self.mode = Some(EraseLine::RightUnlessPendingWrap);
+                        self.protected = Some(protected);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut s = ActionStream::new();
+        let mut h = H::default();
+        let seqs: &[(&[u8], EraseLine, bool)] = &[
+            (b"\x1b[?K", EraseLine::Right, true),
+            (b"\x1b[?0K", EraseLine::Right, true),
+            (b"\x1b[?1K", EraseLine::Left, true),
+            (b"\x1b[?2K", EraseLine::Complete, true),
+            (b"\x1b[K", EraseLine::Right, false),
+            (b"\x1b[0K", EraseLine::Right, false),
+            (b"\x1b[1K", EraseLine::Left, false),
+            (b"\x1b[2K", EraseLine::Complete, false),
+            // Invalid and ignored; previous state retained
+            (b"\x1b[<1K", EraseLine::Complete, false),
+        ];
+        for &(input, mode, protected) in seqs {
+            for &b in input {
+                s.feed_byte(b, &mut h);
+            }
+            assert_eq!(h.mode, Some(mode), "input={input:?}");
+            assert_eq!(h.protected, Some(protected), "input={input:?}");
+        }
     }
 
     // Ghostty: test "stream: DECSCUSR"
     fn decscusr() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
-        s.feed(b"\x1b[ q\x1b[1 q\x1b[?0 q", &mut h);
-        panic!(
-            "TODO(T0): high-level Stream Action::CursorStyle (DECSCUSR) dispatch not yet implemented"
-        );
+        #[derive(Default)]
+        struct H {
+            style: Option<CursorStyle>,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                if let Action::CursorStyle(st) = action {
+                    self.style = Some(st);
+                }
+            }
+        }
+
+        let mut s = ActionStream::new();
+        let mut h = H::default();
+        s.feed(b"\x1b[ q", &mut h);
+        assert_eq!(h.style, Some(CursorStyle::Default));
+
+        s.feed(b"\x1b[1 q", &mut h);
+        assert_eq!(h.style, Some(CursorStyle::BlinkingBlock));
+
+        s.feed(b"\x1b[?0 q", &mut h);
+        assert_eq!(h.style, Some(CursorStyle::BlinkingBlock));
     }
 
     // Ghostty: test "stream: DECSCUSR without space"
     fn decscusr_without_space() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
-        s.feed(b"\x1b[q\x1b[1q", &mut h);
-        panic!(
-            "TODO(T0): high-level Stream Action::CursorStyle (DECSCUSR) dispatch not yet implemented"
-        );
+        #[derive(Default)]
+        struct H {
+            style: Option<CursorStyle>,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                if let Action::CursorStyle(st) = action {
+                    self.style = Some(st);
+                }
+            }
+        }
+
+        let mut s = ActionStream::new();
+        let mut h = H::default();
+        s.feed(b"\x1b[q", &mut h);
+        assert_eq!(h.style, None);
+
+        s.feed(b"\x1b[1q", &mut h);
+        assert_eq!(h.style, None);
     }
 
     // Ghostty: test "stream: XTSHIFTESCAPE"
     fn xtshiftescape() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
-        s.feed(b"\x1b[>2s\x1b[>s\x1b[>0s\x1b[>1s\x1b[1 s", &mut h);
-        panic!(
-            "TODO(T0): high-level Stream Action::MouseShiftCapture (XTSHIFTESCAPE) dispatch not yet implemented"
-        );
+        #[derive(Default)]
+        struct H {
+            escape: Option<bool>,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                if let Action::MouseShiftCapture(v) = action {
+                    self.escape = Some(v);
+                }
+            }
+        }
+
+        let mut s = ActionStream::new();
+        let mut h = H::default();
+        s.feed(b"\x1b[>2s", &mut h);
+        assert_eq!(h.escape, None);
+
+        s.feed(b"\x1b[>s", &mut h);
+        assert_eq!(h.escape, Some(false));
+
+        s.feed(b"\x1b[>0s", &mut h);
+        assert_eq!(h.escape, Some(false));
+
+        s.feed(b"\x1b[>1s", &mut h);
+        assert_eq!(h.escape, Some(true));
+
+        s.feed(b"\x1b[1 s", &mut h);
+        assert_eq!(h.escape, Some(true));
     }
 
     // Ghostty: test "stream: change window title with invalid utf-8"
     fn change_window_title_with_invalid_utf8() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
-        s.feed(b"\x1b]2;abc\x1b\\\x1b]2;abc\xc0\x1b\\", &mut h);
-        panic!(
-            "TODO(T0): high-level Stream Action::WindowTitle UTF-8 validation not yet implemented"
-        );
+        #[derive(Default)]
+        struct H {
+            seen: bool,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                if matches!(action, Action::WindowTitle(_)) {
+                    self.seen = true;
+                }
+            }
+        }
+
+        {
+            let mut s = ActionStream::new();
+            let mut h = H::default();
+            s.feed(b"\x1b]2;abc\x1b\\", &mut h);
+            assert!(h.seen);
+        }
+        {
+            let mut s = ActionStream::new();
+            let mut h = H::default();
+            s.feed(b"\x1b]2;abc\xc0\x1b\\", &mut h);
+            assert!(!h.seen);
+        }
     }
 
     // Ghostty: test "stream: osc 52 large payload in chunks"
     fn osc_52_large_payload_in_chunks() {
-        panic!(
-            "TODO(T0): allocating OSC 52 large payload capture and Action::ClipboardContents not yet implemented"
+        #[derive(Default)]
+        struct H {
+            data: Vec<u8>,
+            kind: u8,
+            terminator: Option<Terminator>,
+            count: usize,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                if let Action::ClipboardContents {
+                    kind,
+                    data,
+                    terminator,
+                } = action
+                {
+                    self.count += 1;
+                    self.kind = kind;
+                    self.terminator = Some(terminator);
+                    self.data.extend_from_slice(data);
+                }
+            }
+        }
+
+        let prefix = b"\x1b]52;c;";
+        let payload_len = 150_000usize;
+        let mut input = Vec::with_capacity(prefix.len() + payload_len + 2);
+        input.extend_from_slice(prefix);
+        for i in 0..payload_len {
+            input.push(b'A' + (i % 26) as u8);
+        }
+        input.extend_from_slice(b"\x1b\\");
+
+        let mut s = ActionStream::new();
+        let mut h = H::default();
+        let mut i = 0;
+        while i < input.len() {
+            let end = (i + 4093).min(input.len());
+            s.feed(&input[i..end], &mut h);
+            i = end;
+        }
+
+        assert_eq!(h.count, 1);
+        assert_eq!(h.kind, b'c');
+        assert_eq!(h.terminator, Some(Terminator::St));
+        assert_eq!(
+            h.data.as_slice(),
+            &input[prefix.len()..prefix.len() + payload_len]
         );
     }
 
     // Ghostty: test "stream: osc bulk path matches per-byte path"
     fn osc_bulk_path_matches_per_byte_path() {
-        panic!(
-            "TODO(T0): high-level OSC bulk path and typed Action::ClipboardContents/WindowTitle dispatch not yet implemented"
-        );
+        #[derive(Default)]
+        struct H {
+            journal: String,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                match action {
+                    Action::ClipboardContents {
+                        kind,
+                        data,
+                        terminator,
+                    } => {
+                        let t = match terminator {
+                            Terminator::St => "st",
+                            Terminator::Bel => "bel",
+                        };
+                        let _ = writeln!(
+                            self.journal,
+                            "clip kind={} term={t} data={}",
+                            kind as char,
+                            String::from_utf8_lossy(data)
+                        );
+                    }
+                    Action::KittyClipboard {
+                        metadata, payload, ..
+                    } => {
+                        let _ = writeln!(
+                            self.journal,
+                            "kitty meta={} payload={:?}",
+                            String::from_utf8_lossy(metadata),
+                            payload.map(|p| String::from_utf8_lossy(p).into_owned())
+                        );
+                    }
+                    Action::WindowTitle(title) => {
+                        let _ = writeln!(self.journal, "title {title}");
+                    }
+                    Action::Print(ch) => {
+                        let _ = writeln!(self.journal, "print {ch}");
+                    }
+                    Action::PrintAscii(bytes) => {
+                        for &b in bytes {
+                            let _ = writeln!(self.journal, "print {}", b as char);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut long_52 = Vec::with_capacity(3016);
+        long_52.extend_from_slice(b"\x1b]52;c;");
+        long_52.resize(long_52.len() + 3000, b'y');
+        long_52.extend_from_slice(b"\x1b\\");
+
+        let mut long_title = Vec::with_capacity(3010);
+        long_title.extend_from_slice(b"\x1b]0;");
+        long_title.resize(long_title.len() + 3000, b'x');
+        long_title.push(0x07);
+
+        let cases: Vec<&[u8]> = vec![
+            b"\x1b]52;c;aGVsbG8=\x1b\\",
+            b"\x1b]52;c;aGVsbG8=\x07",
+            b"\x1b]52;;aGVsbG8=\x07",
+            b"\x1b]52;c;aGVs\x01bG8=\x07",
+            b"\x1b]52;c;aGVsbG8=\x18",
+            b"\x1b]52;c;aGVsbG8=\x1a",
+            b"\x1b]0;ab\x9ccd\x07",
+            b"\x1b]0;a title\x07x",
+            b"\x1b]2;another title\x1b\\\x1b]0;t2\x07",
+            b"\x1b]5522;type=write;aGVsbG8=\x1b\\",
+            b"\x1b]999;junk\x07",
+            &long_52,
+            &long_title,
+        ];
+
+        for case in cases {
+            let mut ref_s = ActionStream::new();
+            let mut ref_h = H::default();
+            for &b in case {
+                ref_s.feed_byte(b, &mut ref_h);
+            }
+
+            {
+                let mut s = ActionStream::new();
+                let mut h = H::default();
+                s.feed(case, &mut h);
+                assert_eq!(h.journal, ref_h.journal, "whole slice mismatch");
+            }
+
+            for split in 0..=case.len() {
+                let mut s = ActionStream::new();
+                let mut h = H::default();
+                s.feed(&case[..split], &mut h);
+                s.feed(&case[split..], &mut h);
+                assert_eq!(h.journal, ref_h.journal, "mismatch at split {split}");
+            }
+        }
     }
 
     // Ghostty: test "stream: printable ASCII with C0 controls matches per-byte path"
@@ -1894,72 +2562,184 @@ mod stream_tests {
 
     // Ghostty: test "stream: insert characters"
     fn insert_characters() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
-        s.feed(b"\x1b[42@\x1b[?42@", &mut h);
-        panic!(
-            "TODO(T0): high-level Stream Action::InsertBlanks (ICH) dispatch not yet implemented"
-        );
+        #[derive(Default)]
+        struct H {
+            called: bool,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                if matches!(action, Action::InsertBlanks(_)) {
+                    self.called = true;
+                }
+            }
+        }
+
+        let mut s = ActionStream::new();
+        let mut h = H::default();
+        for &b in b"\x1b[42@" {
+            s.feed_byte(b, &mut h);
+        }
+        assert!(h.called);
+
+        h.called = false;
+        for &b in b"\x1b[?42@" {
+            s.feed_byte(b, &mut h);
+        }
+        assert!(!h.called);
     }
 
     // Ghostty: test "stream: insert characters explicit zero clamps to 1"
     fn insert_characters_explicit_zero_clamps_to_1() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
-        s.feed(b"\x1b[0@", &mut h);
-        panic!(
-            "TODO(T0): high-level Stream Action::InsertBlanks explicit zero clamp not yet implemented"
-        );
+        #[derive(Default)]
+        struct H {
+            value: Option<usize>,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                if let Action::InsertBlanks(v) = action {
+                    self.value = Some(v);
+                }
+            }
+        }
+
+        let mut s = ActionStream::new();
+        let mut h = H::default();
+        for &b in b"\x1b[0@" {
+            s.feed_byte(b, &mut h);
+        }
+        assert_eq!(h.value, Some(1));
     }
 
     // Ghostty: test "stream: DECIC and DECDC"
     fn decic_and_decdc() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
-        s.feed(b"\x1b['}\x1b[3'}\x1b[0'~\x1b[5'~\x1b[3}\x1b[3~", &mut h);
-        panic!(
-            "TODO(T0): high-level Stream Action::InsertColumns/DeleteColumns (DECIC/DECDC) dispatch not yet implemented"
-        );
+        #[derive(Default)]
+        struct H {
+            insert: Option<usize>,
+            delete: Option<usize>,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                match action {
+                    Action::InsertColumns(v) => self.insert = Some(v),
+                    Action::DeleteColumns(v) => self.delete = Some(v),
+                    _ => {}
+                }
+            }
+        }
+
+        let mut s = ActionStream::new();
+        let mut h = H::default();
+        for &b in b"\x1b['}" {
+            s.feed_byte(b, &mut h);
+        }
+        assert_eq!(h.insert, Some(1));
+        for &b in b"\x1b[3'}" {
+            s.feed_byte(b, &mut h);
+        }
+        assert_eq!(h.insert, Some(3));
+        for &b in b"\x1b[0'~" {
+            s.feed_byte(b, &mut h);
+        }
+        assert_eq!(h.delete, Some(1));
+        for &b in b"\x1b[5'~" {
+            s.feed_byte(b, &mut h);
+        }
+        assert_eq!(h.delete, Some(5));
+
+        h = H::default();
+        for &b in b"\x1b[3}\x1b[3~" {
+            s.feed_byte(b, &mut h);
+        }
+        assert_eq!(h.insert, None);
+        assert_eq!(h.delete, None);
     }
 
     // Ghostty: test "stream: DECBI and DECFI"
     fn decbi_and_decfi() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
-        s.feed(b"\x1b6\x1b9\x1b9", &mut h);
-        panic!(
-            "TODO(T0): high-level Stream Action::BackIndex/ForwardIndex (DECBI/DECFI) dispatch not yet implemented"
-        );
+        #[derive(Default)]
+        struct H {
+            back: usize,
+            forward: usize,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                match action {
+                    Action::BackIndex => self.back += 1,
+                    Action::ForwardIndex => self.forward += 1,
+                    _ => {}
+                }
+            }
+        }
+
+        let mut s = ActionStream::new();
+        let mut h = H::default();
+        for &b in b"\x1b6\x1b9\x1b9" {
+            s.feed_byte(b, &mut h);
+        }
+        assert_eq!(h.back, 1);
+        assert_eq!(h.forward, 2);
     }
 
     // Ghostty: test "stream: SCOSC"
     fn scosc() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
-        s.feed(b"\x1b[s", &mut h);
-        panic!(
-            "TODO(T0): high-level Stream Action::LeftAndRightMarginAmbiguous (SCOSC) dispatch not yet implemented"
-        );
+        #[derive(Default)]
+        struct H {
+            called: bool,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                match action {
+                    Action::LeftAndRightMargin(_) => panic!("bad: unexpected DECSLRM"),
+                    Action::LeftAndRightMarginAmbiguous => self.called = true,
+                    _ => {}
+                }
+            }
+        }
+
+        let mut s = ActionStream::new();
+        let mut h = H::default();
+        for &b in b"\x1b[s" {
+            s.feed_byte(b, &mut h);
+        }
+        assert!(h.called);
     }
 
     // Ghostty: test "stream: SCORC"
     fn scorc() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
-        s.feed(b"\x1b[u", &mut h);
-        panic!(
-            "TODO(T0): high-level Stream Action::RestoreCursor (SCORC) dispatch not yet implemented"
-        );
+        #[derive(Default)]
+        struct H {
+            called: bool,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                if matches!(action, Action::RestoreCursor) {
+                    self.called = true;
+                }
+            }
+        }
+
+        let mut s = ActionStream::new();
+        let mut h = H::default();
+        for &b in b"\x1b[u" {
+            s.feed_byte(b, &mut h);
+        }
+        assert!(h.called);
     }
 
     // Ghostty: test "stream: too many csi params"
     fn too_many_csi_params() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
+        struct H;
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                if matches!(action, Action::CursorRight(_)) {
+                    panic!("unexpected CursorRight on too many CSI params");
+                }
+            }
+        }
+
+        let mut s = ActionStream::new();
+        let mut h = H;
         s.feed(b"\x1b[1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1C", &mut h);
-        panic!(
-            "TODO(T0): high-level Stream Action::CursorRight arity validation not yet implemented"
-        );
     }
 
     // Ghostty: test "stream: csi param too long"
@@ -1975,176 +2755,436 @@ mod stream_tests {
 
     // Ghostty: test "stream: send report with CSI t"
     fn send_report_with_csi_t() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
-        s.feed(b"\x1b[14t\x1b[16t\x1b[18t\x1b[19t\x1b[21t", &mut h);
-        panic!(
-            "TODO(T0): high-level Stream Action::SizeReport (CSI t) dispatch not yet implemented"
-        );
+        #[derive(Default)]
+        struct H {
+            style: Option<SizeReportStyle>,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                if let Action::SizeReport(st) = action {
+                    self.style = Some(st);
+                }
+            }
+        }
+
+        let mut s = ActionStream::new();
+        let mut h = H::default();
+
+        s.feed(b"\x1b[14t", &mut h);
+        assert_eq!(h.style, Some(SizeReportStyle::Csi14T));
+
+        s.feed(b"\x1b[16t", &mut h);
+        assert_eq!(h.style, Some(SizeReportStyle::Csi16T));
+
+        s.feed(b"\x1b[18t", &mut h);
+        assert_eq!(h.style, Some(SizeReportStyle::Csi18T));
+
+        s.feed(b"\x1b[19t", &mut h);
+        assert_eq!(h.style, Some(SizeReportStyle::Csi19T));
+
+        s.feed(b"\x1b[21t", &mut h);
+        assert_eq!(h.style, Some(SizeReportStyle::Csi21T));
     }
 
     // Ghostty: test "stream: CSI 8 t resize window"
     fn csi_8_t_resize_window() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
-        s.feed(
-            b"\x1b[8;40;120t\x1b[8;;100t\x1b[8;30t\x1b[8t\x1b[8;30;100;1t",
-            &mut h,
+        #[derive(Default)]
+        struct H {
+            size: Option<ResizeWindow>,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                if let Action::ResizeWindow(sz) = action {
+                    self.size = Some(sz);
+                }
+            }
+        }
+
+        let mut s = ActionStream::new();
+        let mut h = H::default();
+
+        s.feed(b"\x1b[8;40;120t", &mut h);
+        assert_eq!(
+            h.size,
+            Some(ResizeWindow {
+                rows: 40,
+                columns: 120
+            })
         );
-        panic!(
-            "TODO(T0): high-level Stream Action::ResizeWindow (CSI 8 t) dispatch not yet implemented"
+
+        s.feed(b"\x1b[8;;100t", &mut h);
+        assert_eq!(
+            h.size,
+            Some(ResizeWindow {
+                rows: 0,
+                columns: 100
+            })
         );
+
+        s.feed(b"\x1b[8;30t", &mut h);
+        assert_eq!(
+            h.size,
+            Some(ResizeWindow {
+                rows: 30,
+                columns: 0
+            })
+        );
+
+        s.feed(b"\x1b[8t", &mut h);
+        assert_eq!(
+            h.size,
+            Some(ResizeWindow {
+                rows: 0,
+                columns: 0
+            })
+        );
+
+        h.size = None;
+        s.feed(b"\x1b[8;30;100;1t", &mut h);
+        assert_eq!(h.size, None);
     }
 
     // Ghostty: test "stream: invalid CSI t"
     fn invalid_csi_t() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
+        #[derive(Default)]
+        struct H {
+            style: Option<SizeReportStyle>,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, _action: Action<'_>) {}
+        }
+
+        let mut s = ActionStream::new();
+        let mut h = H::default();
         s.feed(b"\x1b[19t", &mut h);
-        panic!(
-            "TODO(T0): high-level Stream Action::SizeReport (CSI t) dispatch not yet implemented"
-        );
+        assert_eq!(h.style, None);
     }
 
     // Ghostty: test "stream: CSI t push title"
     fn csi_t_push_title() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
+        #[derive(Default)]
+        struct H {
+            index: Option<u16>,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                if let Action::TitlePush(idx) = action {
+                    self.index = Some(idx);
+                }
+            }
+        }
+
+        let mut s = ActionStream::new();
+        let mut h = H::default();
         s.feed(b"\x1b[22;0t", &mut h);
-        panic!(
-            "TODO(T0): high-level Stream Action::TitlePush (CSI 22 t) dispatch not yet implemented"
-        );
+        assert_eq!(h.index, Some(0));
     }
 
     // Ghostty: test "stream: CSI t push title with explicit window"
     fn csi_t_push_title_explicit_window() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
+        #[derive(Default)]
+        struct H {
+            index: Option<u16>,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                if let Action::TitlePush(idx) = action {
+                    self.index = Some(idx);
+                }
+            }
+        }
+
+        let mut s = ActionStream::new();
+        let mut h = H::default();
         s.feed(b"\x1b[22;2t", &mut h);
-        panic!(
-            "TODO(T0): high-level Stream Action::TitlePush (CSI 22;2 t) dispatch not yet implemented"
-        );
+        assert_eq!(h.index, Some(0));
     }
 
     // Ghostty: test "stream: CSI t push title with explicit icon"
     fn csi_t_push_title_explicit_icon() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
+        #[derive(Default)]
+        struct H {
+            index: Option<u16>,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                if let Action::TitlePush(idx) = action {
+                    self.index = Some(idx);
+                }
+            }
+        }
+
+        let mut s = ActionStream::new();
+        let mut h = H::default();
         s.feed(b"\x1b[22;1t", &mut h);
-        panic!(
-            "TODO(T0): high-level Stream Action::TitlePush (CSI 22;1 t) dispatch not yet implemented"
-        );
+        assert_eq!(h.index, None);
     }
 
     // Ghostty: test "stream: CSI t push title with index"
     fn csi_t_push_title_with_index() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
+        #[derive(Default)]
+        struct H {
+            index: Option<u16>,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                if let Action::TitlePush(idx) = action {
+                    self.index = Some(idx);
+                }
+            }
+        }
+
+        let mut s = ActionStream::new();
+        let mut h = H::default();
         s.feed(b"\x1b[22;0;5t", &mut h);
-        panic!(
-            "TODO(T0): high-level Stream Action::TitlePush (CSI 22;0;5 t) dispatch not yet implemented"
-        );
+        assert_eq!(h.index, Some(5));
     }
 
     // Ghostty: test "stream: CSI t pop title"
     fn csi_t_pop_title() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
+        #[derive(Default)]
+        struct H {
+            index: Option<u16>,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                if let Action::TitlePop(idx) = action {
+                    self.index = Some(idx);
+                }
+            }
+        }
+
+        let mut s = ActionStream::new();
+        let mut h = H::default();
         s.feed(b"\x1b[23;0t", &mut h);
-        panic!(
-            "TODO(T0): high-level Stream Action::TitlePop (CSI 23 t) dispatch not yet implemented"
-        );
+        assert_eq!(h.index, Some(0));
     }
 
     // Ghostty: test "stream: CSI t pop title with explicit window"
     fn csi_t_pop_title_explicit_window() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
+        #[derive(Default)]
+        struct H {
+            index: Option<u16>,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                if let Action::TitlePop(idx) = action {
+                    self.index = Some(idx);
+                }
+            }
+        }
+
+        let mut s = ActionStream::new();
+        let mut h = H::default();
         s.feed(b"\x1b[23;2t", &mut h);
-        panic!(
-            "TODO(T0): high-level Stream Action::TitlePop (CSI 23;2 t) dispatch not yet implemented"
-        );
+        assert_eq!(h.index, Some(0));
     }
 
     // Ghostty: test "stream: CSI t pop title with explicit icon"
     fn csi_t_pop_title_explicit_icon() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
+        #[derive(Default)]
+        struct H {
+            index: Option<u16>,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                if let Action::TitlePop(idx) = action {
+                    self.index = Some(idx);
+                }
+            }
+        }
+
+        let mut s = ActionStream::new();
+        let mut h = H::default();
         s.feed(b"\x1b[23;1t", &mut h);
-        panic!(
-            "TODO(T0): high-level Stream Action::TitlePop (CSI 23;1 t) dispatch not yet implemented"
-        );
+        assert_eq!(h.index, None);
     }
 
     // Ghostty: test "stream: CSI t pop title with index"
     fn csi_t_pop_title_with_index() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
+        #[derive(Default)]
+        struct H {
+            index: Option<u16>,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                if let Action::TitlePop(idx) = action {
+                    self.index = Some(idx);
+                }
+            }
+        }
+
+        let mut s = ActionStream::new();
+        let mut h = H::default();
         s.feed(b"\x1b[23;0;5t", &mut h);
-        panic!(
-            "TODO(T0): high-level Stream Action::TitlePop (CSI 23;0;5 t) dispatch not yet implemented"
-        );
+        assert_eq!(h.index, Some(5));
     }
 
     // Ghostty: test "stream CSI W clear tab stops"
     fn csi_w_clear_tab_stops() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
-        s.feed(b"\x1b[2W\x1b[5W", &mut h);
-        panic!(
-            "TODO(T0): high-level Stream Action::TabClearCurrent/TabClearAll (CSI W) dispatch not yet implemented"
-        );
+        #[derive(Default)]
+        struct H {
+            last: Option<&'static str>,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                self.last = match action {
+                    Action::TabClearCurrent => Some("tab_clear_current"),
+                    Action::TabClearAll => Some("tab_clear_all"),
+                    _ => Some("other"),
+                };
+            }
+        }
+
+        let mut s = ActionStream::new();
+        let mut h = H::default();
+        s.feed(b"\x1b[2W", &mut h);
+        assert_eq!(h.last, Some("tab_clear_current"));
+
+        s.feed(b"\x1b[5W", &mut h);
+        assert_eq!(h.last, Some("tab_clear_all"));
     }
 
     // Ghostty: test "stream CSI W tab set"
     fn csi_w_tab_set() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
-        s.feed(b"\x1b[W\x1b[0W\x1b[>W\x1b[99W", &mut h);
-        panic!("TODO(T0): high-level Stream Action::TabSet (CSI W) dispatch not yet implemented");
+        #[derive(Default)]
+        struct H {
+            last: Option<&'static str>,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                self.last = match action {
+                    Action::TabSet => Some("tab_set"),
+                    _ => Some("other"),
+                };
+            }
+        }
+
+        let mut s = ActionStream::new();
+        let mut h = H::default();
+
+        s.feed(b"\x1b[W", &mut h);
+        assert_eq!(h.last, Some("tab_set"));
+
+        h.last = None;
+        s.feed(b"\x1b[0W", &mut h);
+        assert_eq!(h.last, Some("tab_set"));
+
+        h.last = None;
+        s.feed(b"\x1b[>W", &mut h);
+        assert_eq!(h.last, None);
+
+        h.last = None;
+        s.feed(b"\x1b[99W", &mut h);
+        assert_eq!(h.last, None);
     }
 
     // Ghostty: test "stream CSI ? W reset tab stops"
     fn csi_question_w_reset_tab_stops() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
-        s.feed(b"\x1b[?2W\x1b[?5W\x1b[?1;2;3W", &mut h);
-        panic!(
-            "TODO(T0): high-level Stream Action::TabReset (CSI ? W) dispatch not yet implemented"
-        );
+        #[derive(Default)]
+        struct H {
+            last: Option<&'static str>,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                self.last = match action {
+                    Action::TabReset => Some("tab_reset"),
+                    _ => Some("other"),
+                };
+            }
+        }
+
+        let mut s = ActionStream::new();
+        let mut h = H::default();
+
+        s.feed(b"\x1b[?2W", &mut h);
+        assert_eq!(h.last, None);
+
+        s.feed(b"\x1b[?5W", &mut h);
+        assert_eq!(h.last, Some("tab_reset"));
+
+        h.last = None;
+        s.feed(b"\x1b[?1;2;3W", &mut h);
+        assert_eq!(h.last, None);
     }
 
     // Ghostty: test "stream: SGR with 17+ parameters for underline color"
     fn sgr_17_plus_params_underline_color() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
+        #[derive(Default)]
+        struct H {
+            attrs: usize,
+            last_is_unset: bool,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                if let Action::SetAttributes(sgr) = action {
+                    let mut p = sgr.parser();
+                    while let Some(attr) = p.next_attr() {
+                        self.attrs += 1;
+                        self.last_is_unset = attr == Attribute::Unset;
+                    }
+                }
+            }
+        }
+
+        let mut s = ActionStream::new();
+        let mut h = H::default();
         s.feed(
             b"\x1b[4:3;38;2;51;51;51;48;2;170;170;170;58;2;255;97;136;0m",
             &mut h,
         );
-        panic!(
-            "TODO(T0): high-level Stream Action::SetAttributes SGR attribute parser not yet implemented"
-        );
+        assert_eq!(h.attrs, 5);
+        assert!(h.last_is_unset);
     }
 
     // Ghostty: test "stream: tab clear with no param clears the current stop"
     fn tab_clear_no_param_clears_current_stop() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
-        s.feed(b"\x1b[g\x1b[0g\x1b[3g", &mut h);
-        panic!(
-            "TODO(T0): high-level Stream Action::TabClearCurrent/TabClearAll (CSI g) dispatch not yet implemented"
-        );
+        #[derive(Default)]
+        struct H {
+            last: Option<&'static str>,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                match action {
+                    Action::TabClearCurrent => self.last = Some("tab_clear_current"),
+                    Action::TabClearAll => self.last = Some("tab_clear_all"),
+                    _ => {}
+                }
+            }
+        }
+
+        let mut s = ActionStream::new();
+        let mut h = H::default();
+        s.feed(b"\x1b[g", &mut h);
+        assert_eq!(h.last, Some("tab_clear_current"));
+
+        h.last = None;
+        s.feed(b"\x1b[0g", &mut h);
+        assert_eq!(h.last, Some("tab_clear_current"));
+
+        h.last = None;
+        s.feed(b"\x1b[3g", &mut h);
+        assert_eq!(h.last, Some("tab_clear_all"));
     }
 
     // Ghostty: test "stream: tab clear with overflowing param"
     fn tab_clear_overflowing_param() {
-        let mut s = Stream::new();
-        let mut h = NullHandler;
+        #[derive(Default)]
+        struct H {
+            called: bool,
+        }
+        impl ActionHandler for H {
+            fn handle(&mut self, action: Action<'_>) {
+                if matches!(action, Action::TabClearCurrent | Action::TabClearAll) {
+                    self.called = true;
+                }
+            }
+        }
+
+        let mut s = ActionStream::new();
+        let mut h = H::default();
         s.feed(b"\x1b[388888888888888888888888888888888888g\x1b[0m", &mut h);
-        panic!(
-            "TODO(T0): high-level Stream Action::TabClear* overflow handling not yet implemented"
-        );
+        assert!(!h.called);
     }
 
     // Ghostty: test "stream: apc bulk slice"

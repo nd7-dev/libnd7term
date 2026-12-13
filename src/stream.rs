@@ -117,6 +117,23 @@ pub trait Handler {
     /// Dispatch an ESC sequence.
     fn esc_dispatch(&mut self, esc: Esc<'_>);
 
+    /// Start an OSC string.
+    fn osc_start(&mut self) {}
+
+    /// Receive a single OSC payload byte (`>= 0x20`).
+    fn osc_put(&mut self, _byte: u8) {}
+
+    /// Receive a contiguous slice of OSC payload bytes (`>= 0x20`).
+    #[inline]
+    fn osc_put_slice(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.osc_put(b);
+        }
+    }
+
+    /// End an OSC string with its exiting byte (`0x07`, `0x1B`, `0x18`, `0x1A`, etc.).
+    fn osc_end(&mut self, _terminator: u8) {}
+
     /// Dispatch an OSC payload.
     fn osc_dispatch(&mut self, _data: &[u8], _truncated: bool, _terminator: u8) {}
 
@@ -166,6 +183,21 @@ impl<H: Handler> ParserSink for ParserAdapter<'_, H> {
     #[inline]
     fn esc_dispatch(&mut self, esc: Esc<'_>) {
         self.handler.esc_dispatch(esc);
+    }
+
+    #[inline]
+    fn osc_start(&mut self) {
+        self.handler.osc_start();
+    }
+
+    #[inline]
+    fn osc_put(&mut self, byte: u8) {
+        self.handler.osc_put(byte);
+    }
+
+    #[inline]
+    fn osc_end(&mut self, terminator: u8) {
+        self.handler.osc_end(terminator);
     }
 
     #[inline]
@@ -257,6 +289,30 @@ fn count_non_control(bytes: &[u8]) -> usize {
         if b < 0x20 || b == 0x7F {
             break;
         }
+        i += 1;
+    }
+    i
+}
+
+/// Scan the length of a contiguous OSC payload slice (`b >= 0x20`),
+/// using safe 8-byte SWAR checks.
+#[inline]
+fn count_osc_payload(bytes: &[u8]) -> usize {
+    const LO_BITS: u64 = 0x0101_0101_0101_0101;
+    const HI_BITS: u64 = 0x8080_8080_8080_8080;
+
+    let mut i = 0usize;
+    let (chunks, _) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let w = u64::from_ne_bytes(*chunk);
+        let has_lt_0x20 = w.wrapping_sub(0x20 * LO_BITS) & !w & HI_BITS;
+        if has_lt_0x20 != 0 {
+            break;
+        }
+        i += 8;
+    }
+
+    while i < bytes.len() && bytes[i] >= 0x20 {
         i += 1;
     }
     i
@@ -556,6 +612,16 @@ impl Stream {
             if !self.parser.is_ground() {
                 let mut adapter = ParserAdapter { handler };
                 while i < len && !self.parser.is_ground() {
+                    if self.parser.state() == State::OscString {
+                        let run = count_osc_payload(&input[i..]);
+                        if run > 0 {
+                            let slice = &input[i..i + run];
+                            self.parser.osc_put_slice(slice);
+                            adapter.handler.osc_put_slice(slice);
+                            i += run;
+                            continue;
+                        }
+                    }
                     self.parser.advance(input[i], &mut adapter);
                     i += 1;
                 }
@@ -621,6 +687,26 @@ impl Stream {
         }
 
         self.record_continuation(input);
+    }
+
+    /// Feed a single byte through the scalar per-byte path, dispatching actions to `handler`.
+    pub fn feed_byte(&mut self, byte: u8, handler: &mut impl Handler) {
+        if !self.utf8.is_ground() {
+            self.feed_utf8_byte(byte, handler);
+        } else if !self.parser.is_ground() || byte == 0x1B {
+            let mut adapter = ParserAdapter { handler };
+            self.parser.advance(byte, &mut adapter);
+        } else if byte < 0x20 {
+            handler.execute(byte);
+        } else if byte == 0x7F {
+            // DEL is ignored in ground state.
+        } else if byte < 0x80 {
+            handler.print(byte as char);
+        } else {
+            self.feed_utf8_byte(byte, handler);
+        }
+
+        self.record_continuation(&[byte]);
     }
 
     /// Feed `input` until one of the requested `boundaries` is reached, returning

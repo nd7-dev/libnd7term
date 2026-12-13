@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod action;
 pub mod grid;
 pub mod osc;
 pub mod parser;

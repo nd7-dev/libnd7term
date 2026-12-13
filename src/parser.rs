@@ -601,6 +601,9 @@ pub trait ParserSink {
     fn execute(&mut self, byte: u8);
     fn csi_dispatch(&mut self, csi: Csi<'_>);
     fn esc_dispatch(&mut self, esc: Esc<'_>);
+    fn osc_start(&mut self) {}
+    fn osc_put(&mut self, _byte: u8) {}
+    fn osc_end(&mut self, _terminator: u8) {}
     fn osc_dispatch(&mut self, data: &[u8], truncated: bool, terminator: u8);
     fn dcs_hook(&mut self, dcs: Dcs<'_>);
     fn dcs_put(&mut self, byte: u8);
@@ -685,6 +688,7 @@ impl Parser {
         if prev != next {
             match prev {
                 State::OscString => {
+                    sink.osc_end(byte);
                     // CAN (0x18) and SUB (0x1A) cancel OSC rather than dispatching.
                     if byte != 0x18 && byte != 0x1A {
                         sink.osc_dispatch(&self.osc_buf[..self.osc_len], self.osc_truncated, byte);
@@ -765,6 +769,7 @@ impl Parser {
                 }
             }
             TransitionAction::OscPut => {
+                sink.osc_put(byte);
                 if self.osc_len < MAX_OSC_LEN {
                     self.osc_buf[self.osc_len] = byte;
                     self.osc_len += 1;
@@ -782,6 +787,7 @@ impl Parser {
                 State::OscString => {
                     self.osc_len = 0;
                     self.osc_truncated = false;
+                    sink.osc_start();
                 }
                 State::DcsPassthrough => {
                     self.dcs_bytes = 0;
@@ -805,6 +811,24 @@ impl Parser {
         }
 
         self.state = next;
+    }
+
+    /// Bulk-append OSC payload bytes (`>= 0x20`) into the bounded inline buffer
+    /// while the parser is in `State::OscString`.
+    #[inline]
+    pub(crate) fn osc_put_slice(&mut self, bytes: &[u8]) {
+        debug_assert_eq!(self.state, State::OscString);
+        let avail = MAX_OSC_LEN.saturating_sub(self.osc_len);
+        if bytes.len() <= avail {
+            self.osc_buf[self.osc_len..self.osc_len + bytes.len()].copy_from_slice(bytes);
+            self.osc_len += bytes.len();
+        } else {
+            if avail > 0 {
+                self.osc_buf[self.osc_len..MAX_OSC_LEN].copy_from_slice(&bytes[..avail]);
+                self.osc_len = MAX_OSC_LEN;
+            }
+            self.osc_truncated = true;
+        }
     }
 
     /// Feed a byte slice through the parser.
