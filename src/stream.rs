@@ -221,6 +221,38 @@ fn count_printable_ascii(bytes: &[u8]) -> usize {
     i
 }
 
+/// Scan the length of a contiguous non-control slice (`b >= 0x20 && b != 0x7F`),
+/// using safe 8-byte SWAR checks.
+#[inline]
+fn count_non_control(bytes: &[u8]) -> usize {
+    const LO_BITS: u64 = 0x0101_0101_0101_0101;
+    const HI_BITS: u64 = 0x8080_8080_8080_8080;
+
+    let mut i = 0usize;
+    let (chunks, _) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let w = u64::from_ne_bytes(*chunk);
+        // Bytes >= 0x20 never borrow when subtracting 0x20; bytes < 0x20 set bit 7
+        // while having bit 7 clear in `w`.
+        let has_lt_0x20 = w.wrapping_sub(0x20 * LO_BITS) & !w & HI_BITS;
+        let xdel = w ^ (0x7F * LO_BITS);
+        let has_del = xdel.wrapping_sub(LO_BITS) & !xdel & HI_BITS;
+        if (has_lt_0x20 | has_del) != 0 {
+            break;
+        }
+        i += 8;
+    }
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x20 || b == 0x7F {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
 /// Stateful UTF-8 + VT stream combining `Parser` and `Utf8Decoder`.
 #[derive(Default)]
 pub struct Stream {
@@ -289,9 +321,38 @@ impl Stream {
                 // DEL is ignored in ground state (matching Ghostty Terminal.print).
                 i += 1;
             } else {
-                // High byte (>= 0x80): decode UTF-8.
-                self.feed_utf8_byte(b, handler);
-                i += 1;
+                // High byte (>= 0x80): bulk UTF-8 validation in ground state,
+                // falling back to Hoehrmann DFA on split or ill-formed sequences.
+                let run = count_non_control(&input[i..]);
+                let slice = &input[i..i + run];
+                match core::str::from_utf8(slice) {
+                    Ok(s) => {
+                        for ch in s.chars() {
+                            let code = ch as u32;
+                            if !(0x80..=0x9F).contains(&code) {
+                                handler.print(ch);
+                            }
+                        }
+                        i += run;
+                    }
+                    Err(err) => {
+                        let valid = err.valid_up_to();
+                        if valid > 0 {
+                            if let Ok(s) = core::str::from_utf8(&slice[..valid]) {
+                                for ch in s.chars() {
+                                    let code = ch as u32;
+                                    if !(0x80..=0x9F).contains(&code) {
+                                        handler.print(ch);
+                                    }
+                                }
+                            }
+                            i += valid;
+                        } else {
+                            self.feed_utf8_byte(b, handler);
+                            i += 1;
+                        }
+                    }
+                }
             }
         }
     }
@@ -403,5 +464,25 @@ mod tests {
         assert_eq!(count_printable_ascii(b"abcdefg\x1Fxyz"), 7);
         assert_eq!(count_printable_ascii(b"abcdefg\x80xyz"), 7);
         assert_eq!(count_printable_ascii(b"abcdefghijklmno"), 15);
+    }
+
+    #[test]
+    fn bulk_utf8_handles_cjk_c1_and_split_sequences() {
+        let mut stream = Stream::new();
+        let mut h = LogHandler::default();
+        // Mix of valid CJK/emoji, UTF-8 C1 (U+009B = C2 9B), and a split 3-byte char across feeds.
+        let mut part1 = "日本語🦀".as_bytes().to_vec();
+        part1.extend_from_slice(b"\xC2\x9B");
+        part1.extend_from_slice(&"中".as_bytes()[..2]);
+        let part2 = &"中".as_bytes()[2..];
+
+        stream.feed(&part1, &mut h);
+        assert!(!stream.is_ground());
+        stream.feed(part2, &mut h);
+        assert!(stream.is_ground());
+        assert_eq!(h.text, "日本語🦀中");
+
+        assert_eq!(count_non_control("日本語\x1babc".as_bytes()), 9);
+        assert_eq!(count_non_control("日本語12345\x7F".as_bytes()), 14);
     }
 }
