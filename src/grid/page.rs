@@ -84,6 +84,25 @@ impl Style {
     pub fn underline(&self) -> u8 {
         ((self.flags & style_flags::UNDERLINE_MASK) >> style_flags::UNDERLINE_SHIFT) as u8
     }
+
+    #[inline]
+    const fn color_key(c: StyleColor) -> u32 {
+        match c {
+            StyleColor::None => 0,
+            StyleColor::Palette(i) => 0x0100_0000 | (i as u32),
+            StyleColor::Rgb(r, g, b) => {
+                0x0200_0000 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+            }
+        }
+    }
+
+    #[inline]
+    const fn fast_hash(self) -> usize {
+        let a = (Self::color_key(self.fg) as u64) | ((Self::color_key(self.bg) as u64) << 32);
+        let b = (Self::color_key(self.underline_color) as u64) | ((self.flags as u64) << 32);
+        let h = a.wrapping_mul(0x517c_c1b7_2722_0a95) ^ b.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        (h ^ (h >> 32)) as usize
+    }
 }
 
 /// Cell width classification matching `GhosttyCellWide`.
@@ -420,10 +439,17 @@ impl PackedRow {
 }
 
 /// Per-page interned style table (`id 0` is always `Style::default()`).
+///
+/// Uses a compact power-of-two open-addressed index (zero SipHash overhead) plus
+/// a single-entry MRU cache so consecutive runs with the same style resolve in
+/// one comparison.
 #[derive(Debug, Clone)]
 pub struct StyleSet {
     styles: Vec<Style>,
-    index: HashMap<Style, u16>,
+    /// Power-of-two open-addressed table storing `0` for empty or `style_id` (`1..`).
+    buckets: Vec<u16>,
+    last_style: Style,
+    last_id: u16,
 }
 
 impl Default for StyleSet {
@@ -436,24 +462,71 @@ impl StyleSet {
     pub fn new() -> Self {
         Self {
             styles: vec![Style::default()],
-            index: HashMap::new(),
+            buckets: Vec::new(),
+            last_style: Style::default(),
+            last_id: 0,
         }
+    }
+
+    fn grow_buckets(&mut self) {
+        let new_cap = (self.buckets.len() * 2).max(32);
+        let mask = new_cap - 1;
+        let mut next = vec![0u16; new_cap];
+        for (id_usize, &st) in self.styles.iter().enumerate().skip(1) {
+            let mut slot = st.fast_hash() & mask;
+            while next[slot] != 0 {
+                slot = (slot + 1) & mask;
+            }
+            next[slot] = id_usize as u16;
+        }
+        self.buckets = next;
     }
 
     #[inline]
     pub fn intern(&mut self, style: Style) -> u16 {
+        if style == self.last_style {
+            return self.last_id;
+        }
         if style.is_default() {
+            self.last_style = style;
+            self.last_id = 0;
             return 0;
         }
-        if let Some(&id) = self.index.get(&style) {
-            return id;
+        self.intern_non_default(style)
+    }
+
+    fn intern_non_default(&mut self, style: Style) -> u16 {
+        if self.buckets.is_empty() {
+            self.grow_buckets();
         }
+        let hash = style.fast_hash();
+        let mask = self.buckets.len() - 1;
+        let mut slot = hash & mask;
+        loop {
+            let id = self.buckets[slot];
+            if id == 0 {
+                break;
+            }
+            if self.styles[usize::from(id)] == style {
+                self.last_style = style;
+                self.last_id = id;
+                return id;
+            }
+            slot = (slot + 1) & mask;
+        }
+
         if self.styles.len() >= usize::from(u16::MAX) {
             return 0;
         }
         let id = self.styles.len() as u16;
         self.styles.push(style);
-        self.index.insert(style, id);
+        if self.styles.len() * 2 >= self.buckets.len() {
+            self.grow_buckets();
+        } else {
+            self.buckets[slot] = id;
+        }
+        self.last_style = style;
+        self.last_id = id;
         id
     }
 
@@ -469,7 +542,11 @@ impl StyleSet {
     #[inline]
     pub(super) fn clear(&mut self) {
         self.styles.truncate(1);
-        self.index.clear();
+        if !self.buckets.is_empty() {
+            self.buckets.fill(0);
+        }
+        self.last_style = Style::default();
+        self.last_id = 0;
     }
 }
 

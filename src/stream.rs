@@ -8,7 +8,7 @@
 
 use std::io;
 
-use crate::parser::{Csi, Dcs, Esc, Parser, ParserSink, State};
+use crate::parser::{Csi, Dcs, Esc, MAX_PARAMS, Parser, ParserSink, State};
 use crate::stream_continuation::{Pending, Tracker};
 
 #[rustfmt::skip]
@@ -312,6 +312,53 @@ fn count_non_control(bytes: &[u8]) -> usize {
         i += 1;
     }
     i
+}
+
+/// Fast-path parser for common Ground-state CSI sequences (`\x1b[ <digits/';'> <final>`).
+/// Returns total bytes consumed (including `\x1b[`), or `0` to fall back to `Parser::advance`.
+#[inline]
+fn try_fast_csi(input: &[u8], handler: &mut impl Handler) -> usize {
+    if input.len() < 3 || input[1] != b'[' {
+        return 0;
+    }
+    let mut params = [0u16; MAX_PARAMS];
+    let mut nparams = 0usize;
+    let mut acc = 0u16;
+    let mut has_digits = false;
+    let mut j = 2usize;
+    let len = input.len();
+    while j < len {
+        let c = input[j];
+        if c.is_ascii_digit() {
+            acc = acc.saturating_mul(10).saturating_add(u16::from(c - b'0'));
+            has_digits = true;
+            j += 1;
+        } else if c == b';' {
+            if nparams + 1 >= MAX_PARAMS {
+                return 0;
+            }
+            params[nparams] = acc;
+            nparams += 1;
+            acc = 0;
+            has_digits = false;
+            j += 1;
+        } else if (0x40..=0x7E).contains(&c) {
+            if has_digits || nparams > 0 {
+                params[nparams] = acc;
+                nparams += 1;
+            }
+            handler.csi_dispatch(Csi {
+                intermediates: &[],
+                params: &params[..nparams],
+                params_sep: 0,
+                final_byte: c,
+            });
+            return j + 1;
+        } else {
+            return 0;
+        }
+    }
+    0
 }
 
 /// Scan the length of a contiguous OSC payload slice (`b >= 0x20`),
@@ -673,9 +720,14 @@ impl Stream {
             // 4. Handle the next non-printable-ASCII byte in Ground.
             let b = input[i];
             if b == 0x1B {
-                let mut adapter = ParserAdapter { handler };
-                self.parser.advance(b, &mut adapter);
-                i += 1;
+                let consumed = try_fast_csi(&input[i..], handler);
+                if consumed > 0 {
+                    i += consumed;
+                } else {
+                    let mut adapter = ParserAdapter { handler };
+                    self.parser.advance(b, &mut adapter);
+                    i += 1;
+                }
             } else if b < 0x20 {
                 handler.execute(b);
                 i += 1;

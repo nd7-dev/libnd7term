@@ -1665,6 +1665,58 @@ impl Terminal {
     }
 
     pub(super) fn apply_sgr_attributes(&mut self, sgr: SetAttributes<'_>) {
+        if sgr.params_sep == 0 {
+            let params = sgr.params;
+            if params.is_empty() {
+                self.cursor_style = Style::default();
+                return;
+            }
+            for (idx, &p) in params.iter().enumerate() {
+                match p {
+                    0 => self.cursor_style = Style::default(),
+                    1 => self.cursor_style.flags |= style_flags::BOLD,
+                    2 => self.cursor_style.flags |= style_flags::FAINT,
+                    3 => self.cursor_style.flags |= style_flags::ITALIC,
+                    4 => self.cursor_style.set_underline(1),
+                    5 | 6 => self.cursor_style.flags |= style_flags::BLINK,
+                    7 => self.cursor_style.flags |= style_flags::INVERSE,
+                    8 => self.cursor_style.flags |= style_flags::INVISIBLE,
+                    9 => self.cursor_style.flags |= style_flags::STRIKETHROUGH,
+                    21 => self.cursor_style.set_underline(2),
+                    22 => {
+                        self.cursor_style.flags &= !(style_flags::BOLD | style_flags::FAINT);
+                    }
+                    23 => self.cursor_style.flags &= !style_flags::ITALIC,
+                    24 => self.cursor_style.set_underline(0),
+                    25 => self.cursor_style.flags &= !style_flags::BLINK,
+                    27 => self.cursor_style.flags &= !style_flags::INVERSE,
+                    28 => self.cursor_style.flags &= !style_flags::INVISIBLE,
+                    29 => self.cursor_style.flags &= !style_flags::STRIKETHROUGH,
+                    30..=37 => self.cursor_style.fg = StyleColor::Palette((p - 30) as u8),
+                    39 => self.cursor_style.fg = StyleColor::None,
+                    40..=47 => self.cursor_style.bg = StyleColor::Palette((p - 40) as u8),
+                    49 => self.cursor_style.bg = StyleColor::None,
+                    53 => self.cursor_style.flags |= style_flags::OVERLINE,
+                    55 => self.cursor_style.flags &= !style_flags::OVERLINE,
+                    59 => self.cursor_style.underline_color = StyleColor::None,
+                    90..=97 => self.cursor_style.fg = StyleColor::Palette((p - 82) as u8),
+                    100..=107 => self.cursor_style.bg = StyleColor::Palette((p - 92) as u8),
+                    38 | 48 | 58 => {
+                        self.apply_sgr_parser(SetAttributes {
+                            params: &params[idx..],
+                            params_sep: 0,
+                        });
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
+        self.apply_sgr_parser(sgr);
+    }
+
+    fn apply_sgr_parser(&mut self, sgr: SetAttributes<'_>) {
         let mut parser = sgr.parser();
         while let Some(attr) = parser.next_attr() {
             match attr {
