@@ -483,6 +483,11 @@ impl StyleSet {
     }
 
     #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.styles.len()
+    }
+
+    #[inline]
     pub fn intern(&mut self, style: Style) -> u16 {
         if style == self.last_style {
             return self.last_id;

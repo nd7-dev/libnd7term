@@ -755,9 +755,8 @@ pub(super) fn resize_screen_pages(target: ScreenResizeTarget<'_>, spec: ResizeSp
     let page_cap = PAGE_ROWS.max(spec.new_rows);
     let mut new_pages: VecDeque<Box<Page>> =
         VecDeque::with_capacity(final_total.div_ceil(usize::from(page_cap)).max(1));
-    let mut last_sp = u32::MAX;
-    let mut last_old_sid = 0u16;
-    let mut last_new_sid = 0u16;
+    let mut remap_src_page = u32::MAX;
+    let mut style_remap: Vec<u16> = Vec::new();
     const STYLE_MASK: u64 = 0xFFFFu64 << 26;
     const CLEAR_EXTRAS_MASK: u64 = !((1u64 << 45) | 0x3u64);
 
@@ -766,9 +765,7 @@ pub(super) fn resize_screen_pages(target: ScreenResizeTarget<'_>, spec: ResizeSp
             let s = *target.next_page_serial;
             *target.next_page_serial = target.next_page_serial.wrapping_add(1).max(1);
             new_pages.push_back(Page::with_serial(spec.new_cols, page_cap, s));
-            last_sp = u32::MAX;
-            last_old_sid = 0;
-            last_new_sid = 0;
+            remap_src_page = u32::MAX;
         }
         let page = new_pages.back_mut().expect("tail page");
         let ly = page.push_blank_row();
@@ -780,20 +777,33 @@ pub(super) fn resize_screen_pages(target: ScreenResizeTarget<'_>, spec: ResizeSp
             let (dst_cells, dst_styles) = page.row_cells_and_styles_mut(ly);
             for (dst, &item) in dst_cells.iter_mut().zip(src_row.iter()) {
                 let mut cell = item.cell;
+                if cell.0 == 0 {
+                    continue;
+                }
                 let tag = cell.content_tag();
                 if tag <= 1 {
                     let old_sid = cell.style_id();
                     if old_sid != 0 && item.src_page != u32::MAX {
-                        let new_sid = if item.src_page == last_sp && old_sid == last_old_sid {
-                            last_new_sid
-                        } else {
+                        if item.src_page != remap_src_page {
+                            remap_src_page = item.src_page;
+                            let n_styles = target.pages[item.src_page as usize].styles.len();
+                            style_remap.clear();
+                            style_remap.resize(n_styles, u16::MAX);
+                            if !style_remap.is_empty() {
+                                style_remap[0] = 0;
+                            }
+                        }
+                        let mut new_sid = style_remap
+                            .get(usize::from(old_sid))
+                            .copied()
+                            .unwrap_or(u16::MAX);
+                        if new_sid == u16::MAX {
                             let st = target.pages[item.src_page as usize].style(old_sid);
-                            let sid = dst_styles.intern(st);
-                            last_sp = item.src_page;
-                            last_old_sid = old_sid;
-                            last_new_sid = sid;
-                            sid
-                        };
+                            new_sid = dst_styles.intern(st);
+                            if let Some(slot) = style_remap.get_mut(usize::from(old_sid)) {
+                                *slot = new_sid;
+                            }
+                        }
                         cell.0 = (cell.0 & !STYLE_MASK) | ((new_sid as u64) << 26);
                         if new_sid != 0 {
                             any_styled = true;
