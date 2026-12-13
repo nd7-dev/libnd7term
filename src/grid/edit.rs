@@ -2687,6 +2687,50 @@ impl Terminal {
         pos
     }
 
+    /// Ultra-fast single printable ASCII byte path (e.g. per-character SGR streams).
+    #[inline]
+    pub(super) fn print_ascii_byte(&mut self, b: u8) {
+        let x = usize::from(self.cursor_x);
+        if !self.pending_wrap
+            && x + 1 < usize::from(self.cols)
+            && !self.modes.get(Mode::Insert)
+            && self.modes.get(Mode::Wraparound)
+            && !self.scrolling_region.has_left_right(self.cols)
+            && self.charset.is_ascii_identity()
+            && self.active_hyperlink.is_none()
+        {
+            let (pidx, ly) = self.locate_active_row(self.cursor_y);
+            let cursor_style = self.cursor_style;
+            let prot_bits = if self.cursor_protected {
+                PackedCell::PROTECTED_BIT
+            } else {
+                0
+            } | ((u64::from(self.cursor_semantic_content & 0x3))
+                << PackedCell::SEMANTIC_SHIFT);
+            let page = &mut self.pages[pidx];
+            let row_flags = page.row_at(ly);
+            if !row_flags.grapheme() && !row_flags.hyperlink() {
+                let style_id = page.intern_style(cursor_style);
+                let (cells, slot_dirty) = page.row_cells_mut_with_dirty(ly);
+                if x >= usize::from(*slot_dirty) {
+                    *slot_dirty = (x + 1) as u16;
+                    let style_bits = ((style_id as u64) << 26) | prot_bits;
+                    cells[x] = PackedCell(((b as u64) << 2) | style_bits);
+                    let row = page.row_mut_at(ly);
+                    if style_id != 0 || !cursor_style.is_default() {
+                        row.set_styled(true);
+                    }
+                    row.set_dirty(true);
+                    self.mark_active_dirty(self.cursor_y);
+                    self.cursor_x = (x + 1) as u16;
+                    self.previous_char = Some(b as char);
+                    return;
+                }
+            }
+        }
+        self.print_ascii_run(&[b]);
+    }
+
     pub(super) fn print_ascii_run(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;

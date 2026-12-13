@@ -744,6 +744,11 @@ pub(super) struct EffectDispatch<'a> {
 
 impl ActionHandler for EffectDispatch<'_> {
     #[inline(always)]
+    fn handle_ascii_byte(&mut self, byte: u8) {
+        self.term.print_ascii_byte(byte);
+    }
+
+    #[inline(always)]
     fn handle_ascii(&mut self, bytes: &[u8]) {
         self.term.print_ascii_run(bytes);
     }
@@ -823,6 +828,11 @@ impl ActionHandler for EffectDispatch<'_> {
 }
 
 impl ActionHandler for Terminal {
+    #[inline(always)]
+    fn handle_ascii_byte(&mut self, byte: u8) {
+        self.print_ascii_byte(byte);
+    }
+
     #[inline(always)]
     fn handle_ascii(&mut self, bytes: &[u8]) {
         self.print_ascii_run(bytes);

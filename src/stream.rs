@@ -8,7 +8,7 @@
 
 use std::io;
 
-use crate::parser::{Csi, Dcs, Esc, MAX_PARAMS, Parser, ParserSink, State};
+use crate::parser::{Csi, Dcs, Esc, Parser, ParserSink, State};
 use crate::stream_continuation::{Pending, Tracker};
 
 #[rustfmt::skip]
@@ -98,6 +98,12 @@ impl Utf8Decoder {
 pub trait Handler {
     /// Print a single decoded Unicode scalar value.
     fn print(&mut self, ch: char);
+
+    /// Print a single printable ASCII byte (`0x20..=0x7E`).
+    #[inline]
+    fn print_ascii_byte(&mut self, byte: u8) {
+        self.print_ascii(&[byte]);
+    }
 
     /// Print a contiguous run of printable ASCII bytes (`0x20..=0x7E`).
     /// Implementations may override this for bulk row writes.
@@ -396,7 +402,8 @@ fn try_fast_csi(input: &[u8], handler: &mut impl Handler) -> usize {
         return 4;
     }
 
-    let mut params = [0u16; MAX_PARAMS];
+    const FAST_PARAMS: usize = 8;
+    let mut params = [0u16; FAST_PARAMS];
     let mut nparams = 0usize;
     let mut acc = 0u32;
     let mut has_digits = false;
@@ -411,7 +418,7 @@ fn try_fast_csi(input: &[u8], handler: &mut impl Handler) -> usize {
             has_digits = true;
             j += 1;
         } else if c == b';' {
-            if nparams + 1 >= MAX_PARAMS {
+            if nparams + 1 >= FAST_PARAMS {
                 return 0;
             }
             params[nparams] = acc.min(u32::from(u16::MAX)) as u16;
@@ -803,7 +810,7 @@ impl Stream {
                             i += 1;
                         }
                     } else {
-                        handler.print_ascii(&input[i..i + 1]);
+                        handler.print_ascii_byte(b0);
                         i += 1;
                     }
                 } else {

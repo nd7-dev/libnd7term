@@ -670,6 +670,12 @@ pub trait ActionHandler {
     /// Handle one decoded VT action. Borrowed slices are valid for the duration of the call.
     fn handle(&mut self, action: Action<'_>);
 
+    /// Handle a single printable ASCII byte (`0x20..=0x7E`).
+    #[inline]
+    fn handle_ascii_byte(&mut self, byte: u8) {
+        self.handle_ascii(&[byte]);
+    }
+
     /// Handle a contiguous run of printable ASCII bytes (`0x20..=0x7E`).
     #[inline]
     fn handle_ascii(&mut self, bytes: &[u8]) {
@@ -831,6 +837,11 @@ impl<H: ActionHandler> Handler for ActionAdapter<'_, H> {
     #[inline]
     fn print(&mut self, ch: char) {
         self.handler.handle(Action::Print(ch));
+    }
+
+    #[inline(always)]
+    fn print_ascii_byte(&mut self, byte: u8) {
+        self.handler.handle_ascii_byte(byte);
     }
 
     #[inline(always)]

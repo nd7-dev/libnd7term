@@ -96,12 +96,12 @@ impl Style {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     const fn fast_hash(self) -> usize {
         let a = (Self::color_key(self.fg) as u64) | ((Self::color_key(self.bg) as u64) << 32);
         let b = (Self::color_key(self.underline_color) as u64) | ((self.flags as u64) << 32);
-        let h = a.wrapping_mul(0x517c_c1b7_2722_0a95) ^ b.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        (h ^ (h >> 32)) as usize
+        let h = (a ^ b.wrapping_mul(0x9e37_79b9_7f4a_7c15)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        (h >> 40) as usize
     }
 }
 
@@ -489,46 +489,47 @@ impl StyleSet {
         if style.is_default() {
             return 0;
         }
-        self.intern_non_default(style)
-    }
-
-    #[inline]
-    fn intern_non_default(&mut self, style: Style) -> u16 {
         let hash = style.fast_hash();
         let blen = self.buckets.len();
         if blen > 0 {
-            let mask = blen - 1;
-            let mut slot = hash & mask;
-            loop {
-                let id = self.buckets[slot];
-                if id == 0 {
-                    break;
-                }
-                if self.styles[usize::from(id)] == style {
-                    return id;
-                }
-                slot = (slot + 1) & mask;
+            let id = self.buckets[hash & (blen - 1)];
+            if id != 0 && self.styles[usize::from(id)] == style {
+                return id;
             }
-            if self.styles.len() >= usize::from(u16::MAX) {
-                return 0;
-            }
-            let id = self.styles.len() as u16;
-            self.styles.push(style);
-            if self.styles.len() * 4 >= blen {
-                self.grow_buckets();
-            } else {
-                self.buckets[slot] = id;
-            }
-            return id;
         }
-        self.insert_first(style)
+        self.intern_slow(style, hash)
     }
 
     #[cold]
     #[inline(never)]
-    fn insert_first(&mut self, style: Style) -> u16 {
-        self.grow_buckets();
-        self.intern_non_default(style)
+    fn intern_slow(&mut self, style: Style, hash: usize) -> u16 {
+        if self.buckets.is_empty() {
+            self.grow_buckets();
+        }
+        let blen = self.buckets.len();
+        let mask = blen - 1;
+        let mut slot = hash & mask;
+        loop {
+            let id = self.buckets[slot];
+            if id == 0 {
+                break;
+            }
+            if self.styles[usize::from(id)] == style {
+                return id;
+            }
+            slot = (slot + 1) & mask;
+        }
+        if self.styles.len() >= usize::from(u16::MAX) {
+            return 0;
+        }
+        let id = self.styles.len() as u16;
+        self.styles.push(style);
+        if self.styles.len() * 4 >= blen {
+            self.grow_buckets();
+        } else {
+            self.buckets[slot] = id;
+        }
+        id
     }
 
     #[inline]
@@ -887,7 +888,7 @@ impl Page {
         Some(self.styles.get(cell.style_id()))
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn intern_style(&mut self, style: Style) -> u16 {
         self.styles.intern(style)
     }
