@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 pub mod parser;
+pub mod stream;
 
 /// The crate version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
