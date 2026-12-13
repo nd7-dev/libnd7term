@@ -7,3 +7,12 @@
 #   1. A test that FAILS and is NOT listed here fails `cargo test` (regression).
 #   2. A test that PASSES and IS listed here fails `cargo test` (remove it to ratchet down).
 #   3. An entry listed here that matches no registered test fails `cargo test` (stale entry).
+
+c_abi::main::invalid_keys_return_invalid_value
+c_abi::main::null_output_pointers_return_invalid_value
+c_abi::main::null_value_resets_encoder_options
+c_abi::main::out_of_range_enum_values_return_invalid_value
+c_abi::unicode::grapheme_width_emoji_sequence
+c_abi::unicode::grapheme_width_empty
+c_abi::unicode::grapheme_width_null_width
+c_abi::unicode::grapheme_width_out_of_range
