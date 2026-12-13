@@ -1931,8 +1931,9 @@ impl Terminal {
         if cp < 0x80 {
             (1, GraphemeBreak::Other)
         } else if (0x3400..=0x9FFF).contains(&cp)
+            || (0x309B..=0x30FF).contains(&cp)
             || (0x3041..=0x3096).contains(&cp)
-            || (0x30A1..=0x30FA).contains(&cp)
+            || (0x3000..=0x3029).contains(&cp)
         {
             (2, GraphemeBreak::Other)
         } else {
@@ -2106,21 +2107,63 @@ impl Terminal {
                     }
                 }
 
-                // Ultra-fast CJK 3-byte path (`0xE4..=0xE9` -> U+4000..=U+9FFF,
-                // 100% uniform width=2, GraphemeBreak=Other; no LUT or grapheme check needed).
-                if prev_gb == GraphemeBreak::Other
-                    && x + 2 <= cols_len
-                    && let Some(&[b0, b1, b2, ..]) = bytes.get(pos..)
-                    && (0xE4..=0xE9).contains(&b0)
-                    && (((b1 & 0xC0) ^ 0x80) | ((b2 & 0xC0) ^ 0x80)) == 0
-                {
-                    pos += 3;
-                    cur_cp = ((u32::from(b0 & 0x0F)) << 12)
-                        | ((u32::from(b1 & 0x3F)) << 6)
-                        | u32::from(b2 & 0x3F);
-                    cur_w = 2;
-                    cur_gb = GraphemeBreak::Other;
-                    continue;
+                // Tight 3-byte uniform wide-character loop for CJK/Hiragana/Katakana/Punctuation
+                // (`0xE3..=0xE9` -> U+3000..=U+3029, U+3041..=U+3096, U+309B..=U+30FF, U+3400..=U+9FFF;
+                // verified 100% uniform width=2, GraphemeBreak=Other with no LUT or grapheme check).
+                if prev_gb == GraphemeBreak::Other {
+                    while x + 2 <= cols_len && pos + 3 <= bytes.len() {
+                        let b0 = bytes[pos];
+                        if !(0xE3..=0xE9).contains(&b0) {
+                            break;
+                        }
+                        let b1 = bytes[pos + 1];
+                        let b2 = bytes[pos + 2];
+                        if (((b1 & 0xC0) ^ 0x80) | ((b2 & 0xC0) ^ 0x80)) != 0 {
+                            break;
+                        }
+                        let cp = ((u32::from(b0 & 0x0F)) << 12)
+                            | ((u32::from(b1 & 0x3F)) << 6)
+                            | u32::from(b2 & 0x3F);
+                        if b0 == 0xE3 {
+                            let lo = cp & 0x0FFF;
+                            if lo < 0x400
+                                && (lo > 0x0FF
+                                    || (0x02A..=0x040).contains(&lo)
+                                    || (0x097..=0x09A).contains(&lo))
+                            {
+                                break;
+                            }
+                        }
+                        pos += 3;
+                        cur_cp = cp;
+                        let pair = &mut cells[x..x + 2];
+                        if ((pair[0].0 | pair[1].0) & WIDE_MASK) != 0 {
+                            let cp0 = Self::fixup_wide_overwrite(cells, x, CellWide::Wide, blank);
+                            let cp1 = Self::fixup_wide_overwrite(
+                                cells,
+                                x + 1,
+                                CellWide::SpacerTail,
+                                blank,
+                            );
+                            if cp0 || cp1 {
+                                clear_prev_row = true;
+                            }
+                            cells[x] = PackedCell(((cp as u64) << 2) | wide_bits);
+                            cells[x + 1] = spacer_tail;
+                        } else {
+                            pair[0] = PackedCell(((cp as u64) << 2) | wide_bits);
+                            pair[1] = spacer_tail;
+                        }
+                        x += 2;
+                        if x >= cols_len {
+                            x = cols_len - 1;
+                            pwrap = true;
+                            break;
+                        }
+                    }
+                    if pwrap {
+                        break;
+                    }
                 }
 
                 // Decode next non-C1 codepoint directly from `bytes[pos..]`.

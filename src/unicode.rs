@@ -144,7 +144,7 @@ impl Properties {
 }
 
 /// Look up Ghostty's Unicode properties for `cp` in O(1) via the 3-stage table.
-#[inline]
+#[inline(always)]
 pub fn properties(cp: u32) -> Properties {
     if cp > MAX_CODEPOINT {
         return Properties::OUT_OF_RANGE;
