@@ -8,7 +8,7 @@ use std::collections::{HashMap, VecDeque};
 
 use super::page::{
     CellWide, HyperlinkEntry, PAGE_ROWS, PackedCell, Page, ROW_SEMANTIC_NONE, ROW_SEMANTIC_PROMPT,
-    ROW_SEMANTIC_PROMPT_CONTINUATION, Style, StyleColor,
+    ROW_SEMANTIC_PROMPT_CONTINUATION,
 };
 use super::types::{SavedCursor, ScreenId};
 
@@ -16,26 +16,30 @@ use super::types::{SavedCursor, ScreenId};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvalidResize;
 
-#[derive(Clone)]
+/// Compact 16-byte `Copy` cell used during reflow.
+///
+/// Styles remain on the source `Page` (addressed via `src_page` + `cell.style_id()`),
+/// and sparse graphemes/hyperlinks live in a side vector (`extra_idx` is 1-based).
+#[derive(Clone, Copy)]
 struct ReflowCell {
     cell: PackedCell,
-    style: Style,
-    grapheme: Option<Vec<u32>>,
-    hyperlink: Option<HyperlinkEntry>,
+    src_page: u32,
+    extra_idx: u32,
 }
 
 impl ReflowCell {
-    const fn empty() -> Self {
+    const EMPTY: Self = Self {
+        cell: PackedCell::EMPTY,
+        src_page: u32::MAX,
+        extra_idx: 0,
+    };
+
+    #[inline]
+    const fn spacer_head() -> Self {
         Self {
-            cell: PackedCell::EMPTY,
-            style: Style {
-                fg: StyleColor::None,
-                bg: StyleColor::None,
-                underline_color: StyleColor::None,
-                flags: 0,
-            },
-            grapheme: None,
-            hyperlink: None,
+            cell: PackedCell::spacer_head(0),
+            src_page: u32::MAX,
+            extra_idx: 0,
         }
     }
 
@@ -48,25 +52,94 @@ impl ReflowCell {
     }
 }
 
-struct ReflowRow {
+struct ReflowExtra {
+    grapheme: Option<Vec<u32>>,
+    hyperlink: Option<HyperlinkEntry>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ReflowRowMeta {
     wrap: bool,
     wrap_continuation: bool,
     semantic_prompt: u8,
+}
+
+/// Contiguous slab of rows for allocation-light reflow.
+struct RowBuf {
+    cols: usize,
+    meta: Vec<ReflowRowMeta>,
     cells: Vec<ReflowCell>,
 }
 
-impl ReflowRow {
-    fn blank(cols: usize) -> Self {
+impl RowBuf {
+    fn with_capacity(cols: usize, rows_cap: usize) -> Self {
         Self {
-            wrap: false,
-            wrap_continuation: false,
-            semantic_prompt: 0,
-            cells: vec![ReflowCell::empty(); cols],
+            cols,
+            meta: Vec::with_capacity(rows_cap),
+            cells: Vec::with_capacity(rows_cap.saturating_mul(cols)),
         }
     }
 
-    fn has_no_text(&self) -> bool {
-        !self.cells.iter().any(|c| c.cell.has_text())
+    #[inline]
+    fn len(&self) -> usize {
+        self.meta.len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.meta.is_empty()
+    }
+
+    #[inline]
+    fn row_cells(&self, y: usize) -> &[ReflowCell] {
+        let start = y * self.cols;
+        &self.cells[start..start + self.cols]
+    }
+
+    #[inline]
+    fn row_cells_mut(&mut self, y: usize) -> &mut [ReflowCell] {
+        let start = y * self.cols;
+        &mut self.cells[start..start + self.cols]
+    }
+
+    #[inline]
+    fn push_blank(&mut self) {
+        self.meta.push(ReflowRowMeta::default());
+        self.cells
+            .resize(self.cells.len() + self.cols, ReflowCell::EMPTY);
+    }
+
+    #[inline]
+    fn push_blank_many(&mut self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        self.meta
+            .resize(self.meta.len() + n, ReflowRowMeta::default());
+        self.cells
+            .resize(self.cells.len() + n * self.cols, ReflowCell::EMPTY);
+    }
+
+    #[inline]
+    fn pop(&mut self) {
+        if self.meta.pop().is_some() {
+            let new_len = self.cells.len() - self.cols;
+            self.cells.truncate(new_len);
+        }
+    }
+
+    #[inline]
+    fn drain_front(&mut self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        self.meta.drain(0..n);
+        self.cells.drain(0..n * self.cols);
+    }
+
+    #[inline]
+    fn row_has_no_text(&self, y: usize) -> bool {
+        !self.row_cells(y).iter().any(|c| c.cell.has_text())
     }
 }
 
@@ -117,8 +190,7 @@ struct CursorTrack {
 }
 
 fn resize_rows_step(
-    rows: &mut Vec<ReflowRow>,
-    cur_cols: usize,
+    rows: &mut RowBuf,
     cur_rows: usize,
     new_rows: usize,
     cursor: &mut CursorTrack,
@@ -136,10 +208,11 @@ fn resize_rows_step(
             if last_y == cursor.abs_y {
                 break;
             }
-            if tracked_pins.values().any(|p| p.screen_y == Some(last_y)) {
+            if !tracked_pins.is_empty() && tracked_pins.values().any(|p| p.screen_y == Some(last_y))
+            {
                 break;
             }
-            if !rows[last_y].has_no_text() {
+            if !rows.row_has_no_text(last_y) {
                 break;
             }
             rows.pop();
@@ -147,7 +220,7 @@ fn resize_rows_step(
         }
         if spec.no_scrollback && rows.len() > new_rows {
             let excess = rows.len() - new_rows;
-            rows.drain(0..excess);
+            rows.drain_front(excess);
             if cursor.abs_y < excess {
                 cursor.abs_y = 0;
                 cursor.evicted = true;
@@ -160,8 +233,8 @@ fn resize_rows_step(
                 }
             }
         }
-        while rows.len() < new_rows {
-            rows.push(ReflowRow::blank(cur_cols));
+        if rows.len() < new_rows {
+            rows.push_blank_many(new_rows - rows.len());
         }
     } else {
         // Growing rows (`PageList.zig:3189-3230`): only pull scrollback when
@@ -169,26 +242,22 @@ fn resize_rows_step(
         let pull =
             !spec.no_scrollback && spec.pull_scrollback && cursor.old_active_y >= cur_rows - 1;
         if !pull {
-            for _ in 0..(new_rows - cur_rows) {
-                rows.push(ReflowRow::blank(cur_cols));
-            }
-        } else {
-            while rows.len() < new_rows {
-                rows.push(ReflowRow::blank(cur_cols));
-            }
+            rows.push_blank_many(new_rows - cur_rows);
+        } else if rows.len() < new_rows {
+            rows.push_blank_many(new_rows - rows.len());
         }
     }
 }
 
 fn resize_cols_step(
-    raw_rows: Vec<ReflowRow>,
+    raw_rows: RowBuf,
     old_c: usize,
     new_c: usize,
     cur_r: usize,
     cursor: &mut CursorTrack,
     spec: ResizeSpec,
     tracked_pins: &mut HashMap<u64, TrackedPinEntry>,
-) -> Vec<ReflowRow> {
+) -> RowBuf {
     let reflow = spec.reflow;
     let no_scrollback = spec.no_scrollback;
     let pull_scrollback = spec.pull_scrollback;
@@ -199,24 +268,29 @@ fn resize_cols_step(
     }
 
     if !reflow {
-        let mut out_rows = Vec::with_capacity(raw_rows.len());
-        for mut row in raw_rows {
+        let n = raw_rows.len();
+        let mut out = RowBuf::with_capacity(new_c, n);
+        let copy_c = old_c.min(new_c);
+        for y in 0..n {
+            let mut m = raw_rows.meta[y];
             if new_c < old_c {
-                row.cells.truncate(new_c);
-                row.wrap = false;
-                if let Some(last) = row.cells.last_mut()
-                    && (last.cell.wide() == CellWide::Wide
-                        || last.cell.wide() == CellWide::SpacerHead)
-                {
-                    *last = ReflowCell::empty();
-                }
-            } else {
-                row.cells.resize(new_c, ReflowCell::empty());
+                m.wrap = false;
             }
-            out_rows.push(row);
+            out.meta.push(m);
+            let src = raw_rows.row_cells(y);
+            let dst_start = out.cells.len();
+            out.cells.extend_from_slice(&src[..copy_c]);
+            if new_c > old_c {
+                out.cells.resize(dst_start + new_c, ReflowCell::EMPTY);
+            } else if new_c < old_c && copy_c > 0 {
+                let last = &mut out.cells[dst_start + copy_c - 1];
+                if last.cell.wide() == CellWide::Wide || last.cell.wide() == CellWide::SpacerHead {
+                    *last = ReflowCell::EMPTY;
+                }
+            }
         }
         *cur_x = (*cur_x).min(new_c - 1);
-        return out_rows;
+        return out;
     }
 
     // Snapshot preserved-cursor and active-top metrics before reflow (`PageList.zig:1429-1485`).
@@ -226,7 +300,7 @@ fn resize_cols_step(
     let remaining_rows = cur_r.saturating_sub(old_cur_active_y + 1);
     let wrapped_before = if old_cur_in_active && !raw_rows.is_empty() {
         let end = (*cur_abs_y).min(raw_rows.len() - 1);
-        raw_rows[old_active_top..=end]
+        raw_rows.meta[old_active_top..=end]
             .iter()
             .filter(|r| r.wrap_continuation)
             .count()
@@ -235,8 +309,17 @@ fn resize_cols_step(
     };
 
     // Row-by-row ReflowCursor matching Ghostty `PageList.zig:1752-2435`.
-    let mut out_rows: Vec<ReflowRow> = Vec::with_capacity(raw_rows.len().max(1));
-    out_rows.push(ReflowRow::blank(new_c));
+    let est_rows = if new_c < old_c {
+        raw_rows
+            .len()
+            .saturating_mul(old_c.div_ceil(new_c))
+            .min(raw_rows.len().saturating_mul(4))
+            .max(1)
+    } else {
+        raw_rows.len().max(1)
+    };
+    let mut out_rows = RowBuf::with_capacity(new_c, est_rows);
+    out_rows.push_blank();
     let mut dst_x: usize = 0;
     let mut dst_pw: bool = false;
     let mut new_rows: usize = 0;
@@ -254,75 +337,83 @@ fn resize_cols_step(
         .map(|(&id, e)| (id, e.screen_y, e.x))
         .collect();
     let mut pin_moved: Vec<bool> = vec![false; pin_remaps.len()];
+    let has_any_pins = !pin_remaps.is_empty();
 
-    for (src_y, src_row) in raw_rows.iter().enumerate() {
-        let mut cols_len = src_row.cells.len();
-        if !src_row.wrap {
-            while cols_len > 0 && src_row.cells[cols_len - 1].is_empty() {
+    for src_y in 0..raw_rows.len() {
+        let src_meta = raw_rows.meta[src_y];
+        let src_cells = raw_rows.row_cells(src_y);
+        let mut cols_len = old_c;
+        if !src_meta.wrap {
+            while cols_len > 0 && src_cells[cols_len - 1].is_empty() {
                 cols_len -= 1;
             }
-            if cols_len == 0 && src_row.semantic_prompt != 0 {
-                cols_len = 1.min(src_row.cells.len());
+            if cols_len == 0 && src_meta.semantic_prompt != 0 {
+                cols_len = 1.min(old_c);
             }
         }
 
         let effective_dst_x = if new_rows > 0 || dst_pw { 0 } else { dst_x };
         let mut row_has_pins = false;
-        for (pi, &mut (_, sy, ref mut px)) in pin_remaps.iter_mut().enumerate() {
-            if pin_moved[pi] || sy != Some(src_y) {
-                continue;
+        if has_any_pins {
+            for (pi, &mut (_, sy, ref mut px)) in pin_remaps.iter_mut().enumerate() {
+                if pin_moved[pi] || sy != Some(src_y) {
+                    continue;
+                }
+                row_has_pins = true;
+                let px_usize = usize::from(*px);
+                if px_usize >= cols_len {
+                    *px = px_usize.min(new_c - 1 - effective_dst_x) as u16;
+                }
+                cols_len = cols_len.max(usize::from(*px) + 1).min(old_c);
             }
-            row_has_pins = true;
-            let px_usize = usize::from(*px);
-            if px_usize >= cols_len {
-                *px = px_usize.min(new_c - 1 - effective_dst_x) as u16;
-            }
-            cols_len = cols_len.max(usize::from(*px) + 1).min(src_row.cells.len());
         }
 
         let track_active_top = !pull_scrollback && src_y == old_active_top;
         if track_active_top {
-            cols_len = cols_len.max(1).min(src_row.cells.len());
+            cols_len = cols_len.max(1).min(old_c);
         }
 
         let cur_on_row = src_y == orig_cur_y;
         if cur_on_row {
-            cols_len = cols_len.max(orig_cur_x + 1).min(src_row.cells.len());
+            cols_len = cols_len.max(orig_cur_x + 1).min(old_c);
         }
 
         if cols_len == 0 {
-            if !src_row.wrap_continuation {
+            if !src_meta.wrap_continuation {
                 new_rows += 1;
             }
             continue;
         }
 
-        while new_rows > 0 {
-            out_rows.push(ReflowRow::blank(new_c));
+        if new_rows > 0 {
+            out_rows.push_blank_many(new_rows);
             dst_x = 0;
             dst_pw = false;
-            new_rows -= 1;
+            new_rows = 0;
         }
 
-        let cur_dst = out_rows.last_mut().expect("dst row");
-        if !src_row.wrap_continuation
-            || (!dst_pw && (dst_x == 0 || cur_dst.semantic_prompt == ROW_SEMANTIC_NONE))
+        let last_y = out_rows.len() - 1;
+        let cur_dst_meta = &mut out_rows.meta[last_y];
+        if !src_meta.wrap_continuation
+            || (!dst_pw && (dst_x == 0 || cur_dst_meta.semantic_prompt == ROW_SEMANTIC_NONE))
         {
-            cur_dst.semantic_prompt = src_row.semantic_prompt;
+            cur_dst_meta.semantic_prompt = src_meta.semantic_prompt;
         }
 
         let mut sx = 0usize;
         while sx < cols_len {
             if dst_pw {
-                out_rows.last_mut().expect("dst row").wrap = true;
-                let mut next_row = ReflowRow::blank(new_c);
-                next_row.wrap_continuation = true;
-                next_row.semantic_prompt = if src_row.semantic_prompt == ROW_SEMANTIC_PROMPT {
+                let prev_y = out_rows.len() - 1;
+                out_rows.meta[prev_y].wrap = true;
+                out_rows.push_blank();
+                let next_y = out_rows.len() - 1;
+                let next_meta = &mut out_rows.meta[next_y];
+                next_meta.wrap_continuation = true;
+                next_meta.semantic_prompt = if src_meta.semantic_prompt == ROW_SEMANTIC_PROMPT {
                     ROW_SEMANTIC_PROMPT_CONTINUATION
                 } else {
-                    src_row.semantic_prompt
+                    src_meta.semantic_prompt
                 };
-                out_rows.push(next_row);
                 dst_x = 0;
                 dst_pw = false;
             }
@@ -346,7 +437,8 @@ fn resize_cols_step(
                 }
             }
 
-            let item = &src_row.cells[sx];
+            let item = src_cells[sx];
+            let dst_row = out_rows.row_cells_mut(dst_y);
             match item.cell.content_tag() {
                 0 | 1 => match item.cell.wide() {
                     CellWide::SpacerHead => {
@@ -355,16 +447,11 @@ fn resize_cols_step(
                     CellWide::Wide => {
                         if new_c > 1 {
                             if dst_x == new_c - 1 {
-                                out_rows[dst_y].cells[dst_x] = ReflowCell {
-                                    cell: PackedCell::spacer_head(0),
-                                    style: Style::default(),
-                                    grapheme: None,
-                                    hyperlink: None,
-                                };
+                                dst_row[dst_x] = ReflowCell::spacer_head();
                                 dst_pw = true;
                                 continue;
                             }
-                            out_rows[dst_y].cells[dst_x] = item.clone();
+                            dst_row[dst_x] = item;
                             if dst_x + 1 == new_c {
                                 dst_pw = true;
                             } else {
@@ -372,7 +459,7 @@ fn resize_cols_step(
                             }
                             sx += 1;
                         } else {
-                            out_rows[dst_y].cells[dst_x] = ReflowCell::empty();
+                            dst_row[dst_x] = ReflowCell::EMPTY;
                             dst_pw = true;
                             if cur_on_row && sx + 1 == orig_cur_x {
                                 new_cur_abs_y = dst_y;
@@ -397,7 +484,7 @@ fn resize_cols_step(
                     }
                     CellWide::SpacerTail => {
                         if new_c > 1 {
-                            out_rows[dst_y].cells[dst_x] = item.clone();
+                            dst_row[dst_x] = item;
                             if dst_x + 1 == new_c {
                                 dst_pw = true;
                             } else {
@@ -407,7 +494,7 @@ fn resize_cols_step(
                         sx += 1;
                     }
                     CellWide::Narrow => {
-                        out_rows[dst_y].cells[dst_x] = item.clone();
+                        dst_row[dst_x] = item;
                         if dst_x + 1 == new_c {
                             dst_pw = true;
                         } else {
@@ -417,7 +504,7 @@ fn resize_cols_step(
                     }
                 },
                 _ => {
-                    out_rows[dst_y].cells[dst_x] = item.clone();
+                    dst_row[dst_x] = item;
                     if dst_x + 1 == new_c {
                         dst_pw = true;
                     } else {
@@ -428,7 +515,7 @@ fn resize_cols_step(
             }
         }
 
-        if !src_row.wrap {
+        if !src_meta.wrap {
             new_rows += 1;
         }
     }
@@ -441,14 +528,14 @@ fn resize_cols_step(
     }
 
     // Ensure at least `cur_r` rows exist after unwrapping (`PageList.zig:1612-1619`).
-    while out_rows.len() < cur_r {
-        out_rows.push(ReflowRow::blank(new_c));
+    if out_rows.len() < cur_r {
+        out_rows.push_blank_many(cur_r - out_rows.len());
     }
 
     if no_scrollback {
         if out_rows.len() > cur_r {
             let excess = out_rows.len() - cur_r;
-            out_rows.drain(0..excess);
+            out_rows.drain_front(excess);
             new_cur_abs_y = new_cur_abs_y.saturating_sub(excess);
             for entry in tracked_pins.values_mut() {
                 if let Some(sy) = entry.screen_y {
@@ -462,16 +549,14 @@ fn resize_cols_step(
         if let Some(at_y) = active_top_dst_y
             && at_y >= new_sb
         {
-            for _ in 0..(at_y - new_sb) {
-                out_rows.push(ReflowRow::blank(new_c));
-            }
+            out_rows.push_blank_many(at_y - new_sb);
         }
     } else if old_cur_in_active {
         // Preserved-cursor padding (`PageList.zig:1645-1679`).
         let new_sb = out_rows.len().saturating_sub(cur_r);
         if new_cur_abs_y >= new_sb {
             let new_cur_active_y = new_cur_abs_y - new_sb;
-            let wrapped_after = out_rows[new_sb..=new_cur_abs_y]
+            let wrapped_after = out_rows.meta[new_sb..=new_cur_abs_y]
                 .iter()
                 .filter(|r| r.wrap_continuation)
                 .count();
@@ -479,9 +564,7 @@ fn resize_cols_step(
             let req_rows = remaining_rows
                 .saturating_sub(wrapped_after.saturating_sub(wrapped_before))
                 .saturating_sub(current);
-            for _ in 0..req_rows {
-                out_rows.push(ReflowRow::blank(new_c));
-            }
+            out_rows.push_blank_many(req_rows);
         }
     }
 
@@ -518,43 +601,61 @@ pub(super) fn resize_screen_pages(target: ScreenResizeTarget<'_>, spec: ResizeSp
         );
     }
 
-    // Extract all existing rows from pages.
-    let mut rows: Vec<ReflowRow> = Vec::with_capacity(*target.total_rows);
-    for page in target.pages.iter() {
+    // Extract all existing rows from pages into a single flat slab of 16-byte `Copy` cells.
+    let mut rows = RowBuf::with_capacity(old_c, *target.total_rows);
+    let mut extras: Vec<ReflowExtra> = Vec::new();
+    for (pidx, page) in target.pages.iter().enumerate() {
+        let src_page = pidx as u32;
         for ly in 0..page.rows_len() {
             let row = page.row_at(ly);
-            let mut cells = Vec::with_capacity(old_c);
-            for x in 0..spec.old_cols {
-                let c = page.cell(x, ly).unwrap_or(PackedCell::EMPTY);
-                let sid = c.style_id();
-                let style = if sid != 0 {
-                    page.style(sid)
-                } else {
-                    Style::default()
-                };
-                let grapheme = if c.has_grapheme() {
-                    page.cell_graphemes(x, ly).map(|s| s.to_vec())
-                } else {
-                    None
-                };
-                let hyperlink = if c.has_hyperlink() {
-                    page.cell_hyperlink(x, ly).cloned()
-                } else {
-                    None
-                };
-                cells.push(ReflowCell {
-                    cell: c,
-                    style,
-                    grapheme,
-                    hyperlink,
-                });
-            }
-            rows.push(ReflowRow {
+            let src_cells = page.row_cells(ly);
+            let row_has_extras = row.grapheme() || row.hyperlink();
+            rows.meta.push(ReflowRowMeta {
                 wrap: row.wrap(),
                 wrap_continuation: row.wrap_continuation(),
                 semantic_prompt: row.semantic_prompt(),
-                cells,
             });
+            if !row_has_extras {
+                for &c in src_cells {
+                    rows.cells.push(ReflowCell {
+                        cell: c,
+                        src_page,
+                        extra_idx: 0,
+                    });
+                }
+            } else {
+                for (x, &c) in src_cells.iter().enumerate() {
+                    let extra_idx = if c.has_grapheme() || c.has_hyperlink() {
+                        let xu = x as u16;
+                        let grapheme = if c.has_grapheme() {
+                            page.cell_graphemes(xu, ly).map(|s| s.to_vec())
+                        } else {
+                            None
+                        };
+                        let hyperlink = if c.has_hyperlink() {
+                            page.cell_hyperlink(xu, ly).cloned()
+                        } else {
+                            None
+                        };
+                        if grapheme.is_some() || hyperlink.is_some() {
+                            extras.push(ReflowExtra {
+                                grapheme,
+                                hyperlink,
+                            });
+                            extras.len() as u32
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    rows.cells.push(ReflowCell {
+                        cell: c,
+                        src_page,
+                        extra_idx,
+                    });
+                }
+            }
         }
     }
 
@@ -575,7 +676,6 @@ pub(super) fn resize_screen_pages(target: ScreenResizeTarget<'_>, spec: ResizeSp
         );
         resize_rows_step(
             &mut rows,
-            new_c,
             old_r,
             new_r,
             &mut cursor,
@@ -594,7 +694,6 @@ pub(super) fn resize_screen_pages(target: ScreenResizeTarget<'_>, spec: ResizeSp
         );
         resize_rows_step(
             &mut rows,
-            new_c,
             old_r,
             new_r,
             &mut cursor,
@@ -604,7 +703,6 @@ pub(super) fn resize_screen_pages(target: ScreenResizeTarget<'_>, spec: ResizeSp
     } else {
         resize_rows_step(
             &mut rows,
-            old_c,
             old_r,
             new_r,
             &mut cursor,
@@ -653,47 +751,92 @@ pub(super) fn resize_screen_pages(target: ScreenResizeTarget<'_>, spec: ResizeSp
     let active_cur_x = active_cur_x as u16;
     let active_cur_y = active_cur_y as u16;
 
-    // Pack `out_rows` into fresh `Box<Page>` chunks.
+    // Pack `out_rows` into fresh `Box<Page>` chunks while old `target.pages` still holds styles.
     let page_cap = PAGE_ROWS.max(spec.new_rows);
-    let mut new_pages: VecDeque<Box<Page>> = VecDeque::new();
-    for r in out_rows {
+    let mut new_pages: VecDeque<Box<Page>> =
+        VecDeque::with_capacity(final_total.div_ceil(usize::from(page_cap)).max(1));
+    let mut last_sp = u32::MAX;
+    let mut last_old_sid = 0u16;
+    let mut last_new_sid = 0u16;
+    const STYLE_MASK: u64 = 0xFFFFu64 << 26;
+    const CLEAR_EXTRAS_MASK: u64 = !((1u64 << 45) | 0x3u64);
+
+    for ry in 0..final_total {
         if new_pages.back().is_none_or(|p| !p.has_capacity()) {
             let s = *target.next_page_serial;
             *target.next_page_serial = target.next_page_serial.wrapping_add(1).max(1);
             new_pages.push_back(Page::with_serial(spec.new_cols, page_cap, s));
+            last_sp = u32::MAX;
+            last_old_sid = 0;
+            last_new_sid = 0;
         }
         let page = new_pages.back_mut().expect("tail page");
         let ly = page.push_blank_row();
+        let src_row = out_rows.row_cells(ry);
         let mut any_styled = false;
-        for (x, item) in r.cells.into_iter().enumerate() {
-            let xu = x as u16;
-            let mut cell = item.cell;
-            if !item.style.is_default() {
-                let sid = page.intern_style(item.style);
-                let cleared = cell.0 & !(0xFFFFu64 << 26);
-                cell.0 = cleared | ((sid as u64) << 26);
-                any_styled = true;
-            } else {
-                cell.0 &= !(0xFFFFu64 << 26);
-                if cell.content_tag() >= 2 {
+        let mut has_row_extras = false;
+
+        {
+            let (dst_cells, dst_styles) = page.row_cells_and_styles_mut(ly);
+            for (dst, &item) in dst_cells.iter_mut().zip(src_row.iter()) {
+                let mut cell = item.cell;
+                let tag = cell.content_tag();
+                if tag <= 1 {
+                    let old_sid = cell.style_id();
+                    if old_sid != 0 && item.src_page != u32::MAX {
+                        let new_sid = if item.src_page == last_sp && old_sid == last_old_sid {
+                            last_new_sid
+                        } else {
+                            let st = target.pages[item.src_page as usize].style(old_sid);
+                            let sid = dst_styles.intern(st);
+                            last_sp = item.src_page;
+                            last_old_sid = old_sid;
+                            last_new_sid = sid;
+                            sid
+                        };
+                        cell.0 = (cell.0 & !STYLE_MASK) | ((new_sid as u64) << 26);
+                        if new_sid != 0 {
+                            any_styled = true;
+                        }
+                    } else {
+                        cell.0 &= !STYLE_MASK;
+                    }
+                    // Clear grapheme (tag 1 -> 0) and hyperlink bit; re-set below if extra_idx != 0.
+                    cell.0 &= CLEAR_EXTRAS_MASK;
+                } else {
+                    cell.0 &= !STYLE_MASK;
+                    cell.set_hyperlink(false);
                     any_styled = true;
                 }
-            }
-            cell.set_grapheme(false);
-            cell.set_hyperlink(false);
-            page.row_cells_mut(ly)[x] = cell;
-            if let Some(g) = item.grapheme {
-                page.set_cell_graphemes(xu, ly, &g);
-            }
-            if let Some(h) = item.hyperlink {
-                let lid = page.intern_hyperlink(h.id.as_deref(), &h.uri);
-                page.set_cell_hyperlink(xu, ly, lid);
+                *dst = cell;
+                if item.extra_idx != 0 {
+                    has_row_extras = true;
+                }
             }
         }
+
+        if has_row_extras {
+            for (x, &item) in src_row.iter().enumerate() {
+                if item.extra_idx == 0 {
+                    continue;
+                }
+                let xu = x as u16;
+                let ex = &extras[(item.extra_idx - 1) as usize];
+                if let Some(ref g) = ex.grapheme {
+                    page.set_cell_graphemes(xu, ly, g);
+                }
+                if let Some(ref h) = ex.hyperlink {
+                    let lid = page.intern_hyperlink(h.id.as_deref(), &h.uri);
+                    page.set_cell_hyperlink(xu, ly, lid);
+                }
+            }
+        }
+
+        let rmeta = out_rows.meta[ry];
         let prow = page.row_mut_at(ly);
-        prow.set_wrap(r.wrap);
-        prow.set_wrap_continuation(r.wrap_continuation);
-        prow.set_semantic_prompt(r.semantic_prompt);
+        prow.set_wrap(rmeta.wrap);
+        prow.set_wrap_continuation(rmeta.wrap_continuation);
+        prow.set_semantic_prompt(rmeta.semantic_prompt);
         if any_styled {
             prow.set_styled(true);
         }

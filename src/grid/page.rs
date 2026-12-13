@@ -788,6 +788,19 @@ impl Page {
         &mut self.cells[start..start + usize::from(self.cols)]
     }
 
+    #[inline]
+    pub(super) fn row_cells_and_styles_mut(
+        &mut self,
+        y: u16,
+    ) -> (&mut [PackedCell], &mut StyleSet) {
+        let row = self.rows[usize::from(y)];
+        let start = row.cell_start();
+        (
+            &mut self.cells[start..start + usize::from(self.cols)],
+            &mut self.styles,
+        )
+    }
+
     /// Return the style-table `Style` of the cell at `(x, y)` (matching Ghostty's
     /// `grid_ref_style`, which looks up `cell.style_id` without expanding inline BCE colors).
     pub fn cell_style(&self, x: u16, y: u16) -> Option<Style> {
