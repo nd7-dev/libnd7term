@@ -16,6 +16,7 @@ pub mod color;
 pub mod focus;
 pub mod grid;
 pub mod modes;
+pub mod mouse;
 pub mod osc;
 pub mod parser;
 pub mod paste;
