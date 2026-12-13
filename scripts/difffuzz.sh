@@ -3,50 +3,73 @@ set -euo pipefail
 
 # Offline differential stream fuzzer.
 # Feeds N deterministic VT byte streams to both vtdriver-ghostty and vtdriver-nd7term
-# and saves any divergent inputs and diffs under target/difffuzz/.
+# (in parallel across DIFFFUZZ_JOBS workers) and saves any divergent inputs and diffs
+# under target/difffuzz/.
+#
+# Usage:
+#   scripts/difffuzz.sh [COUNT] [LEN] [COLS] [ROWS] [EXTRA_VTDRIVER_ARGS...]
+# Example:
+#   scripts/difffuzz.sh 10000 1024 20 6 --full --resize 13x5 --resize 27x8
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 COUNT="${1:-50}"
 LEN="${2:-1024}"
 COLS="${3:-20}"
 ROWS="${4:-6}"
+shift $(( $# >= 4 ? 4 : $# )) || true
+EXTRA_ARGS=("$@")
+JOBS="${DIFFFUZZ_JOBS:-8}"
 
 OUT_DIR="$ROOT/target/oracle"
 FUZZ_DIR="$ROOT/target/difffuzz"
 
-if [[ ! -x "$OUT_DIR/vtdriver-ghostty" || ! -x "$OUT_DIR/vtdriver-nd7term" ]]; then
-  "$ROOT/scripts/difftest.sh" > /dev/null
-fi
+# Always ensure nd7term-vt-abi and both drivers are up-to-date.
+"$ROOT/scripts/difftest.sh" > /dev/null
 
-cargo build --release --example gen_stream --manifest-path "$ROOT/Cargo.toml"
+cargo +stable build --release --example gen_stream --manifest-path "$ROOT/Cargo.toml"
 GEN="$ROOT/target/release/examples/gen_stream"
 
 rm -rf "$FUZZ_DIR"
 mkdir -p "$FUZZ_DIR"
 
-PASS=0
-FAIL=0
-TMP_IN="$(mktemp)"
-TMP_G="$(mktemp)"
-TMP_N="$(mktemp)"
-trap 'rm -f "$TMP_IN" "$TMP_G" "$TMP_N"' EXIT
+run_worker() {
+  local wid="$1"
+  local tmp_in tmp_g tmp_n
+  tmp_in="$(mktemp)"
+  tmp_g="$(mktemp)"
+  tmp_n="$(mktemp)"
+  trap 'rm -f "$tmp_in" "$tmp_g" "$tmp_n"' RETURN
 
-for ((seed = 1; seed <= COUNT; seed++)); do
-  "$GEN" --seed "$seed" --len "$LEN" > "$TMP_IN"
-  "$OUT_DIR/vtdriver-ghostty" --cols "$COLS" --rows "$ROWS" < "$TMP_IN" > "$TMP_G"
-  "$OUT_DIR/vtdriver-nd7term" --cols "$COLS" --rows "$ROWS" < "$TMP_IN" > "$TMP_N"
+  local seed
+  for ((seed = wid; seed <= COUNT; seed += JOBS)); do
+    "$GEN" --seed "$seed" --len "$LEN" > "$tmp_in"
+    "$OUT_DIR/vtdriver-ghostty" --cols "$COLS" --rows "$ROWS" "${EXTRA_ARGS[@]}" < "$tmp_in" > "$tmp_g"
+    "$OUT_DIR/vtdriver-nd7term" --cols "$COLS" --rows "$ROWS" "${EXTRA_ARGS[@]}" < "$tmp_in" > "$tmp_n"
 
-  if diff -u "$TMP_G" "$TMP_N" > /dev/null; then
-    PASS=$((PASS + 1))
-  else
-    FAIL=$((FAIL + 1))
-    cp "$TMP_IN" "$FUZZ_DIR/seed_${seed}.vt"
-    diff -u --label "ghostty:seed_${seed}" --label "nd7term:seed_${seed}" \
-      "$TMP_G" "$TMP_N" > "$FUZZ_DIR/seed_${seed}.diff" || true
-  fi
+    if ! diff -u "$tmp_g" "$tmp_n" > /dev/null; then
+      cp "$tmp_in" "$FUZZ_DIR/seed_${seed}.vt"
+      diff -u --label "ghostty:seed_${seed}" --label "nd7term:seed_${seed}" \
+        "$tmp_g" "$tmp_n" > "$FUZZ_DIR/seed_${seed}.diff" || true
+    fi
+  done
+}
+
+PIDS=()
+for ((w = 1; w <= JOBS; w++)); do
+  run_worker "$w" &
+  PIDS+=("$!")
+done
+for pid in "${PIDS[@]}"; do
+  wait "$pid"
 done
 
-echo "Differential fuzz summary ($COUNT seeds, len=$LEN, ${COLS}x${ROWS}): $PASS passed, $FAIL diverged"
+shopt -s nullglob
+DIFFS=("$FUZZ_DIR"/*.diff)
+FAIL="${#DIFFS[@]}"
+PASS=$((COUNT - FAIL))
+
+echo "Differential fuzz summary ($COUNT seeds, len=$LEN, ${COLS}x${ROWS}, args=${EXTRA_ARGS[*]:-none}): $PASS passed, $FAIL diverged"
 if [[ "$FAIL" -gt 0 ]]; then
   echo "Divergent inputs and diffs saved under $FUZZ_DIR"
+  exit 1
 fi

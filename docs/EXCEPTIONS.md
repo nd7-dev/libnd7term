@@ -27,4 +27,6 @@ Policy-bearing OSC sequences (`OSC 0/2`, `OSC 7`, `OSC 8`, `OSC 9/777`, `OSC 52`
 
 ## Upstream bugs / edge-case exceptions
 
-None recorded yet.
+| Area | Ghostty `vt-1.1.0` behaviour | `libnd7term` behaviour | Rationale |
+| --- | --- | --- | --- |
+| Search 1-char match at `(0, 0)` on alternate screen | `src/terminal/search/screen.zig:722` prunes matches with `!tl.before(hl.endPin())` on `no_scrollback` screens, which uses strict `<` and drops a valid 1-cell match at `(0, 0)` where `endPin() == tl` | Preserves valid 1-cell matches at `(0, 0)` on both primary and alternate screens | Upstream off-by-one bug in Ghostty `vt-1.1.0` (`58deb5fb`), discovered by `scripts/difffuzz.sh 10000 1024 20 6 --full` |

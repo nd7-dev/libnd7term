@@ -126,6 +126,7 @@ int main(int argc, char **argv) {
     uint16_t cols = 80;
     uint16_t rows = 24;
     bool dump_styles = true;
+    bool dump_full = false;
     int bench_iters = 0;
     const char *input_path = NULL;
     uint16_t resize_cols[16];
@@ -149,6 +150,8 @@ int main(int argc, char **argv) {
             scroll_spec = argv[++i];
         } else if (strcmp(argv[i], "--no-styles") == 0) {
             dump_styles = false;
+        } else if (strcmp(argv[i], "--full") == 0) {
+            dump_full = true;
         } else if (strcmp(argv[i], "--bench") == 0 && i + 1 < argc) {
             bench_iters = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--input") == 0 && i + 1 < argc) {
@@ -265,13 +268,8 @@ int main(int argc, char **argv) {
     rc = ghostty_formatter_terminal_new(NULL, &fmt, term);
     if (rc != GHOSTTY_SUCCESS) {
         fprintf(stderr, "error: ghostty_formatter_terminal_new returned %d\n", (int)rc);
-        if (pty.len > 0) {
-        printf("--- PTY ---\n");
-        print_escaped_pty(pty.data, pty.len);
-    }
-    free(pty.data);
-
-    ghostty_terminal_free(term);
+        free(pty.data);
+        ghostty_terminal_free(term);
         return 1;
     }
 
@@ -281,13 +279,8 @@ int main(int argc, char **argv) {
     if (rc != GHOSTTY_SUCCESS) {
         fprintf(stderr, "error: ghostty_formatter_format_alloc returned %d\n", (int)rc);
         ghostty_formatter_free(fmt);
-        if (pty.len > 0) {
-        printf("--- PTY ---\n");
-        print_escaped_pty(pty.data, pty.len);
-    }
-    free(pty.data);
-
-    ghostty_terminal_free(term);
+        free(pty.data);
+        ghostty_terminal_free(term);
         return 1;
     }
     printf("--- PLAIN ---\n");
@@ -352,6 +345,50 @@ int main(int argc, char **argv) {
                     printf("\n");
                 }
             }
+        }
+    }
+
+    if (dump_full) {
+        /* RenderState differential dump */
+        GhosttyRenderState rs = NULL;
+        if (ghostty_render_state_new(NULL, &rs) == GHOSTTY_SUCCESS &&
+            ghostty_render_state_update(rs, term) == GHOSTTY_SUCCESS) {
+            GhosttyRenderStateDirty dirty = GHOSTTY_RENDER_STATE_DIRTY_FALSE;
+            GhosttyRenderStateColors colors = GHOSTTY_INIT_SIZED(GhosttyRenderStateColors);
+            GhosttyRenderStateCursor cursor = GHOSTTY_INIT_SIZED(GhosttyRenderStateCursor);
+            uint16_t rcols = 0, rrows = 0;
+            ghostty_render_state_get(rs, GHOSTTY_RENDER_STATE_DATA_DIRTY, &dirty);
+            ghostty_render_state_get(rs, GHOSTTY_RENDER_STATE_DATA_COLS, &rcols);
+            ghostty_render_state_get(rs, GHOSTTY_RENDER_STATE_DATA_ROWS, &rrows);
+            ghostty_render_state_get(rs, GHOSTTY_RENDER_STATE_DATA_COLORS, &colors);
+            ghostty_render_state_get(rs, GHOSTTY_RENDER_STATE_DATA_CURSOR, &cursor);
+            printf("--- RENDER ---\n");
+            printf("dirty=%d cols=%u rows=%u fg=#%02x%02x%02x bg=#%02x%02x%02x cur=%d,%d,%d,%d",
+                   (int)dirty, (unsigned)rcols, (unsigned)rrows,
+                   (unsigned)colors.foreground.r, (unsigned)colors.foreground.g, (unsigned)colors.foreground.b,
+                   (unsigned)colors.background.r, (unsigned)colors.background.g, (unsigned)colors.background.b,
+                   (int)cursor.visual_style, cursor.visible ? 1 : 0, cursor.blinking ? 1 : 0,
+                   cursor.viewport_has_value ? 1 : 0);
+            if (cursor.viewport_has_value) {
+                printf("(%u,%u,wt=%d)", (unsigned)cursor.viewport_x, (unsigned)cursor.viewport_y,
+                       cursor.wide_tail ? 1 : 0);
+            }
+            printf("\n");
+            ghostty_render_state_free(rs);
+        }
+
+        /* Search differential dump (2-char needle avoids Ghostty vt-1.1.0's
+         * strict `<` prune bug on 1-char matches at (0,0) on alt screen; see docs/EXCEPTIONS.md). */
+        GhosttySearch search = NULL;
+        if (ghostty_search_new(NULL, &search, term) == GHOSTTY_SUCCESS) {
+            GhosttyString needle = {.ptr = (const uint8_t *)"ab", .len = 2};
+            ghostty_search_set(search, GHOSTTY_SEARCH_OPT_NEEDLE, &needle);
+            ghostty_search_run(search);
+            size_t total = 0;
+            ghostty_search_get(search, GHOSTTY_SEARCH_DATA_TOTAL_MATCHES, &total);
+            printf("--- SEARCH ---\n");
+            printf("needle=ab total=%zu\n", total);
+            ghostty_search_free(search);
         }
     }
 
