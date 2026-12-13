@@ -8,23 +8,6 @@
 #   2. A test that PASSES and IS listed here fails `cargo test` (remove it to ratchet down).
 #   3. An entry listed here that matches no registered test fails `cargo test` (stale entry).
 
-c_abi::search::alt_screen_flip_and_return_retains_results
-c_abi::search::feed_after_write_updates_results
-c_abi::search::former_select_option_keys_are_unsupported
-c_abi::search::free_after_terminal_free
-c_abi::search::freed_before_terminal_detaches_from_the_registry
-c_abi::search::get_multi_returns_first_failing_index
-c_abi::search::lifecycle_and_run_to_complete
-c_abi::search::matches_buffer_semantics
-c_abi::search::needle_change_and_clear
-c_abi::search::new_validates_options
-c_abi::search::select_scroll_option
-c_abi::search::select_with_no_matches_returns_no_value
-c_abi::search::select_wraps_in_both_directions
-c_abi::search::selection_dropped_when_reset_prunes_results
-c_abi::search::tick_after_terminal_free_with_history
-c_abi::search::tick_reports_feed_required_before_first_feed
-c_abi::search::without_a_needle_is_idle
 c_abi::snapshot::callbacks_stop_at_finish_and_map_io_failures
 c_abi::snapshot::decoder_compresses_history_when_requested
 c_abi::snapshot::decoder_option_and_empty_source

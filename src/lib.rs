@@ -24,6 +24,7 @@ pub mod osc;
 pub mod parser;
 pub mod paste;
 pub mod render;
+pub mod search;
 pub mod selection;
 pub mod sgr;
 pub mod size_report;

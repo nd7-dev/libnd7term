@@ -15,6 +15,7 @@ pub mod input_api;
 mod manifest;
 pub mod osc_api;
 pub mod render_api;
+pub mod search_api;
 pub mod selection_api;
 pub mod sgr_api;
 mod stubs;

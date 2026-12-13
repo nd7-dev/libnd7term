@@ -27,6 +27,7 @@ use nd7term::size_report::{self, Size as SizeReportSize, Style as SizeReportStyl
 use nd7term::stream::{BoundarySet, EndReason, Introducer, StringKind};
 
 use crate::core_api::{ghostty_alloc, ghostty_free};
+use crate::search_api::SearchHandle;
 use crate::selection_api::{selection_from_c, selection_to_c};
 use crate::types::*;
 
@@ -644,6 +645,7 @@ pub(crate) struct TerminalHandle {
     pub(crate) allocator: Option<GhosttyAllocator>,
     pub(crate) vt_processing_error: bool,
     pub(crate) tracked_refs: Vec<*mut TrackedGridRefHandle>,
+    pub(crate) searches: Vec<*mut SearchHandle>,
 }
 
 pub(crate) fn style_to_c(s: Style) -> GhosttyStyle {
@@ -706,6 +708,7 @@ pub unsafe extern "C" fn ghostty_terminal_new(
         allocator: custom_alloc,
         vt_processing_error: false,
         tracked_refs: Vec::new(),
+        searches: Vec::new(),
     });
     let raw = Box::into_raw(boxed).cast::<GhosttyTerminalImpl>();
     // SAFETY: Caller guarantees `terminal` is writable when non-null.
@@ -729,6 +732,13 @@ pub unsafe extern "C" fn ghostty_terminal_free(terminal: GhosttyTerminal) {
             // SAFETY: Every pointer in `tracked_refs` is a live `TrackedGridRefHandle`
             // unregistered on `ghostty_tracked_grid_ref_free`.
             unsafe { (*tref).terminal = ptr::null_mut() };
+        }
+    }
+    for s in handle.searches.drain(..) {
+        if !s.is_null() {
+            // SAFETY: Every pointer in `searches` is a live `SearchHandle`
+            // unregistered on `ghostty_search_free`.
+            unsafe { (*s).terminal = ptr::null_mut() };
         }
     }
 }
