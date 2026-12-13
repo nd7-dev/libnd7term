@@ -9,7 +9,9 @@ use std::fmt::Write as _;
 
 use crate::action::{Charset, CharsetSlot, Mode};
 use crate::color::{Palette, Rgb};
-use crate::grid::{CellWide, HyperlinkEntry, PackedCell, Style, StyleColor, Terminal, style_flags};
+use crate::grid::{
+    CellWide, HyperlinkEntry, PackedCell, Page, Style, StyleColor, Terminal, style_flags,
+};
 use crate::modes::{ALL_MODES, ModeTag};
 use crate::selection::{ScreenPoint, Selection};
 
@@ -379,11 +381,17 @@ fn format_screen_content(term: &Terminal, opts: &FormatterOptions<'_>, out: &mut
     let mut blank_cells: usize = 0;
     let mut cur_style = Style::default();
     let mut cur_hyperlink: Option<HyperlinkEntry> = None;
+    let is_styled = opts.emit.is_styled();
+    out.reserve((end_y - start_y + 1).saturating_mul(usize::from(cols) / 2 + 8));
 
     for y in start_y..=end_y {
-        let Some(row) = term.screen_row(y) else {
+        let Some((page, ly)) = term.resolve_screen_page(y) else {
             continue;
         };
+        let Some(row) = page.row(ly) else {
+            continue;
+        };
+        let row_cells = page.row_cells(ly);
 
         let row_end_x = if rectangle || y == end_y {
             end_x + 1
@@ -391,7 +399,7 @@ fn format_screen_content(term: &Terminal, opts: &FormatterOptions<'_>, out: &mut
             cols
         };
         let row_start_x = if start_x > 0 && (rectangle || y == start_y) {
-            match term.screen_cell(y, start_x).map(|c| c.wide()) {
+            match row_cells.get(usize::from(start_x)).map(|c| c.wide()) {
                 Some(CellWide::SpacerTail) => start_x - 1,
                 Some(CellWide::SpacerHead) => continue,
                 _ => start_x,
@@ -400,18 +408,18 @@ fn format_screen_content(term: &Terminal, opts: &FormatterOptions<'_>, out: &mut
             0
         };
 
+        let slice = &row_cells[usize::from(row_start_x)..usize::from(row_end_x)];
+
         // Check whether this row slice has any text (or background in VT).
         let mut has_any_text = false;
         let mut has_any_bg = false;
-        for x in row_start_x..row_end_x {
-            if let Some(c) = term.screen_cell(y, x) {
-                if c.has_text() {
-                    has_any_text = true;
-                    break;
-                }
-                if opts.emit == Format::Vt && c.content_tag() >= 2 {
-                    has_any_bg = true;
-                }
+        for &c in slice {
+            if c.has_text() {
+                has_any_text = true;
+                break;
+            }
+            if opts.emit == Format::Vt && c.content_tag() >= 2 {
+                has_any_bg = true;
             }
         }
         if !has_any_text && !(opts.emit == Format::Vt && has_any_bg) {
@@ -445,17 +453,23 @@ fn format_screen_content(term: &Terminal, opts: &FormatterOptions<'_>, out: &mut
             blank_cells = 0;
         }
 
-        for x in row_start_x..row_end_x {
-            let cell_i = usize::from(x - row_start_x);
-            let cell = term.screen_cell(y, x).unwrap_or(PackedCell::EMPTY);
+        let row_has_hyperlink = row.hyperlink();
+        let row_has_grapheme = row.grapheme();
+
+        for (cell_i, &cell) in slice.iter().enumerate() {
+            let x = row_start_x + cell_i as u16;
 
             match cell.wide() {
                 CellWide::Narrow | CellWide::Wide => {}
                 CellWide::SpacerHead | CellWide::SpacerTail => continue,
             }
 
-            let cell_style = resolve_cell_style(term, y, x, cell);
-            let is_blank = if opts.emit.is_styled() {
+            let cell_style = if is_styled {
+                resolve_cell_style(page, cell)
+            } else {
+                Style::default()
+            };
+            let is_blank = if is_styled {
                 !cell.has_text() && cell.wide() == CellWide::Narrow && cell_style.is_default()
             } else {
                 !cell.has_text() || (cell.cp() == b' ' as u32 && opts.trim)
@@ -469,9 +483,9 @@ fn format_screen_content(term: &Terminal, opts: &FormatterOptions<'_>, out: &mut
             // Flush accumulated blanks before emitting this non-blank cell.
             if opts.emit == Format::Vt && blank_cells > 0 {
                 if blank_cells <= cell_i {
-                    let mut tmp = String::new();
-                    let _ = write!(tmp, "\x1b[{blank_cells}C");
-                    out.extend_from_slice(tmp.as_bytes());
+                    out.extend_from_slice(b"\x1b[");
+                    push_usize_dec(out, blank_cells);
+                    out.push(b'C');
                     blank_cells = 0;
                 } else if !cur_style.is_default() {
                     format_style_close(opts.emit, out);
@@ -488,7 +502,7 @@ fn format_screen_content(term: &Terminal, opts: &FormatterOptions<'_>, out: &mut
             }
 
             // Style transitions.
-            if opts.emit.is_styled() && cell_style != cur_style {
+            if is_styled && cell_style != cur_style {
                 if !cur_style.is_default() {
                     match opts.emit {
                         Format::Html => format_style_close(opts.emit, out),
@@ -507,9 +521,9 @@ fn format_screen_content(term: &Terminal, opts: &FormatterOptions<'_>, out: &mut
             }
 
             // Hyperlink transitions.
-            if opts.emit.is_styled() {
-                let cell_link = if cell.has_hyperlink() {
-                    term.screen_cell_hyperlink(y, x)
+            if is_styled && (row_has_hyperlink || cur_hyperlink.is_some()) {
+                let cell_link = if row_has_hyperlink && cell.has_hyperlink() {
+                    page.cell_hyperlink(x, ly)
                 } else {
                     None
                 };
@@ -536,8 +550,9 @@ fn format_screen_content(term: &Terminal, opts: &FormatterOptions<'_>, out: &mut
                 out.push(b' ');
             } else {
                 encode_codepoint(opts.emit, cell.cp(), out);
-                if cell.has_grapheme()
-                    && let Some(suffix) = term.screen_cell_graphemes(y, x)
+                if row_has_grapheme
+                    && cell.has_grapheme()
+                    && let Some(suffix) = page.cell_graphemes(x, ly)
                 {
                     for &cp in suffix {
                         encode_codepoint(opts.emit, cp, out);
@@ -574,13 +589,15 @@ fn format_screen_content(term: &Terminal, opts: &FormatterOptions<'_>, out: &mut
     }
 }
 
-fn resolve_cell_style(term: &Terminal, y: usize, x: u16, cell: PackedCell) -> Style {
+#[inline]
+fn resolve_cell_style(page: &Page, cell: PackedCell) -> Style {
     match cell.content_tag() {
         0 | 1 => {
-            if cell.style_id() == 0 {
+            let sid = cell.style_id();
+            if sid == 0 {
                 Style::default()
             } else {
-                term.screen_cell_style(y, x).unwrap_or_default()
+                page.style(sid)
             }
         }
         2 => Style {
@@ -598,12 +615,48 @@ fn resolve_cell_style(term: &Terminal, y: usize, x: u16, cell: PackedCell) -> St
     }
 }
 
+#[inline]
+fn push_u8_dec(out: &mut Vec<u8>, n: u8) {
+    if n >= 100 {
+        out.push(b'0' + n / 100);
+        out.push(b'0' + (n / 10) % 10);
+        out.push(b'0' + n % 10);
+    } else if n >= 10 {
+        out.push(b'0' + n / 10);
+        out.push(b'0' + n % 10);
+    } else {
+        out.push(b'0' + n);
+    }
+}
+
+#[inline]
+fn push_usize_dec(out: &mut Vec<u8>, mut n: usize) {
+    let mut buf = [0u8; 20];
+    let mut len = 0usize;
+    loop {
+        buf[len] = b'0' + (n % 10) as u8;
+        len += 1;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    for &b in buf[..len].iter().rev() {
+        out.push(b);
+    }
+}
+
+#[inline]
 fn encode_codepoint(emit: Format, cp: u32, out: &mut Vec<u8>) {
     match emit {
         Format::Plain | Format::Vt => {
-            let ch = char::from_u32(cp).unwrap_or('\u{FFFD}');
-            let mut buf = [0u8; 4];
-            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            if cp < 0x80 {
+                out.push(cp as u8);
+            } else {
+                let ch = char::from_u32(cp).unwrap_or('\u{FFFD}');
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
         }
         Format::Html => match cp {
             0x3C => out.extend_from_slice(b"&lt;"),
@@ -682,23 +735,39 @@ fn format_style_vt(style: &Style, palette: Option<&Palette>, out: &mut Vec<u8>) 
     append_vt_color(58, style.underline_color, palette, out);
 }
 
+#[inline]
 fn append_vt_color(prefix: u8, color: StyleColor, palette: Option<&Palette>, out: &mut Vec<u8>) {
-    let mut tmp = String::new();
     match color {
-        StyleColor::None => return,
+        StyleColor::None => {}
         StyleColor::Palette(idx) => {
+            out.extend_from_slice(b"\x1b[");
+            push_u8_dec(out, prefix);
             if let Some(p) = palette {
                 let rgb = p[usize::from(idx)];
-                let _ = write!(tmp, "\x1b[{prefix};2;{};{};{}m", rgb.r, rgb.g, rgb.b);
+                out.extend_from_slice(b";2;");
+                push_u8_dec(out, rgb.r);
+                out.push(b';');
+                push_u8_dec(out, rgb.g);
+                out.push(b';');
+                push_u8_dec(out, rgb.b);
             } else {
-                let _ = write!(tmp, "\x1b[{prefix};5;{idx}m");
+                out.extend_from_slice(b";5;");
+                push_u8_dec(out, idx);
             }
+            out.push(b'm');
         }
         StyleColor::Rgb(r, g, b) => {
-            let _ = write!(tmp, "\x1b[{prefix};2;{r};{g};{b}m");
+            out.extend_from_slice(b"\x1b[");
+            push_u8_dec(out, prefix);
+            out.extend_from_slice(b";2;");
+            push_u8_dec(out, r);
+            out.push(b';');
+            push_u8_dec(out, g);
+            out.push(b';');
+            push_u8_dec(out, b);
+            out.push(b'm');
         }
     }
-    out.extend_from_slice(tmp.as_bytes());
 }
 
 fn format_style_html(style: &Style, palette: Option<&Palette>, out: &mut Vec<u8>) {
