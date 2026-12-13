@@ -843,6 +843,13 @@ impl Page {
         usize::from(self.dropped_front) + usize::from(y)
     }
 
+    /// Upper bound on written columns for row `y`: all cells at `x >= row_dirty_cols(y)`
+    /// are guaranteed to be `PackedCell::EMPTY`.
+    #[inline]
+    pub(crate) fn row_dirty_cols(&self, y: u16) -> u16 {
+        self.slot_dirty_cols[self.row_slot(y)]
+    }
+
     #[inline]
     pub fn row_cells_mut(&mut self, y: u16) -> &mut [PackedCell] {
         let slot = self.row_slot(y);
@@ -867,17 +874,17 @@ impl Page {
     }
 
     #[inline]
-    pub(super) fn row_cells_and_styles_mut(
+    pub(super) fn row_cells_styles_dirty_mut(
         &mut self,
         y: u16,
-    ) -> (&mut [PackedCell], &mut StyleSet) {
+    ) -> (&mut [PackedCell], &mut StyleSet, &mut u16) {
         let slot = self.row_slot(y);
-        self.slot_dirty_cols[slot] = self.cols;
         let row = self.rows[usize::from(y)];
         let start = row.cell_start();
         (
             &mut self.cells[start..start + usize::from(self.cols)],
             &mut self.styles,
+            &mut self.slot_dirty_cols[slot],
         )
     }
 

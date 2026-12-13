@@ -17,14 +17,21 @@ use super::types::{ScreenId, ScrollViewport, Scrollbar, ViewportState};
 impl Terminal {
     /// Locate `(page_index, page_local_y)` for a screen-absolute row
     /// (`0` = oldest scrollback row, `total_rows - 1` = bottom active row).
+    #[inline]
     pub(super) fn locate_screen_row(&self, screen_y: usize) -> Option<(usize, u16)> {
         if screen_y >= self.total_rows {
             return None;
         }
-        // Fast path: scan from the back because active rows are near the tail.
+        // O(1) fast path: active rows usually live in the tail page.
         let mut rem_from_end = self.total_rows - 1 - screen_y;
-        for (idx, page) in self.pages.iter().enumerate().rev() {
-            let plen = usize::from(page.rows_len());
+        let last_idx = self.pages.len().checked_sub(1)?;
+        let last_len = usize::from(self.pages[last_idx].rows_len());
+        if rem_from_end < last_len {
+            return Some((last_idx, (last_len - 1 - rem_from_end) as u16));
+        }
+        rem_from_end -= last_len;
+        for idx in (0..last_idx).rev() {
+            let plen = usize::from(self.pages[idx].rows_len());
             if rem_from_end < plen {
                 let local_y = (plen - 1 - rem_from_end) as u16;
                 return Some((idx, local_y));

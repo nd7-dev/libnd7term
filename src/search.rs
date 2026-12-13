@@ -531,9 +531,13 @@ fn scan_row_range(
         return Vec::new();
     }
     let cols = term.cols();
+    let cols_usize = usize::from(cols);
     let mut results = Vec::new();
-    let mut text = Vec::new();
-    let mut points: Vec<ScreenPoint> = Vec::new();
+    let mut text = Vec::with_capacity(cols_usize);
+    let mut points: Vec<ScreenPoint> = Vec::with_capacity(cols_usize);
+    let mut pending_spaces: Vec<ScreenPoint> = Vec::with_capacity(cols_usize);
+    let first_needle = needle_lower[0];
+    let nlen = needle_lower.len();
 
     // Group rows in `[start_y, end_y)` into logical soft-wrapped lines.
     let mut y = start_y;
@@ -549,36 +553,49 @@ fn scan_row_range(
         points.clear();
 
         for row_y in line_start..=line_end {
-            let mut pending_spaces: Vec<ScreenPoint> = Vec::new();
-            for x in 0..cols {
-                let Some(cell) = term.screen_cell(row_y, x) else {
-                    continue;
-                };
+            let Some((page, ly)) = term.resolve_screen_page(row_y) else {
+                continue;
+            };
+            let row = page.row(ly).unwrap_or_default();
+            let row_has_graphemes = row.grapheme();
+            let cells = page.row_cells(ly);
+            let limit = usize::from(page.row_dirty_cols(ly)).min(cells.len());
+            pending_spaces.clear();
+
+            for (x_idx, &cell) in cells[..limit].iter().enumerate() {
                 match cell.wide() {
                     CellWide::SpacerHead | CellWide::SpacerTail => continue,
                     CellWide::Narrow | CellWide::Wide => {}
                 }
+                let x = x_idx as u16;
                 if !cell.has_text() {
                     pending_spaces.push(ScreenPoint::new(row_y, x));
                     continue;
                 }
-                for pt in pending_spaces.drain(..) {
-                    text.push(b' ');
-                    points.push(pt);
+                if !pending_spaces.is_empty() {
+                    text.resize(text.len() + pending_spaces.len(), b' ');
+                    points.extend_from_slice(&pending_spaces);
+                    pending_spaces.clear();
                 }
                 let pt = ScreenPoint::new(row_y, x);
-                let mut utf8 = [0u8; 4];
-                if let Some(ch) = char::from_u32(cell.cp()) {
+                let cp = cell.cp();
+                if cp < 0x80 {
+                    text.push((cp as u8).to_ascii_lowercase());
+                    points.push(pt);
+                } else if let Some(ch) = char::from_u32(cp) {
+                    let mut utf8 = [0u8; 4];
                     for &b in ch.encode_utf8(&mut utf8).as_bytes() {
                         text.push(b.to_ascii_lowercase());
                         points.push(pt);
                     }
                 }
-                if cell.has_grapheme()
-                    && let Some(extra) = term.screen_cell_graphemes(row_y, x)
+                if row_has_graphemes
+                    && cell.has_grapheme()
+                    && let Some(extra) = page.cell_graphemes(x, ly)
                 {
-                    for &cp in extra {
-                        if let Some(ch) = char::from_u32(cp) {
+                    let mut utf8 = [0u8; 4];
+                    for &gcp in extra {
+                        if let Some(ch) = char::from_u32(gcp) {
                             for &b in ch.encode_utf8(&mut utf8).as_bytes() {
                                 text.push(b.to_ascii_lowercase());
                                 points.push(pt);
@@ -589,15 +606,15 @@ fn scan_row_range(
             }
         }
 
-        if text.len() < needle_lower.len() {
+        if text.len() < nlen {
             continue;
         }
 
         // Find all non-overlapping matches in this logical line.
         let mut i = 0;
-        let nlen = needle_lower.len();
-        while i + nlen <= text.len() {
-            if &text[i..i + nlen] == needle_lower {
+        let last_start = text.len() - nlen;
+        while i <= last_start {
+            if text[i] == first_needle && &text[i..i + nlen] == needle_lower {
                 let start_pt = points[i];
                 let mut end_pt = points[i + nlen - 1];
                 if let Some(c) = term.screen_cell(end_pt.y, end_pt.x)

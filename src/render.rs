@@ -88,7 +88,7 @@ impl Default for RenderCursor {
 }
 
 /// Captured data for a single viewport or overscan row.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct RenderRow {
     pub id: [u64; 2],
     pub raw: PackedRow,
@@ -98,8 +98,23 @@ pub struct RenderRow {
     pub selection: Option<(u16, u16)>,
     pub dirty: bool,
     has_graphemes: bool,
-    had_styled: bool,
+    raws_extent: usize,
+    styled_extent: usize,
 }
+
+impl PartialEq for RenderRow {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.raw == other.raw
+            && self.raws == other.raws
+            && self.styles == other.styles
+            && self.graphemes == other.graphemes
+            && self.selection == other.selection
+            && self.dirty == other.dirty
+    }
+}
+
+impl Eq for RenderRow {}
 
 impl RenderRow {
     /// Resolve the foreground RGB of cell `x`, if the cell has explicit foreground styling.
@@ -241,6 +256,10 @@ impl RenderState {
     #[inline]
     pub fn row_data_mut(&mut self) -> &mut [RenderRow] {
         self.dirty_single_row = -2;
+        for r in &mut self.row_data {
+            r.raws_extent = r.raws.len();
+            r.styled_extent = r.styles.len();
+        }
         &mut self.row_data
     }
 
@@ -417,7 +436,8 @@ impl RenderState {
                 selection: None,
                 dirty: true,
                 has_graphemes: false,
-                had_styled: false,
+                raws_extent: 0,
+                styled_extent: 0,
             });
         }
 
@@ -559,36 +579,60 @@ impl RenderState {
             }
 
             let src_cells = page.row_cells(ly);
+            let limit = usize::from(page.row_dirty_cols(ly)).min(src_cells.len());
             if dst.raws.len() == src_cells.len() {
-                dst.raws.copy_from_slice(src_cells);
+                if limit > 0 {
+                    dst.raws[..limit].copy_from_slice(&src_cells[..limit]);
+                }
+                if dst.raws_extent > limit {
+                    dst.raws[limit..dst.raws_extent].fill(PackedCell::EMPTY);
+                }
+                dst.raws_extent = limit;
             } else {
                 dst.raws.clear();
                 dst.raws.extend_from_slice(src_cells);
+                dst.raws_extent = limit;
             }
 
             if clean_prow.styled() {
                 if dst.styles.len() != cols_usize {
+                    dst.styles.clear();
                     dst.styles.resize(cols_usize, Style::default());
+                    dst.styled_extent = 0;
                 }
+                let prev_styled = dst.styled_extent.min(cols_usize);
+                let mut new_styled = 0usize;
                 let mut last_sid = 0u16;
                 let mut last_style = Style::default();
-                for (dst_s, &cell) in dst.styles.iter_mut().zip(src_cells.iter()) {
+                for (x, (dst_s, &cell)) in dst.styles[..limit]
+                    .iter_mut()
+                    .zip(src_cells[..limit].iter())
+                    .enumerate()
+                {
                     let sid = cell.style_id();
-                    if sid != last_sid {
-                        last_sid = sid;
-                        last_style = if sid != 0 {
-                            page.style(sid)
-                        } else {
-                            Style::default()
-                        };
+                    if sid != 0 {
+                        if sid != last_sid {
+                            last_sid = sid;
+                            last_style = page.style(sid);
+                        }
+                        *dst_s = last_style;
+                        new_styled = x + 1;
+                    } else if x < prev_styled {
+                        *dst_s = Style::default();
                     }
-                    *dst_s = last_style;
                 }
-                dst.had_styled = true;
-            } else if dst.had_styled || dst.styles.len() != cols_usize {
+                if prev_styled > limit {
+                    dst.styles[limit..prev_styled].fill(Style::default());
+                }
+                dst.styled_extent = new_styled;
+            } else if dst.styles.len() != cols_usize {
                 dst.styles.clear();
                 dst.styles.resize(cols_usize, Style::default());
-                dst.had_styled = false;
+                dst.styled_extent = 0;
+            } else if dst.styled_extent > 0 {
+                let end = dst.styled_extent.min(cols_usize);
+                dst.styles[..end].fill(Style::default());
+                dst.styled_extent = 0;
             }
 
             if dst.graphemes.len() != cols_usize {
@@ -621,11 +665,15 @@ impl RenderState {
             let rid = [1, (sy as u64) + 1];
             dst.raws.clear();
             dst.raws.resize(cols_usize, PackedCell::EMPTY);
-            if dst.had_styled || dst.styles.len() != cols_usize {
+            dst.raws_extent = 0;
+            if dst.styles.len() != cols_usize {
                 dst.styles.clear();
                 dst.styles.resize(cols_usize, Style::default());
-                dst.had_styled = false;
+            } else if dst.styled_extent > 0 {
+                let end = dst.styled_extent.min(cols_usize);
+                dst.styles[..end].fill(Style::default());
             }
+            dst.styled_extent = 0;
             dst.graphemes.resize_with(cols_usize, Vec::new);
             if dst.has_graphemes {
                 for gbuf in &mut dst.graphemes {

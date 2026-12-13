@@ -400,6 +400,7 @@ fn resize_cols_step(
             cur_dst_meta.semantic_prompt = src_meta.semantic_prompt;
         }
 
+        const WIDE_MASK: u64 = 0x3 << 42;
         let mut sx = 0usize;
         while sx < cols_len {
             if dst_pw {
@@ -419,6 +420,26 @@ fn resize_cols_step(
             }
 
             let dst_y = out_rows.len() - 1;
+            if !cur_on_row && !row_has_pins && !track_active_top {
+                let avail = (cols_len - sx).min(new_c - dst_x);
+                let src_slice = &src_cells[sx..sx + avail];
+                let mut n = 0usize;
+                while n < avail && (src_slice[n].cell.0 & WIDE_MASK) == 0 {
+                    n += 1;
+                }
+                if n > 0 {
+                    out_rows.row_cells_mut(dst_y)[dst_x..dst_x + n]
+                        .copy_from_slice(&src_slice[..n]);
+                    sx += n;
+                    dst_x += n;
+                    if dst_x == new_c {
+                        dst_x -= 1;
+                        dst_pw = true;
+                    }
+                    continue;
+                }
+            }
+
             if track_active_top && sx == 0 && active_top_dst_y.is_none() {
                 active_top_dst_y = Some(dst_y);
             }
@@ -616,13 +637,11 @@ pub(super) fn resize_screen_pages(target: ScreenResizeTarget<'_>, spec: ResizeSp
                 semantic_prompt: row.semantic_prompt(),
             });
             if !row_has_extras {
-                for &c in src_cells {
-                    rows.cells.push(ReflowCell {
-                        cell: c,
-                        src_page,
-                        extra_idx: 0,
-                    });
-                }
+                rows.cells.extend(src_cells.iter().map(|&cell| ReflowCell {
+                    cell,
+                    src_page,
+                    extra_idx: 0,
+                }));
             } else {
                 for (x, &c) in src_cells.iter().enumerate() {
                     let extra_idx = if c.has_grapheme() || c.has_hyperlink() {
@@ -773,9 +792,15 @@ pub(super) fn resize_screen_pages(target: ScreenResizeTarget<'_>, spec: ResizeSp
         let mut any_styled = false;
         let mut has_row_extras = false;
 
-        {
-            let (dst_cells, dst_styles) = page.row_cells_and_styles_mut(ly);
-            for (dst, &item) in dst_cells.iter_mut().zip(src_row.iter()) {
+        let mut end = src_row.len();
+        while end > 0 && src_row[end - 1].cell.0 == 0 {
+            end -= 1;
+        }
+
+        if end > 0 {
+            let (dst_cells, dst_styles, slot_dirty) = page.row_cells_styles_dirty_mut(ly);
+            *slot_dirty = end as u16;
+            for (dst, &item) in dst_cells[..end].iter_mut().zip(src_row[..end].iter()) {
                 let mut cell = item.cell;
                 if cell.0 == 0 {
                     continue;
