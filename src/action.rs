@@ -670,6 +670,21 @@ pub trait ActionHandler {
     /// Handle one decoded VT action. Borrowed slices are valid for the duration of the call.
     fn handle(&mut self, action: Action<'_>);
 
+    /// Handle a contiguous run of printable ASCII bytes (`0x20..=0x7E`).
+    #[inline]
+    fn handle_ascii(&mut self, bytes: &[u8]) {
+        self.handle(Action::PrintAscii(bytes));
+    }
+
+    /// Handle a C0/C1 execute control byte (`0x00..=0x1F` or 8-bit C1).
+    #[inline]
+    fn handle_execute(&mut self, byte: u8)
+    where
+        Self: Sized,
+    {
+        dispatch_execute(byte, self);
+    }
+
     /// Consume a leading run of valid non-control UTF-8 bytes in a single pass,
     /// returning bytes consumed (`0` falls back to byte-by-byte decoding).
     #[inline]
@@ -792,9 +807,9 @@ impl<H: ActionHandler> Handler for ActionAdapter<'_, H> {
         self.handler.handle(Action::Print(ch));
     }
 
-    #[inline]
+    #[inline(always)]
     fn print_ascii(&mut self, bytes: &[u8]) {
-        self.handler.handle(Action::PrintAscii(bytes));
+        self.handler.handle_ascii(bytes);
     }
 
     #[inline]
@@ -802,14 +817,14 @@ impl<H: ActionHandler> Handler for ActionAdapter<'_, H> {
         self.handler.handle(Action::PrintUtf8(s));
     }
 
-    #[inline]
+    #[inline(always)]
     fn print_utf8_bytes(&mut self, bytes: &[u8]) -> usize {
         self.handler.handle_utf8_bytes(bytes)
     }
 
-    #[inline]
+    #[inline(always)]
     fn execute(&mut self, byte: u8) {
-        dispatch_execute(byte, self.handler);
+        self.handler.handle_execute(byte);
     }
 
     #[inline]
@@ -898,7 +913,7 @@ fn single_param_clamped_min_one(params: &[u16]) -> Option<usize> {
 }
 
 #[inline(always)]
-fn dispatch_execute(byte: u8, handler: &mut impl ActionHandler) {
+pub(crate) fn dispatch_execute(byte: u8, handler: &mut impl ActionHandler) {
     if byte > 0x7F {
         dispatch_esc(
             Esc {

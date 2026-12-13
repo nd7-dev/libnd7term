@@ -21,7 +21,7 @@ use super::types::{EraseWrapPolicy, SavedCursor, ScreenId, ScrollingRegion, View
 
 impl Terminal {
     /// Blank cell for erasures (BCE: preserves cursor background color inline).
-    #[inline]
+    #[inline(always)]
     pub(super) fn blank_cell(&self) -> PackedCell {
         match self.cursor_style.bg {
             StyleColor::None => PackedCell::EMPTY,
@@ -239,6 +239,7 @@ impl Terminal {
 
     /// Scroll rows `0..=bottom` up by 1 into scrollback (Ghostty `Screen.cursorScrollAbove`),
     /// leaving rows `(bottom + 1)..rows` intact in place.
+    #[inline(always)]
     pub(super) fn scroll_above_into_scrollback(&mut self, bottom: u16) {
         if bottom + 1 >= self.rows {
             self.scroll_up_one();
@@ -2049,7 +2050,9 @@ impl Terminal {
                 continue;
             }
 
-            let cells = self.pages[pidx].row_cells_mut(ly);
+            let (cells, slot_dirty) = self.pages[pidx].row_cells_mut_with_dirty(ly);
+            let prev_dirty = usize::from(*slot_dirty);
+            let mut dirty_end = prev_dirty;
             let cols_len = cells.len();
             let mut x = usize::from(self.cursor_x);
             let mut pwrap = false;
@@ -2062,7 +2065,7 @@ impl Terminal {
             loop {
                 if cur_w == 2 {
                     if let Some(pair) = cells.get_mut(x..x + 2) {
-                        if ((pair[0].0 | pair[1].0) & WIDE_MASK) != 0 {
+                        if x < prev_dirty && ((pair[0].0 | pair[1].0) & WIDE_MASK) != 0 {
                             let cp0 = Self::fixup_wide_overwrite(cells, x, CellWide::Wide, blank);
                             let cp1 = Self::fixup_wide_overwrite(
                                 cells,
@@ -2073,6 +2076,7 @@ impl Terminal {
                             if cp0 || cp1 {
                                 clear_prev_row = true;
                             }
+                            dirty_end = cols_len;
                             cells[x] = PackedCell(((cur_cp as u64) << 2) | wide_bits);
                             cells[x + 1] = spacer_tail;
                         } else {
@@ -2084,22 +2088,29 @@ impl Terminal {
                     prev_has_grapheme = false;
                     prev_gb = cur_gb;
                     x += 2;
+                    if x > dirty_end {
+                        dirty_end = x;
+                    }
                     if x >= cols_len {
                         x = cols_len - 1;
                         pwrap = true;
                         break;
                     }
                 } else {
-                    if (cells[x].0 & WIDE_MASK) != 0
-                        && Self::fixup_wide_overwrite(cells, x, CellWide::Narrow, blank)
-                    {
-                        clear_prev_row = true;
+                    if x < prev_dirty && (cells[x].0 & WIDE_MASK) != 0 {
+                        if Self::fixup_wide_overwrite(cells, x, CellWide::Narrow, blank) {
+                            clear_prev_row = true;
+                        }
+                        dirty_end = cols_len;
                     }
                     cells[x] = PackedCell(((cur_cp as u64) << 2) | narrow_bits);
                     prev_known = true;
                     prev_has_grapheme = false;
                     prev_gb = cur_gb;
                     x += 1;
+                    if x > dirty_end {
+                        dirty_end = x;
+                    }
                     if x >= cols_len {
                         x = cols_len - 1;
                         pwrap = true;
@@ -2111,54 +2122,101 @@ impl Terminal {
                 // (`0xE3..=0xE9` -> U+3000..=U+3029, U+3041..=U+3096, U+309B..=U+30FF, U+3400..=U+9FFF;
                 // verified 100% uniform width=2, GraphemeBreak=Other with no LUT or grapheme check).
                 if prev_gb == GraphemeBreak::Other {
-                    while x + 2 <= cols_len && pos + 3 <= bytes.len() {
-                        let b0 = bytes[pos];
-                        if !(0xE3..=0xE9).contains(&b0) {
-                            break;
-                        }
-                        let b1 = bytes[pos + 1];
-                        let b2 = bytes[pos + 2];
-                        if (((b1 & 0xC0) ^ 0x80) | ((b2 & 0xC0) ^ 0x80)) != 0 {
-                            break;
-                        }
-                        let cp = ((u32::from(b0 & 0x0F)) << 12)
-                            | ((u32::from(b1 & 0x3F)) << 6)
-                            | u32::from(b2 & 0x3F);
-                        if b0 == 0xE3 {
-                            let lo = cp & 0x0FFF;
-                            if lo < 0x400
-                                && (lo > 0x0FF
-                                    || (0x02A..=0x040).contains(&lo)
-                                    || (0x097..=0x09A).contains(&lo))
-                            {
+                    if x >= prev_dirty {
+                        while x + 2 <= cols_len && pos + 3 <= bytes.len() {
+                            let b0 = bytes[pos];
+                            if !(0xE3..=0xE9).contains(&b0) {
+                                break;
+                            }
+                            let b1 = bytes[pos + 1];
+                            let b2 = bytes[pos + 2];
+                            if (((b1 & 0xC0) ^ 0x80) | ((b2 & 0xC0) ^ 0x80)) != 0 {
+                                break;
+                            }
+                            let cp = ((u32::from(b0 & 0x0F)) << 12)
+                                | ((u32::from(b1 & 0x3F)) << 6)
+                                | u32::from(b2 & 0x3F);
+                            if b0 == 0xE3 {
+                                let lo = cp & 0x0FFF;
+                                if lo < 0x400
+                                    && (lo > 0x0FF
+                                        || (0x02A..=0x040).contains(&lo)
+                                        || (0x097..=0x09A).contains(&lo))
+                                {
+                                    break;
+                                }
+                            }
+                            pos += 3;
+                            cur_cp = cp;
+                            let pair = &mut cells[x..x + 2];
+                            pair[0] = PackedCell(((cp as u64) << 2) | wide_bits);
+                            pair[1] = spacer_tail;
+                            x += 2;
+                            if x >= cols_len {
+                                x = cols_len - 1;
+                                pwrap = true;
+                                dirty_end = cols_len;
                                 break;
                             }
                         }
-                        pos += 3;
-                        cur_cp = cp;
-                        let pair = &mut cells[x..x + 2];
-                        if ((pair[0].0 | pair[1].0) & WIDE_MASK) != 0 {
-                            let cp0 = Self::fixup_wide_overwrite(cells, x, CellWide::Wide, blank);
-                            let cp1 = Self::fixup_wide_overwrite(
-                                cells,
-                                x + 1,
-                                CellWide::SpacerTail,
-                                blank,
-                            );
-                            if cp0 || cp1 {
-                                clear_prev_row = true;
-                            }
-                            cells[x] = PackedCell(((cp as u64) << 2) | wide_bits);
-                            cells[x + 1] = spacer_tail;
-                        } else {
-                            pair[0] = PackedCell(((cp as u64) << 2) | wide_bits);
-                            pair[1] = spacer_tail;
+                        if x > dirty_end {
+                            dirty_end = x;
                         }
-                        x += 2;
-                        if x >= cols_len {
-                            x = cols_len - 1;
-                            pwrap = true;
-                            break;
+                    } else {
+                        while x + 2 <= cols_len && pos + 3 <= bytes.len() {
+                            let b0 = bytes[pos];
+                            if !(0xE3..=0xE9).contains(&b0) {
+                                break;
+                            }
+                            let b1 = bytes[pos + 1];
+                            let b2 = bytes[pos + 2];
+                            if (((b1 & 0xC0) ^ 0x80) | ((b2 & 0xC0) ^ 0x80)) != 0 {
+                                break;
+                            }
+                            let cp = ((u32::from(b0 & 0x0F)) << 12)
+                                | ((u32::from(b1 & 0x3F)) << 6)
+                                | u32::from(b2 & 0x3F);
+                            if b0 == 0xE3 {
+                                let lo = cp & 0x0FFF;
+                                if lo < 0x400
+                                    && (lo > 0x0FF
+                                        || (0x02A..=0x040).contains(&lo)
+                                        || (0x097..=0x09A).contains(&lo))
+                                {
+                                    break;
+                                }
+                            }
+                            pos += 3;
+                            cur_cp = cp;
+                            let pair = &mut cells[x..x + 2];
+                            if ((pair[0].0 | pair[1].0) & WIDE_MASK) != 0 {
+                                let cp0 =
+                                    Self::fixup_wide_overwrite(cells, x, CellWide::Wide, blank);
+                                let cp1 = Self::fixup_wide_overwrite(
+                                    cells,
+                                    x + 1,
+                                    CellWide::SpacerTail,
+                                    blank,
+                                );
+                                if cp0 || cp1 {
+                                    clear_prev_row = true;
+                                }
+                                dirty_end = cols_len;
+                                cells[x] = PackedCell(((cp as u64) << 2) | wide_bits);
+                                cells[x + 1] = spacer_tail;
+                            } else {
+                                pair[0] = PackedCell(((cp as u64) << 2) | wide_bits);
+                                pair[1] = spacer_tail;
+                            }
+                            x += 2;
+                            if x > dirty_end {
+                                dirty_end = x;
+                            }
+                            if x >= cols_len {
+                                x = cols_len - 1;
+                                pwrap = true;
+                                break;
+                            }
                         }
                     }
                     if pwrap {
@@ -2200,6 +2258,7 @@ impl Terminal {
                 cur_gb = ngb;
             }
 
+            *slot_dirty = dirty_end.min(cols_len) as u16;
             self.cursor_x = x as u16;
             self.pending_wrap = pwrap;
             self.previous_char = char::from_u32(cur_cp);
@@ -2248,58 +2307,66 @@ impl Terminal {
             }
 
             let (pidx, ly) = self.locate_active_row(self.cursor_y);
-            let style_id = if self.cursor_style.is_default() {
-                0
-            } else {
-                self.pages[pidx].intern_style(self.cursor_style)
-            };
-            let link_id = match &self.active_hyperlink {
-                Some(h) => self.pages[pidx].intern_hyperlink(h.id.as_deref(), &h.uri),
-                None => 0,
-            };
-            let style_bits = ((style_id as u64) << 26) | prot_bits;
+            let cursor_style = self.cursor_style;
             let start_x = usize::from(self.cursor_x);
             let avail = cols - start_x;
             let run = avail.min(bytes.len() - offset);
             let end_x = start_x + run;
 
-            let row_flags = self.row_at(pidx, ly);
+            let page = &mut self.pages[pidx];
+            let style_id = if cursor_style.is_default() {
+                0
+            } else {
+                page.intern_style(cursor_style)
+            };
+            let link_id = match &self.active_hyperlink {
+                Some(h) => page.intern_hyperlink(h.id.as_deref(), &h.uri),
+                None => 0,
+            };
+            let style_bits = ((style_id as u64) << 26) | prot_bits;
+
+            let row_flags = page.row_at(ly);
             if row_flags.grapheme() || row_flags.hyperlink() {
-                let clear_start = if start_x > 0
-                    && self.pages[pidx].row_cells(ly)[start_x].wide() == CellWide::SpacerTail
-                {
-                    start_x - 1
-                } else {
-                    start_x
-                };
+                let clear_start =
+                    if start_x > 0 && page.row_cells(ly)[start_x].wide() == CellWide::SpacerTail {
+                        start_x - 1
+                    } else {
+                        start_x
+                    };
                 let clear_end = if end_x < cols
-                    && self.pages[pidx].row_cells(ly)[end_x - 1].wide() == CellWide::Wide
-                    && self.pages[pidx].row_cells(ly)[end_x].wide() == CellWide::SpacerTail
+                    && page.row_cells(ly)[end_x - 1].wide() == CellWide::Wide
+                    && page.row_cells(ly)[end_x].wide() == CellWide::SpacerTail
                 {
                     end_x + 1
                 } else {
                     end_x
                 };
-                self.pages[pidx].clear_row_extras(ly, clear_start as u16, clear_end as u16);
+                page.clear_row_extras(ly, clear_start as u16, clear_end as u16);
             }
-            let cells = self.pages[pidx].row_cells_mut(ly);
+            let (cells, slot_dirty) = page.row_cells_mut_with_dirty(ly);
+            let prev_dirty = usize::from(*slot_dirty);
             let mut clear_prev = false;
-            if start_x <= 1 {
-                let first_w = cells[start_x].wide();
-                if first_w == CellWide::Wide || first_w == CellWide::SpacerTail {
-                    clear_prev = true;
+            let mut new_dirty = prev_dirty.max(end_x);
+            if start_x < prev_dirty {
+                if start_x <= 1 {
+                    let first_w = cells[start_x].wide();
+                    if first_w == CellWide::Wide || first_w == CellWide::SpacerTail {
+                        clear_prev = true;
+                    }
+                }
+                // Fix up wide characters at run boundaries with BCE blank cells.
+                if start_x > 0 && cells[start_x].wide() == CellWide::SpacerTail {
+                    cells[start_x - 1] = blank;
+                }
+                if end_x < cols
+                    && cells[end_x - 1].wide() == CellWide::Wide
+                    && cells[end_x].wide() == CellWide::SpacerTail
+                {
+                    cells[end_x] = blank;
+                    new_dirty = new_dirty.max(end_x + 1);
                 }
             }
-            // Fix up wide characters at run boundaries with BCE blank cells.
-            if start_x > 0 && cells[start_x].wide() == CellWide::SpacerTail {
-                cells[start_x - 1] = blank;
-            }
-            if end_x < cols
-                && cells[end_x - 1].wide() == CellWide::Wide
-                && cells[end_x].wide() == CellWide::SpacerTail
-            {
-                cells[end_x] = blank;
-            }
+            *slot_dirty = new_dirty as u16;
 
             let dst = &mut cells[start_x..end_x];
             let src = &bytes[offset..offset + run];
@@ -2309,11 +2376,11 @@ impl Terminal {
 
             if link_id != 0 {
                 for x in start_x..end_x {
-                    self.pages[pidx].set_cell_hyperlink(x as u16, ly, link_id);
+                    page.set_cell_hyperlink(x as u16, ly, link_id);
                 }
             }
 
-            let row = self.row_mut_at(pidx, ly);
+            let row = page.row_mut_at(ly);
             if style_id != 0 || blank != PackedCell::EMPTY {
                 row.set_styled(true);
             }

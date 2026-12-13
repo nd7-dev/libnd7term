@@ -569,7 +569,10 @@ pub struct Page {
     cols: u16,
     rows_cap: u16,
     next_cell_row: u16,
-    needs_zero: bool,
+    dropped_front: u16,
+    /// Per-slot upper bound on written columns: for every slot `s`, all cells at
+    /// `x >= slot_dirty_cols[s]` are guaranteed to be `PackedCell::EMPTY`.
+    slot_dirty_cols: Vec<u16>,
     rows: Vec<PackedRow>,
     cells: Vec<PackedCell>,
     pub(super) styles: StyleSet,
@@ -597,7 +600,8 @@ impl Page {
             cols,
             rows_cap,
             next_cell_row: 0,
-            needs_zero: false,
+            dropped_front: 0,
+            slot_dirty_cols: vec![0; usize::from(rows_cap)],
             rows: Vec::with_capacity(usize::from(rows_cap)),
             cells: vec![PackedCell::EMPTY; total_cells],
             styles: StyleSet::new(),
@@ -618,7 +622,7 @@ impl Page {
     pub(super) fn reset_for_reuse(&mut self, serial: u64) {
         self.serial = serial.max(1);
         self.next_cell_row = 0;
-        self.needs_zero = true;
+        self.dropped_front = 0;
         self.rows.clear();
         self.styles.clear();
         if !self.graphemes.is_empty() {
@@ -686,32 +690,37 @@ impl Page {
     /// Push a blank row onto the page, returning its page-local row index.
     #[inline]
     pub fn push_blank_row(&mut self) -> u16 {
-        let slot = self.next_cell_row;
+        let slot = usize::from(self.next_cell_row);
         self.next_cell_row += 1;
-        let start = usize::from(slot) * usize::from(self.cols);
-        if self.needs_zero {
-            let end = start + usize::from(self.cols);
-            self.cells[start..end].fill(PackedCell::EMPTY);
+        let start = slot * usize::from(self.cols);
+        let dirty = usize::from(self.slot_dirty_cols[slot]);
+        if dirty > 0 {
+            self.cells[start..start + dirty].fill(PackedCell::EMPTY);
+            self.slot_dirty_cols[slot] = 0;
         }
         let y = self.rows.len() as u16;
         self.rows.push(PackedRow::new(start as u32));
         y
     }
 
-    /// Push a blank row initialized with `blank` (avoiding double-writes on recycled pages)
-    /// and marked dirty (and styled when `blank != PackedCell::EMPTY`).
+    /// Push a blank row initialized with `blank` (clearing only previously written columns
+    /// when `blank == PackedCell::EMPTY`) and marked dirty.
     #[inline]
     pub(super) fn push_blank_row_with(&mut self, blank: PackedCell) -> u16 {
-        let slot = self.next_cell_row;
+        let slot = usize::from(self.next_cell_row);
         self.next_cell_row += 1;
-        let start = usize::from(slot) * usize::from(self.cols);
+        let start = slot * usize::from(self.cols);
         let styled = blank != PackedCell::EMPTY;
         if styled {
             let end = start + usize::from(self.cols);
             self.cells[start..end].fill(blank);
-        } else if self.needs_zero {
-            let end = start + usize::from(self.cols);
-            self.cells[start..end].fill(PackedCell::EMPTY);
+            self.slot_dirty_cols[slot] = self.cols;
+        } else {
+            let dirty = usize::from(self.slot_dirty_cols[slot]);
+            if dirty > 0 {
+                self.cells[start..start + dirty].fill(PackedCell::EMPTY);
+                self.slot_dirty_cols[slot] = 0;
+            }
         }
         let mut row = PackedRow::new(start as u32);
         if styled {
@@ -745,6 +754,7 @@ impl Page {
             }
         }
         self.rows.drain(0..n);
+        self.dropped_front += n as u16;
     }
 
     #[inline]
@@ -785,10 +795,31 @@ impl Page {
     }
 
     #[inline]
+    fn row_slot(&self, y: u16) -> usize {
+        usize::from(self.dropped_front) + usize::from(y)
+    }
+
+    #[inline]
     pub fn row_cells_mut(&mut self, y: u16) -> &mut [PackedCell] {
+        let slot = self.row_slot(y);
+        self.slot_dirty_cols[slot] = self.cols;
         let row = self.rows[usize::from(y)];
         let start = row.cell_start();
         &mut self.cells[start..start + usize::from(self.cols)]
+    }
+
+    /// Mutable access to row `y`'s cells together with its `slot_dirty_cols` upper bound,
+    /// allowing bulk writers to skip wide-char overwrite checks beyond `prev_dirty` and record
+    /// the exact dirty column extent.
+    #[inline]
+    pub(super) fn row_cells_mut_with_dirty(&mut self, y: u16) -> (&mut [PackedCell], &mut u16) {
+        let slot = self.row_slot(y);
+        let row = self.rows[usize::from(y)];
+        let start = row.cell_start();
+        (
+            &mut self.cells[start..start + usize::from(self.cols)],
+            &mut self.slot_dirty_cols[slot],
+        )
     }
 
     #[inline]
@@ -796,6 +827,8 @@ impl Page {
         &mut self,
         y: u16,
     ) -> (&mut [PackedCell], &mut StyleSet) {
+        let slot = self.row_slot(y);
+        self.slot_dirty_cols[slot] = self.cols;
         let row = self.rows[usize::from(y)];
         let start = row.cell_start();
         (
@@ -860,6 +893,11 @@ impl Page {
         entry.push(cp);
         self.cells[idx].set_grapheme(true);
         self.rows[usize::from(y)].set_grapheme(true);
+        let slot = self.row_slot(y);
+        let end = (x + 1).min(self.cols);
+        if end > self.slot_dirty_cols[slot] {
+            self.slot_dirty_cols[slot] = end;
+        }
         true
     }
 
@@ -876,6 +914,11 @@ impl Page {
             self.graphemes.insert(idx, capped.to_vec());
             self.cells[idx].set_grapheme(true);
             self.rows[usize::from(y)].set_grapheme(true);
+            let slot = self.row_slot(y);
+            let end = (x + 1).min(self.cols);
+            if end > self.slot_dirty_cols[slot] {
+                self.slot_dirty_cols[slot] = end;
+            }
         }
     }
 
@@ -913,6 +956,11 @@ impl Page {
             self.cell_hyperlinks.insert(idx, link_id);
             self.cells[idx].set_hyperlink(true);
             self.rows[usize::from(y)].set_hyperlink(true);
+            let slot = self.row_slot(y);
+            let end = (x + 1).min(self.cols);
+            if end > self.slot_dirty_cols[slot] {
+                self.slot_dirty_cols[slot] = end;
+            }
         }
     }
 
@@ -1014,6 +1062,11 @@ impl Page {
         }
         let cell = self.cells[src_idx];
         self.cells[dst_idx] = cell;
+        let slot = self.row_slot(y);
+        let dst_end = (dst_x + 1).min(self.cols);
+        if dst_end > self.slot_dirty_cols[slot] {
+            self.slot_dirty_cols[slot] = dst_end;
+        }
         if cell.has_grapheme()
             && let Some(g) = self.graphemes.remove(&src_idx)
         {

@@ -743,7 +743,21 @@ pub(super) struct EffectDispatch<'a> {
 }
 
 impl ActionHandler for EffectDispatch<'_> {
-    #[inline]
+    #[inline(always)]
+    fn handle_ascii(&mut self, bytes: &[u8]) {
+        self.term.print_ascii_run(bytes);
+    }
+
+    #[inline(always)]
+    fn handle_execute(&mut self, byte: u8) {
+        match byte {
+            0x0D => self.term.carriage_return(),
+            0x0A..=0x0C => self.term.linefeed(),
+            _ => crate::action::dispatch_execute(byte, self),
+        }
+    }
+
+    #[inline(always)]
     fn handle_utf8_bytes(&mut self, bytes: &[u8]) -> usize {
         self.term.print_utf8_bytes(bytes)
     }
@@ -794,7 +808,21 @@ impl ActionHandler for EffectDispatch<'_> {
 }
 
 impl ActionHandler for Terminal {
-    #[inline]
+    #[inline(always)]
+    fn handle_ascii(&mut self, bytes: &[u8]) {
+        self.print_ascii_run(bytes);
+    }
+
+    #[inline(always)]
+    fn handle_execute(&mut self, byte: u8) {
+        match byte {
+            0x0D => self.carriage_return(),
+            0x0A..=0x0C => self.linefeed(),
+            _ => crate::action::dispatch_execute(byte, self),
+        }
+    }
+
+    #[inline(always)]
     fn handle_utf8_bytes(&mut self, bytes: &[u8]) -> usize {
         self.print_utf8_bytes(bytes)
     }
