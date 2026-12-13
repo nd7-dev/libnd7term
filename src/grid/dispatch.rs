@@ -12,8 +12,9 @@ use crate::clipboard::{
     Base64Padding, ClipboardContent, ClipboardLocation, ClipboardReadReply, ClipboardReadRequest,
     ClipboardWriteReply, ClipboardWriteRequest, KITTY_MAX_READ_MIMES, KITTY_TARGETS_MIME,
     KittyClipboardOp, KittyClipboardStatus, KittyGrantDir, KittyMetadata, KittyMetadataParse,
-    KittyWriteError, KittyWriteState, OwnedClipboardContent, base64_decode_strict,
-    base64_encode_into, encode_kitty_read_success, encode_kitty_response, is_text_mime,
+    KittyReadSuccess, KittyResponsePacket, KittyWriteError, KittyWriteState, OwnedClipboardContent,
+    base64_decode_strict, base64_encode_into, encode_kitty_read_success, encode_kitty_response,
+    is_text_mime,
 };
 use crate::modes::{ModeReportState, ModeTag};
 use crate::osc::Terminator as OscTerminator;
@@ -411,7 +412,19 @@ impl Terminal {
             return;
         }
         let mut buf = Vec::with_capacity(64 + id.len());
-        encode_kitty_response(&mut buf, op, status, false, id, None, None, b"", terminator);
+        encode_kitty_response(
+            &mut buf,
+            &KittyResponsePacket {
+                op,
+                status,
+                primary: false,
+                id,
+                mime: None,
+                pw: None,
+                payload: b"",
+                terminator,
+            },
+        );
         effects.write_pty(&buf);
     }
 
@@ -708,13 +721,15 @@ impl Terminal {
                 let mut out = Vec::new();
                 encode_kitty_read_success(
                     &mut out,
-                    meta.loc == ClipboardLocation::Primary,
-                    &meta.id,
-                    None,
-                    list,
-                    &available,
-                    &served,
-                    terminator,
+                    &KittyReadSuccess {
+                        primary: meta.loc == ClipboardLocation::Primary,
+                        id: &meta.id,
+                        pw: None,
+                        list,
+                        available: &available,
+                        contents: &served,
+                        terminator,
+                    },
                 );
                 effects.write_pty(&out);
             }

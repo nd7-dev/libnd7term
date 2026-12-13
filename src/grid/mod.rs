@@ -44,7 +44,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::action::{ActionStream, CursorStyle, Mode, ProtectedMode, XtChecksumFlags};
 use crate::charsets::CharsetState;
-use crate::clipboard::{KittyGrantDir, KittyGrants, KittyWriteState, encode_kitty_read_success};
+use crate::clipboard::{
+    KittyGrantDir, KittyGrants, KittyReadSuccess, KittyWriteState, encode_kitty_read_success,
+};
 use crate::color::{Palette, Rgb};
 use crate::modes::{ModeReport, ModeState, ModeTag};
 use crate::osc::{ColorRequest, ColorTarget, Terminator as OscTerminator};
@@ -627,13 +629,15 @@ impl Terminal {
         let mut out = Vec::new();
         encode_kitty_read_success(
             &mut out,
-            primary,
-            b"",
-            Some(otp),
-            true,
-            &avail_owned,
-            &[],
-            OscTerminator::St,
+            &KittyReadSuccess {
+                primary,
+                id: b"",
+                pw: Some(otp),
+                list: true,
+                available: &avail_owned,
+                contents: &[],
+                terminator: OscTerminator::St,
+            },
         );
         out
     }

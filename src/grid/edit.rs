@@ -1092,140 +1092,215 @@ impl Terminal {
         self.pending_wrap = false;
     }
 
+    /// Try to attach `cp` onto the preceding cell under Mode 2027 grapheme clustering.
+    /// Returns `true` if `cp` was consumed as part of the preceding grapheme cluster.
+    fn try_cluster_grapheme(&mut self, cp: u32) -> bool {
+        let right_limit = if self.cursor_x <= self.scrolling_region.right {
+            self.scrolling_region.right + 1
+        } else {
+            self.cols
+        };
+        let left: u16 = if self.modes.get(Mode::Wraparound) {
+            u16::from(!self.pending_wrap)
+        } else if self.cursor_x != right_limit.saturating_sub(1) {
+            1
+        } else {
+            let cur = self.active_cell(self.cursor_x, self.cursor_y);
+            u16::from(cur.is_none_or(|c| c.cp() == 0))
+        };
+        if self.cursor_x < left {
+            return false;
+        }
+        let (pidx, ly) = self.locate_active_row(self.cursor_y);
+        let mut target_x = self.cursor_x - left;
+        let mut effective_left = left;
+        if let Some(c) = self.pages[pidx].cell(target_x, ly)
+            && c.wide() == CellWide::SpacerTail
+            && target_x > 0
+        {
+            target_x -= 1;
+            effective_left += 1;
+        }
+        let Some(prev) = self.pages[pidx].cell(target_x, ly) else {
+            return false;
+        };
+        if !prev.has_text() {
+            return false;
+        }
+
+        let mut prev_cp = prev.cp();
+        let mut state = BreakState::DEFAULT;
+        if prev.has_grapheme()
+            && let Some(cps) = self.pages[pidx].cell_graphemes(target_x, ly)
+        {
+            for &cp2 in cps {
+                let _ = grapheme_break(
+                    unicode_properties(prev_cp).grapheme_break(),
+                    unicode_properties(cp2).grapheme_break(),
+                    &mut state,
+                );
+                prev_cp = cp2;
+            }
+        }
+        let brk = grapheme_break(
+            unicode_properties(prev_cp).grapheme_break(),
+            unicode_properties(cp).grapheme_break(),
+            &mut state,
+        );
+        if brk {
+            return false;
+        }
+
+        match grapheme_width_effect(prev_cp, cp) {
+            GraphemeWidthEffect::Ignore => return true,
+            GraphemeWidthEffect::Wide => {
+                if prev.wide() != CellWide::Wide && target_x + 1 < right_limit {
+                    let mut updated = prev;
+                    updated.set_wide(CellWide::Wide);
+                    self.pages[pidx].clear_cell_extras(target_x + 1, ly);
+                    let cells = self.pages[pidx].row_cells_mut(ly);
+                    cells[usize::from(target_x)] = updated;
+                    cells[usize::from(target_x + 1)] = PackedCell::spacer_tail(prev.style_id());
+                    if effective_left == 1 && self.cursor_x + 1 < right_limit {
+                        self.cursor_x += 1;
+                    } else if effective_left == 1 {
+                        self.pending_wrap = true;
+                    }
+                }
+            }
+            GraphemeWidthEffect::Narrow => {
+                if prev.wide() == CellWide::Wide && target_x + 1 < self.cols {
+                    let mut updated = prev;
+                    updated.set_wide(CellWide::Narrow);
+                    self.pages[pidx].clear_cell_extras(target_x + 1, ly);
+                    let cells = self.pages[pidx].row_cells_mut(ly);
+                    cells[usize::from(target_x)] = updated;
+                    cells[usize::from(target_x + 1)] = PackedCell::EMPTY;
+                    if effective_left == 2 && self.cursor_x > 0 {
+                        self.cursor_x -= 1;
+                        self.pending_wrap = false;
+                    }
+                }
+            }
+            GraphemeWidthEffect::NoChange => {}
+        }
+        if self.pages[pidx].append_grapheme(target_x, ly, cp) {
+            self.row_mut_at(pidx, ly).set_dirty(true);
+            self.mark_active_dirty(self.cursor_y);
+        }
+        true
+    }
+
+    /// Attach a zero-width combining codepoint onto the preceding cell (Ghostty `Terminal.print`).
+    fn attach_zero_width(&mut self, cp: u32) {
+        let left: u16 = if self.modes.get(Mode::Wraparound) && self.pending_wrap {
+            0
+        } else {
+            1
+        };
+        if self.cursor_x < left {
+            return;
+        }
+        let (pidx, ly) = self.locate_active_row(self.cursor_y);
+        let mut target_x = self.cursor_x - left;
+        if let Some(cell) = self.pages[pidx].cell(target_x, ly)
+            && cell.wide() == CellWide::SpacerTail
+        {
+            if target_x == 0 {
+                return;
+            }
+            target_x -= 1;
+        }
+        let Some(prev) = self.pages[pidx].cell(target_x, ly) else {
+            return;
+        };
+        if !prev.has_text() {
+            return;
+        }
+        if cp == 0xFE0F || cp == 0xFE0E {
+            let prev_gb = unicode_properties(prev.cp()).grapheme_break();
+            if prev_gb != GraphemeBreak::ExtendedPictographic {
+                return;
+            }
+        }
+        if self.pages[pidx].append_grapheme(target_x, ly, cp) {
+            self.row_mut_at(pidx, ly).set_dirty(true);
+            self.mark_active_dirty(self.cursor_y);
+        }
+    }
+
+    /// Write a narrow blank cell when a wide character lands in a 1-column region.
+    fn write_degenerate_wide_blank(&mut self, right_limit: u16, blank: PackedCell) {
+        let (pidx, ly) = self.locate_active_row(self.cursor_y);
+        let style_id = self.pages[pidx].intern_style(self.cursor_style);
+        let x = usize::from(self.cursor_x);
+        self.pages[pidx].clear_cell_extras(self.cursor_x, ly);
+        let cells = self.pages[pidx].row_cells_mut(ly);
+        let clear_prev = Self::fixup_wide_overwrite(cells, x, CellWide::Narrow, blank);
+        cells[x] = PackedCell::codepoint(0, style_id, CellWide::Narrow)
+            .with_protected(self.cursor_protected)
+            .with_semantic_content(self.cursor_semantic_content);
+        let row = self.row_mut_at(pidx, ly);
+        if style_id != 0 || blank != PackedCell::EMPTY {
+            row.set_styled(true);
+        }
+        row.set_dirty(true);
+        if clear_prev {
+            self.clear_prev_row_spacer_head(self.cursor_y);
+        }
+        self.mark_active_dirty(self.cursor_y);
+        if self.cursor_x + 1 >= right_limit {
+            self.pending_wrap = true;
+        } else {
+            self.cursor_x += 1;
+        }
+    }
+
+    /// Place a trailing `SpacerHead` (or blank inside a margin) before wrapping a wide glyph.
+    fn place_wide_wrap_spacer(&mut self, right_limit: u16, blank: PackedCell) {
+        let (pidx, ly) = self.locate_active_row(self.cursor_y);
+        let style_id = self.pages[pidx].intern_style(self.cursor_style);
+        let x = usize::from(self.cursor_x);
+        self.pages[pidx].clear_cell_extras(self.cursor_x, ly);
+        let wide_tag = if right_limit == self.cols {
+            CellWide::SpacerHead
+        } else {
+            CellWide::Narrow
+        };
+        let cells = self.pages[pidx].row_cells_mut(ly);
+        let clear_prev = Self::fixup_wide_overwrite(cells, x, wide_tag, blank);
+        cells[x] = if wide_tag == CellWide::SpacerHead {
+            PackedCell::spacer_head(style_id).with_protected(self.cursor_protected)
+        } else {
+            PackedCell::codepoint(0, style_id, CellWide::Narrow)
+                .with_protected(self.cursor_protected)
+        };
+        let row = self.row_mut_at(pidx, ly);
+        if style_id != 0 || blank != PackedCell::EMPTY {
+            row.set_styled(true);
+        }
+        row.set_dirty(true);
+        if clear_prev {
+            self.clear_prev_row_spacer_head(self.cursor_y);
+        }
+        self.perform_wrap();
+    }
+
     pub(super) fn print_char(&mut self, ch: char) {
         let charset = self.charset.take_active();
         let cp = ch as u32;
 
-        // Mode 2027 grapheme clustering (Ghostty Terminal.print).
-        if cp > 0xFF && self.modes.get(Mode::GraphemeCluster) && self.cursor_x > 0 {
-            let right_limit = if self.cursor_x <= self.scrolling_region.right {
-                self.scrolling_region.right + 1
-            } else {
-                self.cols
-            };
-            let left: u16 = if self.modes.get(Mode::Wraparound) {
-                u16::from(!self.pending_wrap)
-            } else if self.cursor_x != right_limit.saturating_sub(1) {
-                1
-            } else {
-                let cur = self.active_cell(self.cursor_x, self.cursor_y);
-                u16::from(cur.is_none_or(|c| c.cp() == 0))
-            };
-            if self.cursor_x >= left {
-                let (pidx, ly) = self.locate_active_row(self.cursor_y);
-                let mut target_x = self.cursor_x - left;
-                let mut effective_left = left;
-                if let Some(c) = self.pages[pidx].cell(target_x, ly)
-                    && c.wide() == CellWide::SpacerTail
-                    && target_x > 0
-                {
-                    target_x -= 1;
-                    effective_left += 1;
-                }
-                if let Some(prev) = self.pages[pidx].cell(target_x, ly)
-                    && prev.has_text()
-                {
-                    let mut prev_cp = prev.cp();
-                    let mut state = BreakState::DEFAULT;
-                    if prev.has_grapheme()
-                        && let Some(cps) = self.pages[pidx].cell_graphemes(target_x, ly)
-                    {
-                        for &cp2 in cps {
-                            let _ = grapheme_break(
-                                unicode_properties(prev_cp).grapheme_break(),
-                                unicode_properties(cp2).grapheme_break(),
-                                &mut state,
-                            );
-                            prev_cp = cp2;
-                        }
-                    }
-                    let brk = grapheme_break(
-                        unicode_properties(prev_cp).grapheme_break(),
-                        unicode_properties(cp).grapheme_break(),
-                        &mut state,
-                    );
-                    if !brk {
-                        match grapheme_width_effect(prev_cp, cp) {
-                            GraphemeWidthEffect::Ignore => return,
-                            GraphemeWidthEffect::Wide => {
-                                if prev.wide() != CellWide::Wide && target_x + 1 < right_limit {
-                                    let mut updated = prev;
-                                    updated.set_wide(CellWide::Wide);
-                                    self.pages[pidx].clear_cell_extras(target_x + 1, ly);
-                                    let cells = self.pages[pidx].row_cells_mut(ly);
-                                    cells[usize::from(target_x)] = updated;
-                                    cells[usize::from(target_x + 1)] =
-                                        PackedCell::spacer_tail(prev.style_id());
-                                    if effective_left == 1 && self.cursor_x + 1 < right_limit {
-                                        self.cursor_x += 1;
-                                    } else if effective_left == 1 {
-                                        self.pending_wrap = true;
-                                    }
-                                }
-                            }
-                            GraphemeWidthEffect::Narrow => {
-                                if prev.wide() == CellWide::Wide && target_x + 1 < self.cols {
-                                    let mut updated = prev;
-                                    updated.set_wide(CellWide::Narrow);
-                                    self.pages[pidx].clear_cell_extras(target_x + 1, ly);
-                                    let cells = self.pages[pidx].row_cells_mut(ly);
-                                    cells[usize::from(target_x)] = updated;
-                                    cells[usize::from(target_x + 1)] = PackedCell::EMPTY;
-                                    if effective_left == 2 && self.cursor_x > 0 {
-                                        self.cursor_x -= 1;
-                                        self.pending_wrap = false;
-                                    }
-                                }
-                            }
-                            GraphemeWidthEffect::NoChange => {}
-                        }
-                        if self.pages[pidx].append_grapheme(target_x, ly, cp) {
-                            self.row_mut_at(pidx, ly).set_dirty(true);
-                            self.mark_active_dirty(self.cursor_y);
-                        }
-                        return;
-                    }
-                }
-            }
+        if cp > 0xFF
+            && self.modes.get(Mode::GraphemeCluster)
+            && self.cursor_x > 0
+            && self.try_cluster_grapheme(cp)
+        {
+            return;
         }
 
         let width = codepoint_width(cp);
         if width == 0 {
-            // Attach zero-width combining marks to the preceding cell (Ghostty Terminal.print).
-            let left: u16 = if self.modes.get(Mode::Wraparound) && self.pending_wrap {
-                0
-            } else {
-                1
-            };
-            if self.cursor_x < left {
-                return;
-            }
-            let (pidx, ly) = self.locate_active_row(self.cursor_y);
-            let mut target_x = self.cursor_x - left;
-            if let Some(cell) = self.pages[pidx].cell(target_x, ly)
-                && cell.wide() == CellWide::SpacerTail
-            {
-                if target_x == 0 {
-                    return;
-                }
-                target_x -= 1;
-            }
-            let Some(prev) = self.pages[pidx].cell(target_x, ly) else {
-                return;
-            };
-            if !prev.has_text() {
-                return;
-            }
-            if cp == 0xFE0F || cp == 0xFE0E {
-                let prev_gb = unicode_properties(prev.cp()).grapheme_break();
-                if prev_gb != GraphemeBreak::ExtendedPictographic {
-                    return;
-                }
-            }
-            if self.pages[pidx].append_grapheme(target_x, ly, cp) {
-                self.row_mut_at(pidx, ly).set_dirty(true);
-                self.mark_active_dirty(self.cursor_y);
-            }
+            self.attach_zero_width(cp);
             return;
         }
 
@@ -1255,30 +1330,7 @@ impl Terminal {
         if width == 2 {
             let region_width = right_limit.saturating_sub(self.scrolling_region.left);
             if region_width <= 1 {
-                // Degenerate 1-column region: write narrow cell (Ghostty Terminal.print).
-                let (pidx, ly) = self.locate_active_row(self.cursor_y);
-                let style_id = self.pages[pidx].intern_style(self.cursor_style);
-                let x = usize::from(self.cursor_x);
-                self.pages[pidx].clear_cell_extras(self.cursor_x, ly);
-                let cells = self.pages[pidx].row_cells_mut(ly);
-                let clear_prev = Self::fixup_wide_overwrite(cells, x, CellWide::Narrow, blank);
-                cells[x] = PackedCell::codepoint(0, style_id, CellWide::Narrow)
-                    .with_protected(self.cursor_protected)
-                    .with_semantic_content(self.cursor_semantic_content);
-                let row = self.row_mut_at(pidx, ly);
-                if style_id != 0 || blank != PackedCell::EMPTY {
-                    row.set_styled(true);
-                }
-                row.set_dirty(true);
-                if clear_prev {
-                    self.clear_prev_row_spacer_head(self.cursor_y);
-                }
-                self.mark_active_dirty(self.cursor_y);
-                if self.cursor_x + 1 >= right_limit {
-                    self.pending_wrap = true;
-                } else {
-                    self.cursor_x += 1;
-                }
+                self.write_degenerate_wide_blank(right_limit, blank);
                 return;
             }
 
@@ -1286,32 +1338,7 @@ impl Terminal {
                 if !self.modes.get(Mode::Wraparound) {
                     return;
                 }
-                let (pidx, ly) = self.locate_active_row(self.cursor_y);
-                let style_id = self.pages[pidx].intern_style(self.cursor_style);
-                let x = usize::from(self.cursor_x);
-                self.pages[pidx].clear_cell_extras(self.cursor_x, ly);
-                let wide_tag = if right_limit == self.cols {
-                    CellWide::SpacerHead
-                } else {
-                    CellWide::Narrow
-                };
-                let cells = self.pages[pidx].row_cells_mut(ly);
-                let clear_prev = Self::fixup_wide_overwrite(cells, x, wide_tag, blank);
-                cells[x] = if wide_tag == CellWide::SpacerHead {
-                    PackedCell::spacer_head(style_id).with_protected(self.cursor_protected)
-                } else {
-                    PackedCell::codepoint(0, style_id, CellWide::Narrow)
-                        .with_protected(self.cursor_protected)
-                };
-                let row = self.row_mut_at(pidx, ly);
-                if style_id != 0 || blank != PackedCell::EMPTY {
-                    row.set_styled(true);
-                }
-                row.set_dirty(true);
-                if clear_prev {
-                    self.clear_prev_row_spacer_head(self.cursor_y);
-                }
-                self.perform_wrap();
+                self.place_wide_wrap_spacer(right_limit, blank);
                 right_limit = self.scrolling_region.right + 1;
             }
         }
@@ -1324,13 +1351,12 @@ impl Terminal {
         };
         let mapped_cp = map_codepoint(cp, charset);
         let x = usize::from(self.cursor_x);
-        if width == 2 {
+        let clear_prev = if width == 2 {
             self.pages[pidx].clear_cell_extras(self.cursor_x, ly);
             self.pages[pidx].clear_cell_extras(self.cursor_x + 1, ly);
             let cells = self.pages[pidx].row_cells_mut(ly);
-            let clear_prev_0 = Self::fixup_wide_overwrite(cells, x, CellWide::Wide, blank);
-            let clear_prev_1 =
-                Self::fixup_wide_overwrite(cells, x + 1, CellWide::SpacerTail, blank);
+            let clear_0 = Self::fixup_wide_overwrite(cells, x, CellWide::Wide, blank);
+            let clear_1 = Self::fixup_wide_overwrite(cells, x + 1, CellWide::SpacerTail, blank);
             cells[x] = PackedCell::codepoint(mapped_cp, style_id, CellWide::Wide)
                 .with_protected(self.cursor_protected)
                 .with_semantic_content(self.cursor_semantic_content);
@@ -1341,45 +1367,38 @@ impl Terminal {
                 self.pages[pidx].set_cell_hyperlink(self.cursor_x, ly, link_id);
                 self.pages[pidx].set_cell_hyperlink(self.cursor_x + 1, ly, link_id);
             }
-            let row = self.row_mut_at(pidx, ly);
-            if style_id != 0 || blank != PackedCell::EMPTY {
-                row.set_styled(true);
-            }
-            row.set_dirty(true);
-            if clear_prev_0 || clear_prev_1 {
-                self.clear_prev_row_spacer_head(self.cursor_y);
-            }
-            self.mark_active_dirty(self.cursor_y);
-            if self.cursor_x + 2 >= right_limit {
-                self.cursor_x = right_limit - 1;
-                self.pending_wrap = true;
-            } else {
-                self.cursor_x += 2;
-            }
+            clear_0 || clear_1
         } else {
             self.pages[pidx].clear_cell_extras(self.cursor_x, ly);
             let cells = self.pages[pidx].row_cells_mut(ly);
-            let clear_prev = Self::fixup_wide_overwrite(cells, x, CellWide::Narrow, blank);
+            let clear = Self::fixup_wide_overwrite(cells, x, CellWide::Narrow, blank);
             cells[x] = PackedCell::codepoint(mapped_cp, style_id, CellWide::Narrow)
                 .with_protected(self.cursor_protected)
                 .with_semantic_content(self.cursor_semantic_content);
             if link_id != 0 {
                 self.pages[pidx].set_cell_hyperlink(self.cursor_x, ly, link_id);
             }
-            let row = self.row_mut_at(pidx, ly);
-            if style_id != 0 || blank != PackedCell::EMPTY {
-                row.set_styled(true);
+            clear
+        };
+
+        let row = self.row_mut_at(pidx, ly);
+        if style_id != 0 || blank != PackedCell::EMPTY {
+            row.set_styled(true);
+        }
+        row.set_dirty(true);
+        if clear_prev {
+            self.clear_prev_row_spacer_head(self.cursor_y);
+        }
+        self.mark_active_dirty(self.cursor_y);
+
+        let adv = u16::from(width);
+        if self.cursor_x + adv >= right_limit {
+            if width == 2 {
+                self.cursor_x = right_limit - 1;
             }
-            row.set_dirty(true);
-            if clear_prev {
-                self.clear_prev_row_spacer_head(self.cursor_y);
-            }
-            self.mark_active_dirty(self.cursor_y);
-            if self.cursor_x + 1 >= right_limit {
-                self.pending_wrap = true;
-            } else {
-                self.cursor_x += 1;
-            }
+            self.pending_wrap = true;
+        } else {
+            self.cursor_x += adv;
         }
     }
 

@@ -790,85 +790,93 @@ impl KittyGrants {
     }
 }
 
+/// Parameters for encoding a single Kitty OSC 5522 response packet.
+#[derive(Debug, Clone, Copy)]
+pub struct KittyResponsePacket<'a> {
+    pub op: KittyClipboardOp,
+    pub status: KittyClipboardStatus,
+    pub primary: bool,
+    pub id: &'a [u8],
+    pub mime: Option<&'a [u8]>,
+    pub pw: Option<&'a [u8]>,
+    pub payload: &'a [u8],
+    pub terminator: Terminator,
+}
+
+/// Parameters for encoding a full Kitty OSC 5522 read success response sequence.
+#[derive(Debug, Clone, Copy)]
+pub struct KittyReadSuccess<'a> {
+    pub primary: bool,
+    pub id: &'a [u8],
+    pub pw: Option<&'a [u8]>,
+    pub list: bool,
+    pub available: &'a [Vec<u8>],
+    pub contents: &'a [&'a OwnedClipboardContent],
+    pub terminator: Terminator,
+}
+
 /// Encode a single OSC 5522 response packet into `out`.
-#[allow(clippy::too_many_arguments)]
-pub fn encode_kitty_response(
-    out: &mut Vec<u8>,
-    op: KittyClipboardOp,
-    status: KittyClipboardStatus,
-    primary: bool,
-    id: &[u8],
-    mime: Option<&[u8]>,
-    pw: Option<&[u8]>,
-    payload: &[u8],
-    terminator: Terminator,
-) {
+pub fn encode_kitty_response(out: &mut Vec<u8>, pkt: &KittyResponsePacket<'_>) {
     out.extend_from_slice(b"\x1b]5522;type=");
-    out.extend_from_slice(op.as_bytes());
+    out.extend_from_slice(pkt.op.as_bytes());
     out.extend_from_slice(b":status=");
-    out.extend_from_slice(status.as_bytes());
-    if primary {
+    out.extend_from_slice(pkt.status.as_bytes());
+    if pkt.primary {
         out.extend_from_slice(b":loc=primary");
     }
-    if !id.is_empty() {
+    if !pkt.id.is_empty() {
         out.extend_from_slice(b":id=");
-        out.extend_from_slice(id);
+        out.extend_from_slice(pkt.id);
     }
-    if let Some(m) = mime {
+    if let Some(m) = pkt.mime {
         out.extend_from_slice(b":mime=");
         base64_encode_into(m, out);
     }
-    if let Some(p) = pw {
+    if let Some(p) = pkt.pw {
         out.extend_from_slice(b":pw=");
         base64_encode_into(p, out);
     }
-    if !payload.is_empty() {
+    if !pkt.payload.is_empty() {
         out.push(b';');
-        base64_encode_into(payload, out);
+        base64_encode_into(pkt.payload, out);
     }
-    out.extend_from_slice(terminator.as_bytes());
+    out.extend_from_slice(pkt.terminator.as_bytes());
 }
 
 /// Encode a full Kitty OSC 5522 read success response (OK, optional `.` listing, DATA chunks, DONE).
-#[allow(clippy::too_many_arguments)]
-pub fn encode_kitty_read_success(
-    out: &mut Vec<u8>,
-    primary: bool,
-    id: &[u8],
-    pw: Option<&[u8]>,
-    list: bool,
-    available: &[Vec<u8>],
-    contents: &[&OwnedClipboardContent],
-    terminator: Terminator,
-) {
+pub fn encode_kitty_read_success(out: &mut Vec<u8>, resp: &KittyReadSuccess<'_>) {
     encode_kitty_response(
         out,
-        KittyClipboardOp::Read,
-        KittyClipboardStatus::Ok,
-        primary,
-        id,
-        None,
-        pw,
-        b"",
-        terminator,
+        &KittyResponsePacket {
+            op: KittyClipboardOp::Read,
+            status: KittyClipboardStatus::Ok,
+            primary: resp.primary,
+            id: resp.id,
+            mime: None,
+            pw: resp.pw,
+            payload: b"",
+            terminator: resp.terminator,
+        },
     );
 
-    if list {
-        if available.is_empty() {
+    if resp.list {
+        if resp.available.is_empty() {
             encode_kitty_response(
                 out,
-                KittyClipboardOp::Read,
-                KittyClipboardStatus::Data,
-                false,
-                id,
-                Some(KITTY_TARGETS_MIME),
-                pw,
-                b"",
-                terminator,
+                &KittyResponsePacket {
+                    op: KittyClipboardOp::Read,
+                    status: KittyClipboardStatus::Data,
+                    primary: false,
+                    id: resp.id,
+                    mime: Some(KITTY_TARGETS_MIME),
+                    pw: resp.pw,
+                    payload: b"",
+                    terminator: resp.terminator,
+                },
             );
         } else {
             let mut raw = Vec::new();
-            for (i, mime) in available.iter().enumerate() {
+            for (i, mime) in resp.available.iter().enumerate() {
                 let sep = usize::from(i > 0);
                 if raw.len() + sep + mime.len() + 1 > KITTY_READ_CHUNK_SIZE {
                     break;
@@ -881,43 +889,49 @@ pub fn encode_kitty_read_success(
             raw.push(b'\n');
             encode_kitty_response(
                 out,
-                KittyClipboardOp::Read,
-                KittyClipboardStatus::Data,
-                false,
-                id,
-                Some(KITTY_TARGETS_MIME),
-                pw,
-                &raw,
-                terminator,
+                &KittyResponsePacket {
+                    op: KittyClipboardOp::Read,
+                    status: KittyClipboardStatus::Data,
+                    primary: false,
+                    id: resp.id,
+                    mime: Some(KITTY_TARGETS_MIME),
+                    pw: resp.pw,
+                    payload: &raw,
+                    terminator: resp.terminator,
+                },
             );
         }
     }
 
-    for content in contents {
+    for content in resp.contents {
         for chunk in content.data.chunks(KITTY_READ_CHUNK_SIZE) {
             encode_kitty_response(
                 out,
-                KittyClipboardOp::Read,
-                KittyClipboardStatus::Data,
-                false,
-                id,
-                Some(&content.mime),
-                pw,
-                chunk,
-                terminator,
+                &KittyResponsePacket {
+                    op: KittyClipboardOp::Read,
+                    status: KittyClipboardStatus::Data,
+                    primary: false,
+                    id: resp.id,
+                    mime: Some(&content.mime),
+                    pw: resp.pw,
+                    payload: chunk,
+                    terminator: resp.terminator,
+                },
             );
         }
     }
 
     encode_kitty_response(
         out,
-        KittyClipboardOp::Read,
-        KittyClipboardStatus::Done,
-        false,
-        id,
-        None,
-        pw,
-        b"",
-        terminator,
+        &KittyResponsePacket {
+            op: KittyClipboardOp::Read,
+            status: KittyClipboardStatus::Done,
+            primary: false,
+            id: resp.id,
+            mime: None,
+            pw: resp.pw,
+            payload: b"",
+            terminator: resp.terminator,
+        },
     );
 }
