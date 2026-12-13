@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "nd7term"
 version = "0.0.1"
+
+[[package]]
+name = "nd7term-vt-abi"
+version = "0.0.1"
+dependencies = [
+ "nd7term",
+]

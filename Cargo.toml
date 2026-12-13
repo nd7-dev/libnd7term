@@ -1,3 +1,8 @@
+[workspace]
+members = [".", "crates/nd7term-vt-abi"]
+default-members = [".", "crates/nd7term-vt-abi"]
+resolver = "3"
+
 [package]
 name = "nd7term"
 version = "0.0.1"
@@ -5,6 +10,7 @@ edition = "2024"
 license = "MIT"
 description = "libnd7term: the headless VT terminal core shared by nd7's server and clients"
 repository = "https://github.com/nd7-dev/libnd7term"
+exclude = ["oracle", "third_party", "tests/difftest"]
 
 [lib]
 name = "nd7term"
