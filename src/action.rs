@@ -676,6 +676,14 @@ pub trait ActionHandler {
         self.handle(Action::PrintAscii(bytes));
     }
 
+    /// Consume a leading printable ASCII run of length `first_run` followed by `\r\n`
+    /// (optionally batching subsequent `\r\n`-delimited ASCII lines), returning total bytes
+    /// consumed (`0` falls back to `handle_ascii`).
+    #[inline]
+    fn handle_ascii_lines(&mut self, _bytes: &[u8], _first_run: usize) -> usize {
+        0
+    }
+
     /// Handle a C0/C1 execute control byte (`0x00..=0x1F` or 8-bit C1).
     #[inline]
     fn handle_execute(&mut self, byte: u8)
@@ -810,6 +818,11 @@ impl<H: ActionHandler> Handler for ActionAdapter<'_, H> {
     #[inline(always)]
     fn print_ascii(&mut self, bytes: &[u8]) {
         self.handler.handle_ascii(bytes);
+    }
+
+    #[inline(always)]
+    fn print_ascii_lines(&mut self, bytes: &[u8], first_run: usize) -> usize {
+        self.handler.handle_ascii_lines(bytes, first_run)
     }
 
     #[inline]

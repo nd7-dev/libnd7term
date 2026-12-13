@@ -108,6 +108,14 @@ pub trait Handler {
         }
     }
 
+    /// Consume a leading printable ASCII run of length `first_run` followed by `\r\n`
+    /// (optionally batching subsequent `\r\n`-delimited ASCII lines), returning total bytes
+    /// consumed (`0` falls back to printing `bytes[..first_run]` via `print_ascii`).
+    #[inline]
+    fn print_ascii_lines(&mut self, _bytes: &[u8], _first_run: usize) -> usize {
+        0
+    }
+
     /// Print a validated UTF-8 run containing no C0 controls (`< 0x20`) or DEL (`0x7F`).
     /// May contain UTF-8-encoded C1 controls (`U+0080..=U+009F`), which must be ignored.
     /// Implementations may override this for bulk multi-byte row writes.
@@ -281,7 +289,7 @@ impl<H: Handler> ParserSink for ParserAdapter<'_, H> {
 
 /// Count leading bytes in `0x20..=0x7E` using a safe-Rust 8-byte SWAR scan.
 #[inline]
-fn count_printable_ascii(bytes: &[u8]) -> usize {
+pub(crate) fn count_printable_ascii(bytes: &[u8]) -> usize {
     const HIGH: u64 = 0x8080_8080_8080_8080;
     const LO: u64 = 0x2020_2020_2020_2020;
     const ONE: u64 = 0x0101_0101_0101_0101;
@@ -290,8 +298,16 @@ fn count_printable_ascii(bytes: &[u8]) -> usize {
     let (chunks, _) = bytes.as_chunks::<8>();
     for &chunk in chunks {
         let w = u64::from_ne_bytes(chunk);
-        if ((w | w.wrapping_sub(LO) | w.wrapping_add(ONE)) & HIGH) != 0 {
-            break;
+        let fail = (w | w.wrapping_sub(LO) | w.wrapping_add(ONE)) & HIGH;
+        if fail != 0 {
+            #[cfg(target_endian = "little")]
+            {
+                return i + ((fail.trailing_zeros() as usize) >> 3);
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                break;
+            }
         }
         i += 8;
     }
@@ -733,8 +749,19 @@ impl Stream {
             let b0 = input[i];
             if (0x20..=0x7E).contains(&b0) {
                 let ascii_run = count_printable_ascii(&input[i..]);
-                handler.print_ascii(&input[i..i + ascii_run]);
-                i += ascii_run;
+                let after = i + ascii_run;
+                if after + 1 < len && input[after] == b'\r' && input[after + 1] == b'\n' {
+                    let consumed = handler.print_ascii_lines(&input[i..], ascii_run);
+                    if consumed > 0 {
+                        i += consumed;
+                    } else {
+                        handler.print_ascii(&input[i..after]);
+                        i = after;
+                    }
+                } else {
+                    handler.print_ascii(&input[i..after]);
+                    i = after;
+                }
                 if i >= len {
                     break;
                 }

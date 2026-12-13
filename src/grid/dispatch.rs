@@ -749,6 +749,11 @@ impl ActionHandler for EffectDispatch<'_> {
     }
 
     #[inline(always)]
+    fn handle_ascii_lines(&mut self, bytes: &[u8], first_run: usize) -> usize {
+        self.term.print_ascii_lines(bytes, first_run)
+    }
+
+    #[inline(always)]
     fn handle_execute(&mut self, byte: u8) {
         match byte {
             0x0D => self.term.carriage_return(),
@@ -811,6 +816,11 @@ impl ActionHandler for Terminal {
     #[inline(always)]
     fn handle_ascii(&mut self, bytes: &[u8]) {
         self.print_ascii_run(bytes);
+    }
+
+    #[inline(always)]
+    fn handle_ascii_lines(&mut self, bytes: &[u8], first_run: usize) -> usize {
+        self.print_ascii_lines(bytes, first_run)
     }
 
     #[inline(always)]

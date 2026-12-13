@@ -2301,6 +2301,123 @@ impl Terminal {
         let _ = self.print_utf8_bytes(s.as_bytes());
     }
 
+    /// Fast multi-line ASCII path: prints `bytes[..first_run]` and batches consecutive
+    /// printable ASCII lines separated by `\r\n` directly into the tail page, zeroing only
+    /// `run..prev_dirty`.
+    pub(super) fn print_ascii_lines(&mut self, bytes: &[u8], first_run: usize) -> usize {
+        let run = first_run;
+        if self.cursor_y + 1 != self.rows
+            || self.scrolling_region.top != 0
+            || self.scrolling_region.bottom + 1 != self.rows
+            || self.scrolling_region.left != 0
+            || self.scrolling_region.right + 1 != self.cols
+            || self.active_screen != ScreenId::Primary
+            || self.cached_allowed_sb == 0
+            || !self.cursor_style.is_default()
+            || self.cursor_protected
+            || self.cursor_semantic_content != CELL_SEMANTIC_OUTPUT
+            || self.active_hyperlink.is_some()
+            || self.modes.get(Mode::Insert)
+            || !self.modes.get(Mode::Wraparound)
+            || self.modes.get(Mode::Linefeed)
+            || self.modes.get(Mode::Origin)
+            || !self.charset.is_ascii_identity()
+        {
+            self.print_ascii_run(&bytes[..run]);
+            return run;
+        }
+
+        self.print_ascii_run(&bytes[..run]);
+        let mut pos = run;
+        let cols = usize::from(self.cols);
+
+        while pos + 1 < bytes.len() && bytes[pos] == b'\r' && bytes[pos + 1] == b'\n' {
+            if self.pages.back().is_none_or(|p| !p.has_capacity()) {
+                self.push_new_page_for_scroll();
+            }
+            let page_budget = self.pages.back().map_or(0, |p| p.remaining_capacity());
+            let sb_budget =
+                if self.scrollback_max_bytes.is_some() || self.scrollback_max_lines.is_some() {
+                    let cap_total = self
+                        .cached_allowed_sb
+                        .saturating_add(usize::from(self.rows));
+                    cap_total.saturating_sub(self.total_rows)
+                } else if self.pages.len() > self.max_scrollback_pages + 1 {
+                    0
+                } else {
+                    page_budget
+                };
+            let batch_limit = page_budget.min(sb_budget);
+            if batch_limit == 0 {
+                pos += 2;
+                self.cursor_x = 0;
+                self.pending_wrap = false;
+                self.scroll_up_one();
+                let next_run = crate::stream::count_printable_ascii(&bytes[pos..]);
+                if next_run > 0 {
+                    self.print_ascii_run(&bytes[pos..pos + next_run]);
+                    pos += next_run;
+                }
+                continue;
+            }
+
+            let tail = self.pages.back_mut().expect("tail page exists");
+            let mut rows_pushed = 0usize;
+            let mut last_char: Option<u8> = None;
+            let mut new_cx = 0u16;
+            let mut new_pw = false;
+
+            while rows_pushed < batch_limit
+                && pos + 1 < bytes.len()
+                && bytes[pos] == b'\r'
+                && bytes[pos + 1] == b'\n'
+            {
+                let line_start = pos + 2;
+                let next_run = crate::stream::count_printable_ascii(&bytes[line_start..]);
+                if next_run > cols {
+                    break;
+                }
+                tail.push_ascii_row_fast(&bytes[line_start..line_start + next_run]);
+                rows_pushed += 1;
+                pos = line_start + next_run;
+                if next_run > 0 {
+                    last_char = Some(bytes[pos - 1]);
+                }
+                if next_run == cols {
+                    new_cx = (cols - 1) as u16;
+                    new_pw = true;
+                } else {
+                    new_cx = next_run as u16;
+                    new_pw = false;
+                }
+            }
+
+            if rows_pushed > 0 {
+                self.total_rows += rows_pushed;
+                self.compression_activity =
+                    self.compression_activity.wrapping_add(rows_pushed as u64);
+                self.cursor_x = new_cx;
+                self.pending_wrap = new_pw;
+                if let Some(ch) = last_char {
+                    self.previous_char = Some(ch as char);
+                }
+                self.mark_all_active_dirty();
+            } else {
+                pos += 2;
+                self.cursor_x = 0;
+                self.pending_wrap = false;
+                self.scroll_up_one();
+                let next_run = crate::stream::count_printable_ascii(&bytes[pos..]);
+                if next_run > 0 {
+                    self.print_ascii_run(&bytes[pos..pos + next_run]);
+                    pos += next_run;
+                }
+            }
+        }
+
+        pos
+    }
+
     pub(super) fn print_ascii_run(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;

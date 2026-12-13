@@ -662,6 +662,11 @@ impl Page {
         self.next_cell_row < self.rows_cap
     }
 
+    #[inline]
+    pub(super) fn remaining_capacity(&self) -> usize {
+        usize::from(self.rows_cap.saturating_sub(self.next_cell_row))
+    }
+
     /// Allocated virtual byte footprint of this page's cell, row, and style buffers.
     #[inline]
     pub fn virtual_bytes(&self) -> u64 {
@@ -735,6 +740,28 @@ impl Page {
         let y = self.rows.len() as u16;
         self.rows.push(row);
         y
+    }
+
+    /// Push a new row populated directly from printable ASCII `src` (`src.len() <= self.cols`,
+    /// default style, unprotected, output semantic), zeroing only `src.len()..prev_dirty`.
+    #[inline]
+    pub(super) fn push_ascii_row_fast(&mut self, src: &[u8]) {
+        let slot = usize::from(self.next_cell_row);
+        self.next_cell_row += 1;
+        let start = slot * usize::from(self.cols);
+        let run = src.len();
+        let dst = &mut self.cells[start..start + run];
+        for (cell, &b) in dst.iter_mut().zip(src.iter()) {
+            *cell = PackedCell((b as u64) << 2);
+        }
+        let prev_dirty = usize::from(self.slot_dirty_cols[slot]);
+        if prev_dirty > run {
+            self.cells[start + run..start + prev_dirty].fill(PackedCell::EMPTY);
+        }
+        self.slot_dirty_cols[slot] = run as u16;
+        let mut row = PackedRow::new(start as u32);
+        row.set_dirty(true);
+        self.rows.push(row);
     }
 
     /// Drop `count` oldest rows from the front of this page, freeing their grapheme/hyperlink entries.
