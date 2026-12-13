@@ -78,20 +78,30 @@ We use Ghostty's architecture as a design model and `libghostty-vt` 1.1.0 as our
 - `#![forbid(unsafe_code)]` across the core `nd7term` crate, with an optional audited SIMD fast path gated behind a Cargo feature flag only if benchmarks justify it and an ADR records the decision.
 - `unsafe` is permitted only inside `crates/nd7term-vt-abi` for C FFI exports, under `#![deny(unsafe_op_in_unsafe_fn)]` and `#![warn(clippy::undocumented_unsafe_blocks)]` (ADR-0003).
 
-## 5. API sketch (proposed, illustrative)
+## 5. Safe Rust API
 
 ```rust
-Terminal::new(Config { cols, rows, scrollback_bytes })
-terminal.feed(&[u8], &mut impl Sink)      // Sink receives events and query write-backs
-terminal.resize(cols, rows)
-terminal.screen()                         // read-only view: rows, cells, styles, cursor, selection
-terminal.take_dirty()                     // dirty rows since last call
-terminal.snapshot_vt() -> Vec<u8>
-terminal.format_text(FormatOpts { trim, unwrap, scrollback })
+use nd7term::{Config, Event, RenderState, Terminal};
+use nd7term::input::key::{Key, KeyAction, KeyEvent};
+use nd7term::input::mouse::MouseEncoderSize;
 
-input::encode_key(&KeyEvent, &Modes) -> Vec<u8>
-input::encode_mouse(&MouseEvent, &Modes) -> Vec<u8>
-input::encode_paste(&str, &Modes) -> Vec<u8>
+let mut term = Terminal::new(Config::new(cols, rows));
+let events: Vec<Event> = term.feed_events(bytes);       // or feed_with_effects(&mut impl Effects)
+term.resize(cols, rows, None)?;
+
+let mut render = RenderState::new();
+render.update(&mut term);                               // incremental dirty rows, styles, cursor, colors
+
+let plain: String = term.format_text(true, true);       // for block.capture
+let html: String  = term.format_html();
+let vt: Vec<u8>   = term.snapshot_vt();                 // VT attach replay (0x04)
+let bin: Vec<u8>  = term.encode_snapshot()?;            // GHOSTSNP binary snapshot
+let restored      = Terminal::from_snapshot(&bin)?;
+
+let key_bytes   = term.encode_key(&key_event);
+let paste_bytes = term.encode_paste(clipboard_bytes);
+let focus_bytes = term.encode_focus(focus_event);
+let mut mouse   = term.mouse_encoder(MouseEncoderSize { .. });
 ```
 
 `nd7d` and `nd7-render` consume `nd7term`'s safe Rust API directly. The workspace crate `crates/nd7term-vt-abi` exports a `libghostty-vt` 1.1.0-compatible C ABI (`ghostty_*` symbols and `ghostty_type_json()` manifest) on top of `nd7term` for drop-in C compatibility and differential testing (ADR-0003). Native `nd7` clients still reach `nd7term` through `nd7-render`'s C ABI.
