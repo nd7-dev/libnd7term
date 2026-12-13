@@ -162,11 +162,9 @@ c_abi::snapshot::decoder_retains_every_supported_continuation_class
 c_abi::snapshot::encoding_accepts_an_untracked_ground_terminal
 c_abi::snapshot::full_round_trip_restores_continuation
 c_abi::snapshot::incremental_decoder_exposes_ready_and_page_progress
-c_abi::terminal::clipboard_write_without_callback_is_unsupported_and_silent
 c_abi::terminal::compression_activity_and_incremental_scheduling
 c_abi::terminal::continuation_internal_allocation_and_restoration
 c_abi::terminal::continuation_runtime_reconfiguration_recovers_safely
-c_abi::terminal::kitty_clipboard_write_via_c_effects
 c_abi::terminal::selection_adjust_mutates_snapshot_end
 c_abi::terminal::selection_contains
 c_abi::terminal::selection_derivation_helpers
@@ -174,9 +172,6 @@ c_abi::terminal::selection_equal
 c_abi::terminal::selection_order_and_selection_ordered
 c_abi::terminal::selection_order_invalid_values
 c_abi::terminal::set_and_get_selection
-c_abi::terminal::set_clipboard_read_callback
-c_abi::terminal::set_clipboard_write_callback
-c_abi::terminal::set_clipboard_write_max_bytes
 c_abi::terminal::set_color_sets_dirty_flag
 c_abi::terminal::set_default_cursor_style_and_blink
 c_abi::terminal::vt_write_until_result_contract

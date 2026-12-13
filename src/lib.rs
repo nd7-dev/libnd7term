@@ -11,6 +11,7 @@
 
 pub mod action;
 pub mod charsets;
+pub mod clipboard;
 pub mod color;
 pub mod grid;
 pub mod modes;

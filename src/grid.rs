@@ -14,6 +14,14 @@ use crate::action::{
     SizeReportStyle as ActionSizeReportStyle, XtChecksumFlags, XtChecksumRequest,
 };
 use crate::charsets::{CharsetState, map_codepoint};
+use crate::clipboard::{
+    Base64Padding, ClipboardContent, ClipboardLocation, ClipboardReadReply, ClipboardReadRequest,
+    ClipboardWriteReply, ClipboardWriteRequest, KITTY_MAX_READ_MIMES, KITTY_TARGETS_MIME,
+    KittyClipboardOp, KittyClipboardStatus, KittyGrantDir, KittyGrants, KittyMetadata,
+    KittyMetadataParse, KittyWriteError, KittyWriteState, OwnedClipboardContent,
+    base64_decode_strict, base64_encode_into, encode_kitty_read_success, encode_kitty_response,
+    is_text_mime,
+};
 use crate::color::{DynamicPalette, DynamicRgb, Palette, Rgb};
 use crate::modes::{ModeReport, ModeReportState, ModeState, ModeTag};
 use crate::osc::{
@@ -1121,6 +1129,23 @@ pub trait Effects {
     fn has_clipboard_read(&self) -> bool {
         false
     }
+
+    /// True if a clipboard-write effect is installed (controls OSC 5522 up-front ENOSYS).
+    fn has_clipboard_write(&self) -> bool {
+        false
+    }
+
+    /// Synchronous clipboard write request (OSC 52, OSC 1337 Copy, Kitty OSC 5522).
+    /// Returns `None` if the embedder did not call reply synchronously.
+    fn clipboard_write(&mut self, _req: &ClipboardWriteRequest<'_>) -> Option<ClipboardWriteReply> {
+        Some(ClipboardWriteReply::Unsupported)
+    }
+
+    /// Synchronous clipboard read request (OSC 52 `?`, Kitty OSC 5522 `type=read`).
+    /// Returns `None` if the embedder did not call reply synchronously.
+    fn clipboard_read(&mut self, _req: &ClipboardReadRequest<'_>) -> Option<ClipboardReadReply> {
+        None
+    }
 }
 
 /// Bounded in-memory [`Effects`] collector for pure-Rust embedders and tests.
@@ -1998,6 +2023,8 @@ pub struct Terminal {
     xt_checksum_default: XtChecksumFlags,
     xt_checksum_flags: XtChecksumFlags,
     clipboard_write_max_bytes: usize,
+    kitty_clipboard_write: Option<KittyWriteState>,
+    kitty_clipboard_grants: KittyGrants,
     glyph_protocol: bool,
     glyph_glossary: HashSet<u32>,
     unknown_max_bytes: usize,
@@ -2076,6 +2103,8 @@ impl Terminal {
             xt_checksum_default: XtChecksumFlags::default(),
             xt_checksum_flags: XtChecksumFlags::default(),
             clipboard_write_max_bytes: DEFAULT_CLIPBOARD_WRITE_MAX_BYTES,
+            kitty_clipboard_write: None,
+            kitty_clipboard_grants: KittyGrants::default(),
             glyph_protocol: false,
             glyph_glossary: HashSet::new(),
             unknown_max_bytes: 0,
@@ -3339,6 +3368,8 @@ impl Terminal {
         self.mouse_shape = MouseShape::Text;
         self.mouse_shift_capture = None;
         self.xt_checksum_flags = self.xt_checksum_default;
+        self.kitty_clipboard_write = None;
+        self.kitty_clipboard_grants.clear();
         self.dcs_state = DcsState::Inactive;
         self.apc_active = false;
         self.apc_buf.clear();
@@ -6371,7 +6402,418 @@ impl Terminal {
             Action::ApcPut(b) => self.apc_put(b),
             Action::ApcCancel => self.apc_cancel(),
             Action::ApcEnd => self.apc_end(Some(effects)),
+            Action::ClipboardContents {
+                kind,
+                data,
+                terminator,
+            } => self.handle_clipboard_contents(kind, data, terminator, effects),
+            Action::KittyClipboard {
+                metadata,
+                payload,
+                terminator,
+            } => self.handle_kitty_clipboard(metadata, payload, terminator, effects),
             other => self.handle(other),
+        }
+    }
+
+    fn handle_clipboard_contents(
+        &mut self,
+        kind: u8,
+        data: &[u8],
+        terminator: OscTerminator,
+        effects: &mut dyn Effects,
+    ) {
+        let location = ClipboardLocation::from_osc52_kind(kind);
+        if data == b"?" {
+            if !effects.has_clipboard_read() {
+                return;
+            }
+            let mimes: [&[u8]; 1] = [b"text/plain"];
+            let req = ClipboardReadRequest {
+                location,
+                mimes: &mimes,
+                list: false,
+                name: b"",
+                granted: false,
+                can_remember: false,
+            };
+            let reply = effects.clipboard_read(&req);
+            if !effects.has_write_pty() {
+                return;
+            }
+            let payload_bytes: &[u8] = match &reply {
+                Some(ClipboardReadReply::Success { contents, .. }) => contents
+                    .iter()
+                    .find(|c| is_text_mime(&c.mime))
+                    .map_or(b"".as_slice(), |c| c.data.as_slice()),
+                _ => b"",
+            };
+            let mut resp = Vec::with_capacity(16 + payload_bytes.len().div_ceil(3) * 4);
+            resp.extend_from_slice(b"\x1b]52;");
+            resp.push(location.osc52_kind());
+            resp.push(b';');
+            base64_encode_into(payload_bytes, &mut resp);
+            resp.extend_from_slice(terminator.as_bytes());
+            effects.write_pty(&resp);
+            return;
+        }
+
+        if !effects.has_clipboard_write() {
+            return;
+        }
+
+        if data.is_empty() {
+            let req = ClipboardWriteRequest {
+                location,
+                contents: &[],
+                name: b"",
+                granted: false,
+                can_remember: false,
+            };
+            let _ = effects.clipboard_write(&req);
+            return;
+        }
+
+        let mut decoded = Vec::new();
+        if base64_decode_strict(data, Base64Padding::Optional, &mut decoded).is_err() {
+            return;
+        }
+        let items = [ClipboardContent {
+            mime: b"text/plain",
+            data: &decoded,
+        }];
+        let req = ClipboardWriteRequest {
+            location,
+            contents: &items,
+            name: b"",
+            granted: false,
+            can_remember: false,
+        };
+        let _ = effects.clipboard_write(&req);
+    }
+
+    fn kitty_clipboard_respond(
+        effects: &mut dyn Effects,
+        op: KittyClipboardOp,
+        status: KittyClipboardStatus,
+        id: &[u8],
+        terminator: OscTerminator,
+    ) {
+        if !effects.has_write_pty() {
+            return;
+        }
+        let mut buf = Vec::with_capacity(64 + id.len());
+        encode_kitty_response(&mut buf, op, status, false, id, None, None, b"", terminator);
+        effects.write_pty(&buf);
+    }
+
+    fn kitty_clipboard_finish_write(
+        &mut self,
+        status: KittyClipboardStatus,
+        terminator: OscTerminator,
+        effects: &mut dyn Effects,
+    ) {
+        if let Some(state) = self.kitty_clipboard_write.take() {
+            Self::kitty_clipboard_respond(
+                effects,
+                KittyClipboardOp::Write,
+                status,
+                &state.id,
+                terminator,
+            );
+        }
+    }
+
+    fn handle_kitty_clipboard(
+        &mut self,
+        metadata: &[u8],
+        payload: Option<&[u8]>,
+        terminator: OscTerminator,
+        effects: &mut dyn Effects,
+    ) {
+        let meta = match KittyMetadata::parse(metadata) {
+            KittyMetadataParse::Drop => return,
+            KittyMetadataParse::InvalidValue(op) => {
+                if matches!(op, KittyClipboardOp::Wdata | KittyClipboardOp::Walias) {
+                    self.kitty_clipboard_finish_write(
+                        KittyClipboardStatus::Einval,
+                        terminator,
+                        effects,
+                    );
+                }
+                return;
+            }
+            KittyMetadataParse::Ok(m) => m,
+        };
+        let payload = payload.unwrap_or(b"");
+
+        match meta.op {
+            KittyClipboardOp::Read => {
+                self.handle_kitty_clipboard_read(&meta, payload, terminator, effects);
+            }
+            KittyClipboardOp::Write => {
+                self.kitty_clipboard_write = None;
+                if !effects.has_clipboard_write() {
+                    Self::kitty_clipboard_respond(
+                        effects,
+                        KittyClipboardOp::Write,
+                        KittyClipboardStatus::Enosys,
+                        &meta.id,
+                        terminator,
+                    );
+                    return;
+                }
+                self.kitty_clipboard_write =
+                    Some(KittyWriteState::new(&meta, self.clipboard_write_max_bytes));
+            }
+            KittyClipboardOp::Wdata => {
+                if self.kitty_clipboard_write.is_none() {
+                    return;
+                }
+                if meta.mime.is_empty() {
+                    self.handle_kitty_clipboard_commit(terminator, effects);
+                    return;
+                }
+                let res = self
+                    .kitty_clipboard_write
+                    .as_mut()
+                    .unwrap()
+                    .data(&meta.mime, payload);
+                if let Err(err) = res {
+                    let status = match err {
+                        KittyWriteError::TooLarge => KittyClipboardStatus::Efbig,
+                        KittyWriteError::Invalid => KittyClipboardStatus::Einval,
+                    };
+                    self.kitty_clipboard_finish_write(status, terminator, effects);
+                }
+            }
+            KittyClipboardOp::Walias => {
+                if self.kitty_clipboard_write.is_none() {
+                    return;
+                }
+                if meta.mime.is_empty() {
+                    self.kitty_clipboard_finish_write(
+                        KittyClipboardStatus::Einval,
+                        terminator,
+                        effects,
+                    );
+                    return;
+                }
+                let res = self
+                    .kitty_clipboard_write
+                    .as_mut()
+                    .unwrap()
+                    .alias(&meta.mime, payload);
+                if res.is_err() {
+                    self.kitty_clipboard_finish_write(
+                        KittyClipboardStatus::Einval,
+                        terminator,
+                        effects,
+                    );
+                }
+            }
+        }
+    }
+
+    fn handle_kitty_clipboard_commit(
+        &mut self,
+        terminator: OscTerminator,
+        effects: &mut dyn Effects,
+    ) {
+        let Some(mut state) = self.kitty_clipboard_write.take() else {
+            return;
+        };
+        let committed = match state.commit() {
+            Ok(c) => c,
+            Err(_) => {
+                Self::kitty_clipboard_respond(
+                    effects,
+                    KittyClipboardOp::Write,
+                    KittyClipboardStatus::Einval,
+                    &state.id,
+                    terminator,
+                );
+                return;
+            }
+        };
+
+        if !effects.has_clipboard_write() {
+            Self::kitty_clipboard_respond(
+                effects,
+                KittyClipboardOp::Write,
+                KittyClipboardStatus::Enosys,
+                &state.id,
+                terminator,
+            );
+            return;
+        }
+
+        let pw: &[u8] = if state.name.is_empty() {
+            b""
+        } else {
+            &state.pw
+        };
+        let granted = self
+            .kitty_clipboard_grants
+            .use_grant(pw, KittyGrantDir::Write);
+        let borrowed: Vec<ClipboardContent<'_>> = committed
+            .iter()
+            .map(|c| ClipboardContent {
+                mime: &c.mime,
+                data: &c.data,
+            })
+            .collect();
+        let req = ClipboardWriteRequest {
+            location: state.loc,
+            contents: &borrowed,
+            name: &state.name,
+            granted,
+            can_remember: !pw.is_empty(),
+        };
+        let reply = effects.clipboard_write(&req);
+        let status = match reply {
+            None => KittyClipboardStatus::Eperm,
+            Some(ClipboardWriteReply::Denied) => KittyClipboardStatus::Eperm,
+            Some(ClipboardWriteReply::Unsupported) => KittyClipboardStatus::Enosys,
+            Some(ClipboardWriteReply::Busy) => KittyClipboardStatus::Ebusy,
+            Some(ClipboardWriteReply::InvalidData) => KittyClipboardStatus::Einval,
+            Some(ClipboardWriteReply::IoError) => KittyClipboardStatus::Eio,
+            Some(ClipboardWriteReply::Success { remember }) => {
+                if remember && !pw.is_empty() {
+                    self.kitty_clipboard_grants
+                        .grant(pw, KittyGrantDir::Write, false);
+                }
+                KittyClipboardStatus::Done
+            }
+        };
+        Self::kitty_clipboard_respond(
+            effects,
+            KittyClipboardOp::Write,
+            status,
+            &state.id,
+            terminator,
+        );
+    }
+
+    fn handle_kitty_clipboard_read(
+        &mut self,
+        meta: &KittyMetadata,
+        payload: &[u8],
+        terminator: OscTerminator,
+        effects: &mut dyn Effects,
+    ) {
+        let mut decoded = Vec::new();
+        if base64_decode_strict(payload, Base64Padding::Required, &mut decoded).is_err() {
+            return;
+        }
+        let Ok(text) = core::str::from_utf8(&decoded) else {
+            return;
+        };
+
+        if !effects.has_clipboard_read() {
+            Self::kitty_clipboard_respond(
+                effects,
+                KittyClipboardOp::Read,
+                KittyClipboardStatus::Eperm,
+                &meta.id,
+                terminator,
+            );
+            return;
+        }
+
+        let mut list = false;
+        let mut mimes: Vec<&[u8]> = Vec::new();
+        for tok in text.split_ascii_whitespace() {
+            if tok.as_bytes() == KITTY_TARGETS_MIME {
+                list = true;
+            } else if mimes.len() < KITTY_MAX_READ_MIMES {
+                mimes.push(tok.as_bytes());
+            }
+        }
+
+        let pw: &[u8] = if meta.name.is_empty() { b"" } else { &meta.pw };
+        let granted = !mimes.is_empty()
+            && self
+                .kitty_clipboard_grants
+                .use_grant(pw, KittyGrantDir::Read);
+
+        let req = ClipboardReadRequest {
+            location: meta.loc,
+            mimes: &mimes,
+            list,
+            name: &meta.name,
+            granted,
+            can_remember: !pw.is_empty(),
+        };
+        let reply = effects.clipboard_read(&req);
+        match reply {
+            None | Some(ClipboardReadReply::Denied) => {
+                Self::kitty_clipboard_respond(
+                    effects,
+                    KittyClipboardOp::Read,
+                    KittyClipboardStatus::Eperm,
+                    &meta.id,
+                    terminator,
+                );
+            }
+            Some(ClipboardReadReply::Unsupported) => {
+                Self::kitty_clipboard_respond(
+                    effects,
+                    KittyClipboardOp::Read,
+                    KittyClipboardStatus::Enosys,
+                    &meta.id,
+                    terminator,
+                );
+            }
+            Some(ClipboardReadReply::Busy) => {
+                Self::kitty_clipboard_respond(
+                    effects,
+                    KittyClipboardOp::Read,
+                    KittyClipboardStatus::Ebusy,
+                    &meta.id,
+                    terminator,
+                );
+            }
+            Some(ClipboardReadReply::IoError) => {
+                Self::kitty_clipboard_respond(
+                    effects,
+                    KittyClipboardOp::Read,
+                    KittyClipboardStatus::Eio,
+                    &meta.id,
+                    terminator,
+                );
+            }
+            Some(ClipboardReadReply::Success {
+                contents,
+                available,
+                remember,
+            }) => {
+                if remember && !pw.is_empty() {
+                    self.kitty_clipboard_grants
+                        .grant(pw, KittyGrantDir::Read, false);
+                }
+                if !effects.has_write_pty() {
+                    return;
+                }
+                let mut served: Vec<&OwnedClipboardContent> = Vec::new();
+                for req_mime in &mimes {
+                    if let Some(found) = contents.iter().find(|c| c.mime.as_slice() == *req_mime) {
+                        served.push(found);
+                    }
+                }
+                let mut out = Vec::new();
+                encode_kitty_read_success(
+                    &mut out,
+                    meta.loc == ClipboardLocation::Primary,
+                    &meta.id,
+                    None,
+                    list,
+                    &available,
+                    &served,
+                    terminator,
+                );
+                effects.write_pty(&out);
+            }
         }
     }
 }
@@ -6418,7 +6860,9 @@ impl ActionHandler for EffectDispatch<'_> {
             | Action::ApcStart
             | Action::ApcPut(_)
             | Action::ApcCancel
-            | Action::ApcEnd => self.term.handle_query_action(action, self.effects),
+            | Action::ApcEnd
+            | Action::ClipboardContents { .. }
+            | Action::KittyClipboard { .. } => self.term.handle_query_action(action, self.effects),
             other => self.term.handle(other),
         }
     }

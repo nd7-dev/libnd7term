@@ -170,8 +170,9 @@ impl OscParser {
     /// Effective cap for the OSC number currently being accumulated.
     #[inline]
     fn current_cap(&self) -> usize {
-        // OSC 52, 5522, and 7501 payloads may allocate up to MAX_ALLOCATING_BUF (8 MiB).
+        // OSC 52, 1337, 5522, and 7501 payloads may allocate up to MAX_ALLOCATING_BUF (8 MiB).
         if self.buf.starts_with(b"52;")
+            || self.buf.starts_with(b"1337;")
             || self.buf.starts_with(b"5522;")
             || self.buf.starts_with(b"7501;")
         {
@@ -336,6 +337,13 @@ impl OscParser {
                     Some(OscCommand::SemanticPrompt(payload.to_vec()))
                 }
             }
+            Some(1337) if semi.is_some() => {
+                if self.overflowed {
+                    None
+                } else {
+                    parse_osc_1337(payload, terminator)
+                }
+            }
             Some(777) if semi.is_some() => {
                 if self.overflowed {
                     None
@@ -427,6 +435,31 @@ fn parse_osc_52(payload: &[u8], terminator: Terminator) -> Option<OscCommand> {
         data: data.to_vec(),
         terminator,
     })
+}
+
+fn parse_osc_1337(payload: &[u8], terminator: Terminator) -> Option<OscCommand> {
+    let eq = payload.iter().position(|&b| b == b'=')?;
+    let key = &payload[..eq];
+    let val = &payload[eq + 1..];
+    if key.eq_ignore_ascii_case(b"Copy") {
+        // Must be prefixed by ':' and have non-empty, non-'?' base64 payload.
+        let rest = val.strip_prefix(b":")?;
+        if rest.is_empty() || rest == b"?" {
+            return None;
+        }
+        Some(OscCommand::ClipboardContents {
+            kind: b'c',
+            data: rest.to_vec(),
+            terminator,
+        })
+    } else if key.eq_ignore_ascii_case(b"CurrentDir") {
+        if val.is_empty() {
+            return None;
+        }
+        Some(OscCommand::ReportPwd(val.to_vec()))
+    } else {
+        None
+    }
 }
 
 fn parse_osc_5522(payload: &[u8], terminator: Terminator) -> OscCommand {

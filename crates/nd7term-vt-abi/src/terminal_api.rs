@@ -9,6 +9,10 @@ use core::mem::size_of;
 use core::ptr;
 
 use nd7term::action::{CursorStyle, Mode, ResizeWindow};
+use nd7term::clipboard::{
+    ClipboardLocation, ClipboardReadReply, ClipboardReadRequest, ClipboardWriteReply,
+    ClipboardWriteRequest, OwnedClipboardContent,
+};
 use nd7term::color::{DEFAULT_PALETTE, Palette};
 use nd7term::grid::{
     ColorScheme, Config, DEFAULT_CLIPBOARD_WRITE_MAX_BYTES, DEFAULT_MAX_SCROLLBACK_BYTES,
@@ -46,6 +50,7 @@ pub(crate) struct CCallbacks {
     program_status: Option<GhosttyTerminalProgramStatusFn>,
     semantic_prompt: Option<GhosttyTerminalSemanticPromptFn>,
     unknown_sequence: Option<GhosttyTerminalUnknownSequenceFn>,
+    clipboard_write: Option<GhosttyTerminalClipboardWriteFn>,
     clipboard_read: Option<GhosttyTerminalClipboardReadFn>,
 }
 
@@ -70,6 +75,7 @@ impl Default for CCallbacks {
             program_status: None,
             semantic_prompt: None,
             unknown_sequence: None,
+            clipboard_write: None,
             clipboard_read: None,
         }
     }
@@ -95,6 +101,7 @@ impl CCallbacks {
             || self.program_status.is_some()
             || self.semantic_prompt.is_some()
             || self.unknown_sequence.is_some()
+            || self.clipboard_write.is_some()
             || self.clipboard_read.is_some()
     }
 }
@@ -373,6 +380,242 @@ impl Effects for CAbiEffects<'_> {
     fn has_clipboard_read(&self) -> bool {
         self.cbs.clipboard_read.is_some()
     }
+
+    fn has_clipboard_write(&self) -> bool {
+        self.cbs.clipboard_write.is_some()
+    }
+
+    fn clipboard_write(&mut self, req: &ClipboardWriteRequest<'_>) -> Option<ClipboardWriteReply> {
+        let cb = self.cbs.clipboard_write?;
+        let c_contents: Vec<GhosttyClipboardContent> = req
+            .contents
+            .iter()
+            .map(|c| GhosttyClipboardContent {
+                mime: slice_to_gstr(c.mime),
+                data: slice_to_gstr(c.data),
+            })
+            .collect();
+        let mut ctx = ClipboardWriteReplyCtx {
+            replied: false,
+            reply: None,
+        };
+        let c_req = GhosttyClipboardWrite {
+            location: clipboard_location_to_c(req.location),
+            contents: if c_contents.is_empty() {
+                ptr::null()
+            } else {
+                c_contents.as_ptr()
+            },
+            contents_len: c_contents.len(),
+            name: slice_to_gstr(req.name),
+            granted: req.granted,
+            can_remember: req.can_remember,
+            ctx: (&mut ctx as *mut ClipboardWriteReplyCtx).cast(),
+            reply: Some(clipboard_write_reply_trampoline),
+        };
+        // SAFETY: Invoking caller-registered C callback with stack-pinned `c_req` and `ctx`.
+        unsafe { cb(self.terminal, self.cbs.userdata, &c_req) };
+        ctx.reply
+    }
+
+    fn clipboard_read(&mut self, req: &ClipboardReadRequest<'_>) -> Option<ClipboardReadReply> {
+        let cb = self.cbs.clipboard_read?;
+        let c_mimes: Vec<GhosttyString> = req.mimes.iter().map(|m| slice_to_gstr(m)).collect();
+        let mut ctx = ClipboardReadReplyCtx {
+            replied: false,
+            reply: None,
+        };
+        let c_req = GhosttyClipboardRead {
+            location: clipboard_location_to_c(req.location),
+            mimes: if c_mimes.is_empty() {
+                ptr::null()
+            } else {
+                c_mimes.as_ptr()
+            },
+            mimes_len: c_mimes.len(),
+            list: req.list,
+            name: slice_to_gstr(req.name),
+            granted: req.granted,
+            can_remember: req.can_remember,
+            ctx: (&mut ctx as *mut ClipboardReadReplyCtx).cast(),
+            reply: Some(clipboard_read_reply_trampoline),
+        };
+        // SAFETY: Invoking caller-registered C callback with stack-pinned `c_req` and `ctx`.
+        unsafe { cb(self.terminal, self.cbs.userdata, &c_req) };
+        ctx.reply
+    }
+}
+
+fn clipboard_location_to_c(loc: ClipboardLocation) -> GhosttyClipboardLocation {
+    match loc {
+        ClipboardLocation::Standard => GHOSTTY_CLIPBOARD_LOCATION_STANDARD,
+        ClipboardLocation::Selection => GHOSTTY_CLIPBOARD_LOCATION_SELECTION,
+        ClipboardLocation::Primary => GHOSTTY_CLIPBOARD_LOCATION_PRIMARY,
+    }
+}
+
+struct ClipboardWriteReplyCtx {
+    replied: bool,
+    reply: Option<ClipboardWriteReply>,
+}
+
+struct ClipboardReadReplyCtx {
+    replied: bool,
+    reply: Option<ClipboardReadReply>,
+}
+
+/// Validate a sized input struct per Ghostty's `lib.sizedCheck(.input, ptr)`.
+///
+/// # Safety
+/// `ptr` must be valid to read `size: usize` at offset 0 and, if `size > size_of::<T>()`,
+/// readable up to `size` bytes.
+unsafe fn sized_input_check<T>(ptr: *const T, base_end: usize) -> bool {
+    if ptr.is_null() {
+        return false;
+    }
+    // SAFETY: Caller guarantees `size` (first `usize` field) is readable.
+    let size = unsafe { *ptr.cast::<usize>() };
+    if size < base_end {
+        return false;
+    }
+    if size > size_of::<T>() {
+        // SAFETY: Caller guarantees `ptr` is readable for `size` bytes.
+        let bytes = unsafe { core::slice::from_raw_parts(ptr.cast::<u8>(), size) };
+        if bytes[size_of::<T>()..size].iter().any(|&b| b != 0) {
+            return false;
+        }
+    }
+    true
+}
+
+unsafe extern "C" fn clipboard_write_reply_trampoline(
+    request: *const GhosttyClipboardWrite,
+    reply: *const GhosttyClipboardWriteReply,
+) {
+    if request.is_null() {
+        return;
+    }
+    // SAFETY: `request` is the stack-pinned `GhosttyClipboardWrite` created in `clipboard_write`.
+    let ctx_ptr = unsafe { (*request).ctx } as *mut ClipboardWriteReplyCtx;
+    if ctx_ptr.is_null() {
+        return;
+    }
+    // SAFETY: `ctx_ptr` points to the live stack-pinned `ClipboardWriteReplyCtx`.
+    let ctx = unsafe { &mut *ctx_ptr };
+    if ctx.replied {
+        return;
+    }
+    ctx.replied = true;
+
+    let base_end = core::mem::offset_of!(GhosttyClipboardWriteReply, remember) + size_of::<bool>();
+    // SAFETY: Caller passes a sized `GhosttyClipboardWriteReply` pointer.
+    if !unsafe { sized_input_check(reply, base_end) } {
+        ctx.reply = Some(ClipboardWriteReply::Unsupported);
+        return;
+    }
+    // SAFETY: `sized_input_check` verified `reply` covers through `remember`.
+    let result = unsafe { ptr::read(ptr::addr_of!((*reply).result)) };
+    // SAFETY: `sized_input_check` verified `reply` covers through `remember`.
+    let remember = unsafe { ptr::read(ptr::addr_of!((*reply).remember)) };
+    ctx.reply = Some(match result {
+        GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS => ClipboardWriteReply::Success { remember },
+        GHOSTTY_CLIPBOARD_WRITE_RESULT_DENIED => ClipboardWriteReply::Denied,
+        GHOSTTY_CLIPBOARD_WRITE_RESULT_BUSY => ClipboardWriteReply::Busy,
+        GHOSTTY_CLIPBOARD_WRITE_RESULT_INVALID_DATA => ClipboardWriteReply::InvalidData,
+        GHOSTTY_CLIPBOARD_WRITE_RESULT_IO_ERROR => ClipboardWriteReply::IoError,
+        _ => ClipboardWriteReply::Unsupported,
+    });
+}
+
+unsafe extern "C" fn clipboard_read_reply_trampoline(
+    request: *const GhosttyClipboardRead,
+    reply: *const GhosttyClipboardReadReply,
+) {
+    if request.is_null() {
+        return;
+    }
+    // SAFETY: `request` is the stack-pinned `GhosttyClipboardRead` created in `clipboard_read`.
+    let ctx_ptr = unsafe { (*request).ctx } as *mut ClipboardReadReplyCtx;
+    if ctx_ptr.is_null() {
+        return;
+    }
+    // SAFETY: `ctx_ptr` points to the live stack-pinned `ClipboardReadReplyCtx`.
+    let ctx = unsafe { &mut *ctx_ptr };
+    if ctx.replied {
+        return;
+    }
+    ctx.replied = true;
+
+    let base_end = core::mem::offset_of!(GhosttyClipboardReadReply, remember) + size_of::<bool>();
+    // SAFETY: Caller passes a sized `GhosttyClipboardReadReply` pointer.
+    if !unsafe { sized_input_check(reply, base_end) } {
+        ctx.reply = Some(ClipboardReadReply::Unsupported);
+        return;
+    }
+    // SAFETY: `sized_input_check` verified `reply` covers all fields through `remember`.
+    let result = unsafe { ptr::read(ptr::addr_of!((*reply).result)) };
+    // SAFETY: `sized_input_check` verified `reply` covers through `remember`.
+    let contents_ptr = unsafe { ptr::read(ptr::addr_of!((*reply).contents)) };
+    // SAFETY: `sized_input_check` verified `reply` covers through `remember`.
+    let contents_len = unsafe { ptr::read(ptr::addr_of!((*reply).contents_len)) };
+    // SAFETY: `sized_input_check` verified `reply` covers through `remember`.
+    let available_ptr = unsafe { ptr::read(ptr::addr_of!((*reply).available)) };
+    // SAFETY: `sized_input_check` verified `reply` covers through `remember`.
+    let available_len = unsafe { ptr::read(ptr::addr_of!((*reply).available_len)) };
+    // SAFETY: `sized_input_check` verified `reply` covers through `remember`.
+    let remember = unsafe { ptr::read(ptr::addr_of!((*reply).remember)) };
+
+    ctx.reply = Some(match result {
+        GHOSTTY_CLIPBOARD_READ_RESULT_DENIED => ClipboardReadReply::Denied,
+        GHOSTTY_CLIPBOARD_READ_RESULT_BUSY => ClipboardReadReply::Busy,
+        GHOSTTY_CLIPBOARD_READ_RESULT_IO_ERROR => ClipboardReadReply::IoError,
+        GHOSTTY_CLIPBOARD_READ_RESULT_SUCCESS => {
+            let mut contents = Vec::new();
+            if !contents_ptr.is_null() && contents_len > 0 {
+                // SAFETY: Caller guarantees `contents_ptr` is readable for `contents_len` items.
+                let slice = unsafe { core::slice::from_raw_parts(contents_ptr, contents_len) };
+                contents.reserve(slice.len());
+                for item in slice {
+                    let mime = if !item.mime.ptr.is_null() && item.mime.len > 0 {
+                        // SAFETY: Caller guarantees `item.mime.ptr` is valid for `item.mime.len`.
+                        unsafe { core::slice::from_raw_parts(item.mime.ptr, item.mime.len) }
+                            .to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    let data = if !item.data.ptr.is_null() && item.data.len > 0 {
+                        // SAFETY: Caller guarantees `item.data.ptr` is valid for `item.data.len`.
+                        unsafe { core::slice::from_raw_parts(item.data.ptr, item.data.len) }
+                            .to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    contents.push(OwnedClipboardContent { mime, data });
+                }
+            }
+            let mut available = Vec::new();
+            if !available_ptr.is_null() && available_len > 0 {
+                // SAFETY: Caller guarantees `available_ptr` is readable for `available_len` items.
+                let slice = unsafe { core::slice::from_raw_parts(available_ptr, available_len) };
+                available.reserve(slice.len());
+                for s in slice {
+                    if !s.ptr.is_null() && s.len > 0 {
+                        // SAFETY: Caller guarantees `s.ptr` is readable for `s.len` bytes.
+                        available
+                            .push(unsafe { core::slice::from_raw_parts(s.ptr, s.len) }.to_vec());
+                    } else {
+                        available.push(Vec::new());
+                    }
+                }
+            }
+            ClipboardReadReply::Success {
+                contents,
+                available,
+                remember,
+            }
+        }
+        _ => ClipboardReadReply::Unsupported,
+    });
 }
 
 /// Internal handle backing `GhosttyTrackedGridRef`.
@@ -1897,6 +2140,30 @@ pub unsafe extern "C" fn ghostty_terminal_set(
             if !handle.term.set_default_xt_checksum(bits) {
                 return GHOSTTY_INVALID_VALUE;
             }
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE => {
+            handle.cbs.clipboard_write = if value.is_null() {
+                None
+            } else {
+                // SAFETY: Caller passes a `GhosttyTerminalClipboardWriteFn` function pointer.
+                let cb = unsafe {
+                    core::mem::transmute::<*const c_void, GhosttyTerminalClipboardWriteFn>(value)
+                };
+                Some(cb)
+            };
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_TERMINAL_OPT_CLIPBOARD_READ => {
+            handle.cbs.clipboard_read = if value.is_null() {
+                None
+            } else {
+                // SAFETY: Caller passes a `GhosttyTerminalClipboardReadFn` function pointer.
+                let cb = unsafe {
+                    core::mem::transmute::<*const c_void, GhosttyTerminalClipboardReadFn>(value)
+                };
+                Some(cb)
+            };
             GHOSTTY_SUCCESS
         }
         GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE_MAX_BYTES => {
