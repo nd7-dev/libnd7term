@@ -180,6 +180,13 @@ impl PackedCell {
     }
 
     #[inline]
+    pub fn clear_codepoint(&mut self) {
+        if self.content_tag() <= 1 {
+            self.0 &= !(0x001F_FFFFu64 << 2);
+        }
+    }
+
+    #[inline]
     pub const fn has_grapheme(self) -> bool {
         self.content_tag() == 1
     }
@@ -1338,6 +1345,50 @@ impl Terminal {
         self.clear_row_region(bottom, 0, self.cols - 1, blank, true);
     }
 
+    /// Prepare active row `active_y` before a vertical shift/clear in `scrolling_region`
+    /// (translated from Ghostty `Terminal.rowWillBeShifted`, `Terminal.zig:3619-3677`).
+    fn row_will_be_shifted(&mut self, active_y: u16) {
+        let region = self.scrolling_region;
+        let left_right = region.has_left_right(self.cols);
+        let (pidx, ly) = self.locate_active_row(active_y);
+        let page = &mut self.pages[pidx];
+
+        if left_right && (region.right == self.cols - 1 || region.left < 2) {
+            let last = usize::from(self.cols - 1);
+            let cells = page.row_cells_mut(ly);
+            if cells[last].wide() == CellWide::SpacerHead {
+                cells[last].set_wide(CellWide::Narrow);
+            }
+        }
+
+        let left_idx = usize::from(region.left);
+        if left_idx > 0 && page.row_cells(ly)[left_idx].wide() == CellWide::SpacerTail {
+            let wide_x = region.left - 1;
+            if page.row_cells(ly)[left_idx - 1].has_grapheme() {
+                page.set_cell_graphemes(wide_x, ly, &[]);
+                page.update_row_extra_flags(ly);
+            }
+            let cells = page.row_cells_mut(ly);
+            cells[left_idx - 1].clear_codepoint();
+            cells[left_idx - 1].set_wide(CellWide::Narrow);
+            cells[left_idx].set_wide(CellWide::Narrow);
+        }
+
+        let right_idx = usize::from(region.right);
+        if right_idx + 1 < usize::from(self.cols)
+            && page.row_cells(ly)[right_idx].wide() == CellWide::Wide
+        {
+            if page.row_cells(ly)[right_idx].has_grapheme() {
+                page.set_cell_graphemes(region.right, ly, &[]);
+                page.update_row_extra_flags(ly);
+            }
+            let cells = page.row_cells_mut(ly);
+            cells[right_idx].clear_codepoint();
+            cells[right_idx].set_wide(CellWide::Narrow);
+            cells[right_idx + 1].set_wide(CellWide::Narrow);
+        }
+    }
+
     /// Insert `count` blank lines starting at `start_y` within `scrolling_region` (Ghostty `insertLines`).
     fn insert_lines_at(&mut self, start_y: u16, count: usize) {
         if count == 0 {
@@ -1352,10 +1403,15 @@ impl Terminal {
         let full_width = !region.has_left_right(self.cols);
         let blank = self.blank_cell();
 
-        for y in ((start_y + adjusted)..=region.bottom).rev() {
-            self.copy_row_range(y - adjusted, y, region.left, region.right, full_width);
+        if usize::from(adjusted) < rem {
+            for y in ((start_y + adjusted)..=region.bottom).rev() {
+                self.row_will_be_shifted(y);
+                self.row_will_be_shifted(y - adjusted);
+                self.copy_row_range(y - adjusted, y, region.left, region.right, full_width);
+            }
         }
         for y in start_y..(start_y + adjusted) {
+            self.row_will_be_shifted(y);
             self.clear_row_region(y, region.left, region.right, blank, full_width);
         }
 
@@ -1390,10 +1446,15 @@ impl Terminal {
         let full_width = !region.has_left_right(self.cols);
         let blank = self.blank_cell();
 
-        for y in start_y..=(region.bottom - adjusted) {
-            self.copy_row_range(y + adjusted, y, region.left, region.right, full_width);
+        if usize::from(adjusted) < rem {
+            for y in start_y..=(region.bottom - adjusted) {
+                self.row_will_be_shifted(y);
+                self.row_will_be_shifted(y + adjusted);
+                self.copy_row_range(y + adjusted, y, region.left, region.right, full_width);
+            }
         }
         for y in (region.bottom + 1 - adjusted)..=region.bottom {
+            self.row_will_be_shifted(y);
             self.clear_row_region(y, region.left, region.right, blank, full_width);
         }
 
@@ -1873,6 +1934,16 @@ impl Terminal {
         }
     }
 
+    /// In-place single-row scroll up of a full-width region `[top..=bottom]` (used by
+    /// `index()` when `top > 0`, matching Ghostty `Screen.cursorScrollRegionUp`).
+    fn scroll_region_up_one_in_place(&mut self, top: u16, bottom: u16) {
+        let blank = self.blank_cell();
+        for y in top..bottom {
+            self.copy_row_range(y + 1, y, 0, self.cols - 1, true);
+        }
+        self.clear_row_region(bottom, 0, self.cols - 1, blank, true);
+    }
+
     /// `IND`: move cursor down one line within the scrolling region, scrolling if at bottom margin.
     fn index(&mut self) {
         self.pending_wrap = false;
@@ -1889,12 +1960,14 @@ impl Terminal {
         {
             if region.top == 0 && !region.has_left_right(self.cols) {
                 self.scroll_above_into_scrollback(region.bottom);
-            } else {
+            } else if region.has_left_right(self.cols) {
                 self.delete_lines_at(region.top, 1);
+            } else {
+                self.scroll_region_up_one_in_place(region.top, region.bottom);
             }
             return;
         }
-        if self.cursor_y + 1 < self.rows {
+        if self.cursor_y < region.bottom {
             self.cursor_y += 1;
         }
     }
@@ -2294,14 +2367,14 @@ impl Terminal {
                     respect_protected,
                 );
                 for y in (self.cursor_y + 1)..self.rows {
-                    self.erase_row_range(y, 0, self.cols, true, respect_protected);
+                    self.erase_row_range(y, 0, self.cols, !respect_protected, respect_protected);
                 }
             }
             1 => {
                 // Start of display to cursor inclusive.
                 self.pending_wrap = false;
                 for y in 0..self.cursor_y {
-                    self.erase_row_range(y, 0, self.cols, true, respect_protected);
+                    self.erase_row_range(y, 0, self.cols, !respect_protected, respect_protected);
                 }
                 self.erase_row_range(
                     self.cursor_y,
@@ -2315,25 +2388,55 @@ impl Terminal {
                 // Entire active display.
                 self.pending_wrap = false;
                 for y in 0..self.rows {
-                    self.erase_row_range(y, 0, self.cols, true, respect_protected);
+                    self.erase_row_range(y, 0, self.cols, !respect_protected, respect_protected);
                 }
             }
             3 => {
-                // Erase scrollback history (keep active rows; Ghostty preserves pending_wrap).
-                let active_cells: Vec<(PackedRow, Vec<PackedCell>, StyleSet)> = (0..self.rows)
+                // Erase scrollback history (keep active rows, graphemes, and hyperlinks;
+                // Ghostty preserves pending_wrap).
+                struct ActiveRowSnapshot {
+                    row: PackedRow,
+                    cells: Vec<PackedCell>,
+                    styles: StyleSet,
+                    graphemes: Vec<(u16, Vec<u32>)>,
+                    hyperlinks: Vec<(u16, HyperlinkEntry)>,
+                }
+                let active_rows: Vec<ActiveRowSnapshot> = (0..self.rows)
                     .map(|y| {
                         let (pidx, ly) = self.locate_active_row(y);
                         let p = &self.pages[pidx];
-                        (
-                            p.row(ly).expect("row"),
-                            p.row_cells(ly).to_vec(),
-                            p.styles.clone(),
-                        )
+                        let row = p.row(ly).expect("row");
+                        let mut graphemes = Vec::new();
+                        let mut hyperlinks = Vec::new();
+                        if row.grapheme() || row.hyperlink() {
+                            for x in 0..self.cols {
+                                if let Some(g) = p.cell_graphemes(x, ly) {
+                                    graphemes.push((x, g.to_vec()));
+                                }
+                                if let Some(h) = p.cell_hyperlink(x, ly) {
+                                    hyperlinks.push((x, h.clone()));
+                                }
+                            }
+                        }
+                        ActiveRowSnapshot {
+                            row,
+                            cells: p.row_cells(ly).to_vec(),
+                            styles: p.styles.clone(),
+                            graphemes,
+                            hyperlinks,
+                        }
                     })
                     .collect();
                 let cap = PAGE_ROWS.max(self.rows);
                 let mut fresh = Page::new(self.cols, cap);
-                for (old_row, old_cells, old_styles) in active_cells {
+                for ActiveRowSnapshot {
+                    row: old_row,
+                    cells: old_cells,
+                    styles: old_styles,
+                    graphemes,
+                    hyperlinks,
+                } in active_rows
+                {
                     let ly = fresh.push_blank_row();
                     let remapped: Vec<PackedCell> = old_cells
                         .iter()
@@ -2349,6 +2452,13 @@ impl Terminal {
                         })
                         .collect();
                     fresh.row_cells_mut(ly).copy_from_slice(&remapped);
+                    for (x, suffix) in graphemes {
+                        fresh.set_cell_graphemes(x, ly, &suffix);
+                    }
+                    for (x, entry) in hyperlinks {
+                        let link_id = fresh.intern_hyperlink(entry.id.as_deref(), &entry.uri);
+                        fresh.set_cell_hyperlink(x, ly, link_id);
+                    }
                     let drow = fresh.row_mut(ly).expect("row");
                     let start = drow.cell_start() as u64;
                     drow.0 = start | (old_row.0 & !0xFFFF_FFFF) | PackedRow::DIRTY_BIT;
@@ -2466,7 +2576,7 @@ impl Terminal {
                         CellWide::Narrow | CellWide::Wide => {}
                     }
                     let cp = cell.cp();
-                    if cp == 0 {
+                    if cp == 0 || (trim && cp == 0x20) {
                         s.push(' ');
                     } else {
                         has_text = true;
@@ -2978,6 +3088,53 @@ mod tests {
         assert_eq!(
             p.cell_hyperlink_uri(3, y),
             Some(&b"https://example.com"[..])
+        );
+    }
+
+    #[test]
+    fn t1_fuzzer_regressions() {
+        // 1. SU / DL with count >= remaining lines in a top>0 region must not underflow.
+        let mut t = Terminal::new(Config::new(10, 4));
+        t.feed(b"\x1b[2;3r\x1b[10S\x1b[2;1H\x1b[10M\x1b[10L");
+
+        // 2. index() on a top>0 full-width scroll region preserves wrap on top-1 and bottom-1.
+        let mut t = Terminal::new(Config::new(5, 4));
+        t.feed(b"aaaaabbbbbccccc");
+        t.feed(b"\x1b[2;4r\x1b[4;1HdddddX");
+        let (p0, ly0) = t.resolve_active_page(0).unwrap();
+        assert!(p0.row(ly0).unwrap().wrap());
+        let (p2, ly2) = t.resolve_active_page(2).unwrap();
+        assert!(p2.row(ly2).unwrap().wrap());
+
+        // 3. ED 3 (erase scrollback) preserves graphemes and hyperlinks on active rows.
+        let mut t = Terminal::new(Config::new(10, 2));
+        t.feed(b"scroll1\r\nscroll2\r\n");
+        t.feed(b"\x1b]8;;https://ex.io\x1b\\e\xcc\x81\x1b]8;;\x1b\\");
+        t.feed(b"\x1b[3J");
+        let (p, ly) = t.resolve_active_page(1).unwrap();
+        assert_eq!(p.cell_graphemes(0, ly), Some(&[0x0301][..]));
+        assert_eq!(p.cell_hyperlink_uri(0, ly), Some(&b"https://ex.io"[..]));
+
+        // 4. Vertical shift with left/right margins splits wide chars straddling the margin.
+        let mut t = Terminal::new(Config::new(6, 3));
+        t.feed("🦀abcd".as_bytes());
+        t.feed(b"\x1b[?69h\x1b[2;5s\x1b[1T");
+        assert_eq!(t.active_cell(0, 0).unwrap().cp(), 0);
+        assert_eq!(t.active_cell(0, 0).unwrap().wide(), CellWide::Narrow);
+
+        // 5. DECSED preserves row wrap flag on protected full-row clears below cursor.
+        let mut t = Terminal::new(Config::new(5, 3));
+        t.feed(b"aaaaabbbbbcc");
+        t.feed(b"\x1b[1;1H\x1b[?0J");
+        let (p1, ly1) = t.resolve_active_page(1).unwrap();
+        assert!(p1.row(ly1).unwrap().wrap());
+
+        // 6. Plain formatter with trim=true treats space cells as blank even with combining marks.
+        let mut t = Terminal::new(Config::new(10, 2));
+        t.feed(b"a \xcc\x88b");
+        assert_eq!(
+            String::from_utf8(t.format_plain(true, false)).unwrap(),
+            "a b"
         );
     }
 }
