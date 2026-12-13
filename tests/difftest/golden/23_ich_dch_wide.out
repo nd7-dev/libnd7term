@@ -1,0 +1,23 @@
+# ghostty_commit=58deb5fb92503433c9da25047f9e7932b0ef1a2c cols=20 rows=6
+cols=20 rows=6 cursor=4,1 pending_wrap=0 scrollback=0
+--- PLAIN ---
+ab   1234🦀6789
+--- META ---
+cell 2,0: w=0 fg=- bg=- ul=- flags=0x0000 ibg=p21
+cell 3,0: w=0 fg=- bg=- ul=- flags=0x0000 ibg=p21
+cell 4,0: w=0 fg=- bg=- ul=- flags=0x0000 ibg=p21
+cell 5,0: w=0 fg=- bg=p21 ul=- flags=0x0000
+cell 6,0: w=0 fg=- bg=p21 ul=- flags=0x0000
+cell 7,0: w=0 fg=- bg=p21 ul=- flags=0x0000
+cell 8,0: w=0 fg=- bg=p21 ul=- flags=0x0000
+cell 9,0: w=1 fg=- bg=p21 ul=- flags=0x0000
+cell 10,0: w=2 fg=- bg=p21 ul=- flags=0x0000
+cell 11,0: w=0 fg=- bg=p21 ul=- flags=0x0000
+cell 12,0: w=0 fg=- bg=p21 ul=- flags=0x0000
+cell 13,0: w=0 fg=- bg=p21 ul=- flags=0x0000
+cell 14,0: w=0 fg=- bg=p21 ul=- flags=0x0000
+cell 17,0: w=0 fg=- bg=- ul=- flags=0x0000 ibg=p21
+cell 18,0: w=0 fg=- bg=- ul=- flags=0x0000 ibg=p21
+cell 19,0: w=0 fg=- bg=- ul=- flags=0x0000 ibg=p21
+cell 18,1: w=0 fg=- bg=- ul=- flags=0x0000 ibg=p21
+cell 19,1: w=0 fg=- bg=- ul=- flags=0x0000 ibg=p21

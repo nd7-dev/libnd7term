@@ -39,7 +39,19 @@ impl Rng {
 }
 
 fn gen_fuzz_stream(seed: u64, target_len: usize) -> Vec<u8> {
-    const UTF8_SAMPLES: &[&str] = &["é", "€", "α", "中", "日", "あ", "한", "🦀", "😀"];
+    const UTF8_SAMPLES: &[&str] = &[
+        "é",
+        "€",
+        "α",
+        "中",
+        "日",
+        "あ",
+        "한",
+        "🦀",
+        "😀",
+        "e\u{0301}",
+        "\u{0308}",
+    ];
     const SGR_PARAMS: &[&[u8]] = &[
         b"0",
         b"1",
@@ -119,8 +131,8 @@ fn gen_fuzz_stream(seed: u64, target_len: usize) -> Vec<u8> {
                 }
                 out.push(b'm');
             }
-            // Cursor motion & erase CSI (within S1 subset)
-            79..=89 => match rng.range(11) {
+            // Cursor motion, erase, scroll regions, and T1 insert/delete CSI
+            79..=91 => match rng.range(24) {
                 0 => {
                     let r = rng.range(10);
                     let c = rng.range(25);
@@ -162,23 +174,110 @@ fn gen_fuzz_stream(seed: u64, target_len: usize) -> Vec<u8> {
                     let mode = rng.range(4);
                     out.extend_from_slice(format!("\x1b[{mode}J").as_bytes());
                 }
-                _ => {
+                10 => {
                     let mode = rng.range(3);
                     out.extend_from_slice(format!("\x1b[{mode}K").as_bytes());
                 }
+                11 => {
+                    // DECSTBM
+                    let t = rng.range(5);
+                    let b = rng.range(8);
+                    out.extend_from_slice(format!("\x1b[{t};{b}r").as_bytes());
+                }
+                12 => {
+                    // ICH
+                    let n = rng.range(6);
+                    out.extend_from_slice(format!("\x1b[{n}@").as_bytes());
+                }
+                13 => {
+                    // DCH
+                    let n = rng.range(6);
+                    out.extend_from_slice(format!("\x1b[{n}P").as_bytes());
+                }
+                14 => {
+                    // IL
+                    let n = rng.range(5);
+                    out.extend_from_slice(format!("\x1b[{n}L").as_bytes());
+                }
+                15 => {
+                    // DL
+                    let n = rng.range(5);
+                    out.extend_from_slice(format!("\x1b[{n}M").as_bytes());
+                }
+                16 => {
+                    // ECH
+                    let n = rng.range(8);
+                    out.extend_from_slice(format!("\x1b[{n}X").as_bytes());
+                }
+                17 => {
+                    // SU / SD
+                    let n = rng.range(4);
+                    let fin = if rng.range(2) == 0 { 'S' } else { 'T' };
+                    out.extend_from_slice(format!("\x1b[{n}{fin}").as_bytes());
+                }
+                18 => {
+                    // REP
+                    let n = 1 + rng.range(5);
+                    out.extend_from_slice(format!("\x1b[{n}b").as_bytes());
+                }
+                19 => {
+                    // DECLRMM + DECSLRM
+                    if rng.range(3) == 0 {
+                        out.extend_from_slice(b"\x1b[?69l");
+                    } else {
+                        let l = 1 + rng.range(8);
+                        let r = l + 2 + rng.range(10);
+                        out.extend_from_slice(format!("\x1b[?69h\x1b[{l};{r}s").as_bytes());
+                    }
+                }
+                20 => {
+                    // DECIC / DECDC
+                    let n = rng.range(4);
+                    let fin = if rng.range(2) == 0 { '}' } else { '~' };
+                    out.extend_from_slice(format!("\x1b[{n}'{fin}").as_bytes());
+                }
+                21 => {
+                    // DECSCA + DECSED / DECSEL
+                    const SEQS: &[&[u8]] = &[
+                        b"\x1b[1\"q",
+                        b"\x1b[2\"q",
+                        b"\x1b[?0K",
+                        b"\x1b[?2K",
+                        b"\x1b[?0J",
+                    ];
+                    out.extend_from_slice(SEQS[rng.range(SEQS.len())]);
+                }
+                22 => {
+                    // IRM / DECOM / DECSTR
+                    const MODES: &[&[u8]] =
+                        &[b"\x1b[4h", b"\x1b[4l", b"\x1b[?6h", b"\x1b[?6l", b"\x1b[!p"];
+                    out.extend_from_slice(MODES[rng.range(MODES.len())]);
+                }
+                _ => {
+                    // SCOSC / SCORC
+                    if rng.range(2) == 0 {
+                        out.extend_from_slice(b"\x1b[s");
+                    } else {
+                        out.extend_from_slice(b"\x1b[u");
+                    }
+                }
             },
-            // ESC IND / NEL / RI
-            90..=93 => {
-                const ESCS: &[&[u8]] = &[b"\x1bD", b"\x1bE", b"\x1bM"];
+            // ESC IND / NEL / RI / DECSC / DECRC / DECBI / DECFI / DECALN
+            92..=95 => {
+                const ESCS: &[&[u8]] = &[
+                    b"\x1bD", b"\x1bE", b"\x1bM", b"\x1b7", b"\x1b8", b"\x1b6", b"\x1b9", b"\x1b#8",
+                ];
                 out.extend_from_slice(ESCS[rng.range(ESCS.len())]);
             }
-            // OSC (title / noop)
-            94..=96 => {
-                if rng.range(2) == 0 {
-                    out.extend_from_slice(b"\x1b]0;fuzz-title\x07");
-                } else {
-                    out.extend_from_slice(b"\x1b]2;st-title\x1b\\");
-                }
+            // OSC (title / hyperlink)
+            96..=97 => {
+                const OSCS: &[&[u8]] = &[
+                    b"\x1b]0;fuzz-title\x07",
+                    b"\x1b]2;st-title\x1b\\",
+                    b"\x1b]8;;https://example.com\x1b\\",
+                    b"\x1b]8;;\x1b\\",
+                ];
+                out.extend_from_slice(OSCS[rng.range(OSCS.len())]);
             }
             // Invalid UTF-8 & malformed / aborted CSI
             _ => match rng.range(4) {
