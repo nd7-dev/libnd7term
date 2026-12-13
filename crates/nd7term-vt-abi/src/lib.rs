@@ -11,6 +11,7 @@
 pub mod core_api;
 pub mod formatter_api;
 mod manifest;
+pub mod osc_api;
 pub mod sgr_api;
 mod stubs;
 pub mod terminal_api;

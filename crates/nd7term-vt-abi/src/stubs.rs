@@ -602,62 +602,6 @@ pub unsafe extern "C" fn ghostty_mouse_event_set_position(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_osc_command_data(
-    _command: GhosttyOscCommand,
-    _data: GhosttyOscCommandData,
-    _out: *mut core::ffi::c_void,
-) -> GhosttyResult {
-    GHOSTTY_UNSUPPORTED
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_osc_command_type(
-    _command: GhosttyOscCommand,
-) -> GhosttyOscCommandType {
-    GhosttyOscCommandType(0)
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_osc_end(
-    _parser: GhosttyOscParser,
-    _terminator: u8,
-) -> GhosttyOscCommand {
-    core::ptr::null_mut()
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_osc_free(_parser: GhosttyOscParser) {}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_osc_new(
-    _allocator: *const GhosttyAllocator,
-    _parser: *mut GhosttyOscParser,
-) -> GhosttyResult {
-    if !_parser.is_null() {
-        // SAFETY: caller passed a valid out-pointer or NULL.
-        unsafe {
-            *_parser = core::ptr::null_mut();
-        }
-    }
-    GHOSTTY_UNSUPPORTED
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_osc_next(_parser: GhosttyOscParser, _byte: u8) {}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_osc_reset(_parser: GhosttyOscParser) {}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_osc_set(
-    _parser: GhosttyOscParser,
-    _option: GhosttyOscOption,
-    _value: *const core::ffi::c_void,
-) -> GhosttyResult {
-    GHOSTTY_UNSUPPORTED
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ghostty_paste_encode(
     _data: *mut core::ffi::c_char,
     _data_len: usize,

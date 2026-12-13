@@ -1,0 +1,344 @@
+//! OSC (Operating System Command) parser with bounded memory caps.
+//!
+//! Translated from Ghostty's `src/terminal/osc.zig` at tag `vt-1.1.0`
+//! (commit `58deb5fb92503433c9da25047f9e7932b0ef1a2c`, MIT).
+//! See `THIRD_PARTY_NOTICES`.
+
+/// Inline buffer cap for standard OSC sequences (matches Ghostty `osc.zig::MAX_BUF`).
+pub const MAX_BUF: usize = 2048;
+
+/// Hard upper bound for allocating OSC payloads such as OSC 52 clipboard writes
+/// (matches Ghostty `osc.zig::MAX_ALLOCATING_BUF`).
+pub const MAX_ALLOCATING_BUF: usize = 8 * 1024 * 1024;
+
+/// How an OSC sequence was terminated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Terminator {
+    /// Terminated by ST (`ESC \` or `0x9C`).
+    St,
+    /// Terminated by BEL (`0x07`).
+    Bel,
+}
+
+impl Terminator {
+    #[inline]
+    pub const fn from_byte(byte: u8) -> Self {
+        if byte == 0x07 { Self::Bel } else { Self::St }
+    }
+}
+
+/// Parsed OSC command produced by `OscParser::end`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OscCommand {
+    /// OSC 0 or OSC 2: set window title (raw bytes; embedder/terminal decides UTF-8 policy).
+    ChangeWindowTitle(Vec<u8>),
+    /// OSC 1: set window icon name.
+    ChangeWindowIcon(Vec<u8>),
+    /// OSC 7: report current working directory.
+    ReportPwd(Vec<u8>),
+    /// OSC 8: start hyperlink (`id` optional, `uri` non-empty).
+    HyperlinkStart { id: Option<Vec<u8>>, uri: Vec<u8> },
+    /// OSC 8 with empty URI: end active hyperlink.
+    HyperlinkEnd,
+    /// OSC 22: mouse cursor shape name.
+    MouseShape(Vec<u8>),
+    /// OSC 52: clipboard read (`"?"`) or base64 write payload.
+    ClipboardContents {
+        kind: u8,
+        data: Vec<u8>,
+        terminator: Terminator,
+    },
+    /// OSC 133: semantic prompt command payload (parsed further in T4).
+    SemanticPrompt(Vec<u8>),
+    /// OSC 9 or OSC 777: desktop notification.
+    ShowDesktopNotification { title: Vec<u8>, body: Vec<u8> },
+    /// OSC 7501: program status protocol payload.
+    ProgramStatus(Vec<u8>),
+    /// Unknown OSC sequence captured when `unknown_max_bytes > 0`.
+    Unknown {
+        content: Vec<u8>,
+        truncated: bool,
+        terminator: Terminator,
+    },
+}
+
+/// Stateful, bounded-memory OSC parser matching Ghostty's `osc.Parser` contract.
+#[derive(Debug, Clone)]
+pub struct OscParser {
+    unknown_max_bytes: usize,
+    buf: Vec<u8>,
+    overflowed: bool,
+    /// Cached command storage for C ABI callers returning borrowed `GhosttyOscCommand`.
+    last_command: Option<OscCommand>,
+}
+
+impl Default for OscParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OscParser {
+    /// Create a new OSC parser with unknown-sequence capture disabled (`unknown_max_bytes = 0`).
+    pub fn new() -> Self {
+        Self {
+            unknown_max_bytes: 0,
+            buf: Vec::new(),
+            overflowed: false,
+            last_command: None,
+        }
+    }
+
+    /// Configure the maximum number of raw bytes captured for unrecognized OSC sequences.
+    /// Setting `0` disables unknown capture (the default).
+    pub fn set_unknown_max_bytes(&mut self, max_bytes: usize) {
+        self.unknown_max_bytes = max_bytes;
+    }
+
+    /// Current unknown-OSC capture byte cap (`0` = disabled).
+    pub fn unknown_max_bytes(&self) -> usize {
+        self.unknown_max_bytes
+    }
+
+    /// Reset parser state to accept a new OSC sequence.
+    pub fn reset(&mut self) {
+        self.buf.clear();
+        self.overflowed = false;
+        self.last_command = None;
+    }
+
+    /// Effective cap for the OSC number currently being accumulated.
+    #[inline]
+    fn current_cap(&self) -> usize {
+        // OSC 52 clipboard payloads may allocate up to MAX_ALLOCATING_BUF (8 MiB).
+        if self.buf.starts_with(b"52;") {
+            MAX_ALLOCATING_BUF
+        } else {
+            MAX_BUF.max(self.unknown_max_bytes)
+        }
+    }
+
+    /// Feed a single byte into the OSC parser.
+    #[inline]
+    pub fn next(&mut self, byte: u8) {
+        if self.overflowed {
+            return;
+        }
+        let cap = self.current_cap();
+        if self.buf.len() < cap {
+            self.buf.push(byte);
+        } else {
+            self.overflowed = true;
+        }
+    }
+
+    /// Feed a slice of bytes into the OSC parser.
+    pub fn next_slice(&mut self, bytes: &[u8]) {
+        if self.overflowed || bytes.is_empty() {
+            return;
+        }
+        // Check header bytes first so `52;` unlocks the allocating cap before bulk copy.
+        let mut idx = 0usize;
+        while idx < bytes.len() && self.buf.len() < 3 {
+            self.next(bytes[idx]);
+            idx += 1;
+        }
+        if self.overflowed || idx >= bytes.len() {
+            return;
+        }
+        let cap = self.current_cap();
+        let avail = cap.saturating_sub(self.buf.len());
+        let rest = &bytes[idx..];
+        if rest.len() <= avail {
+            self.buf.extend_from_slice(rest);
+        } else {
+            self.buf.extend_from_slice(&rest[..avail]);
+            self.overflowed = true;
+        }
+    }
+
+    /// Finish the current OSC sequence with the terminating byte (`0x07` for BEL, else ST)
+    /// and return the parsed `OscCommand`, if valid.
+    pub fn end(&mut self, terminator_byte: u8) -> Option<&OscCommand> {
+        let terminator = Terminator::from_byte(terminator_byte);
+        let cmd = self.parse_buffer(terminator);
+        self.last_command = cmd;
+        self.last_command.as_ref()
+    }
+
+    fn parse_buffer(&self, terminator: Terminator) -> Option<OscCommand> {
+        if self.buf.is_empty() {
+            return None;
+        }
+
+        // Split leading decimal OSC command number before first `;`.
+        let semi = self.buf.iter().position(|&b| b == b';');
+        let (num_bytes, payload) = match semi {
+            Some(pos) => (&self.buf[..pos], &self.buf[pos + 1..]),
+            None => (&self.buf[..], &[][..]),
+        };
+
+        let num = parse_u32_ascii(num_bytes);
+        match num {
+            Some(0) | Some(2) if semi.is_some() && !self.overflowed => {
+                Some(OscCommand::ChangeWindowTitle(payload.to_vec()))
+            }
+            Some(1) if semi.is_some() && !self.overflowed => {
+                Some(OscCommand::ChangeWindowIcon(payload.to_vec()))
+            }
+            Some(7) if semi.is_some() && !self.overflowed => {
+                Some(OscCommand::ReportPwd(payload.to_vec()))
+            }
+            Some(8) if semi.is_some() && !self.overflowed => parse_osc_8(payload),
+            Some(9) if semi.is_some() && !self.overflowed => {
+                // Plain OSC 9;<msg> desktop notification (ConEmu 9;1..11 handled in T4).
+                if payload.starts_with(b"1;")
+                    || payload.starts_with(b"2;")
+                    || payload.starts_with(b"3;")
+                    || payload.starts_with(b"4;")
+                    || payload == b"5"
+                {
+                    self.capture_unknown(terminator)
+                } else {
+                    Some(OscCommand::ShowDesktopNotification {
+                        title: Vec::new(),
+                        body: payload.to_vec(),
+                    })
+                }
+            }
+            Some(22) if semi.is_some() && !self.overflowed => {
+                Some(OscCommand::MouseShape(payload.to_vec()))
+            }
+            Some(52) if semi.is_some() && !self.overflowed => parse_osc_52(payload, terminator),
+            Some(133) if semi.is_some() && !self.overflowed => {
+                Some(OscCommand::SemanticPrompt(payload.to_vec()))
+            }
+            Some(777) if semi.is_some() && !self.overflowed => parse_osc_777(payload),
+            Some(7501) if semi.is_some() && !self.overflowed => {
+                Some(OscCommand::ProgramStatus(payload.to_vec()))
+            }
+            _ => self.capture_unknown(terminator),
+        }
+    }
+
+    fn capture_unknown(&self, terminator: Terminator) -> Option<OscCommand> {
+        if self.unknown_max_bytes == 0 {
+            return None;
+        }
+        let truncated = self.overflowed || self.buf.len() > self.unknown_max_bytes;
+        let len = self.buf.len().min(self.unknown_max_bytes);
+        Some(OscCommand::Unknown {
+            content: self.buf[..len].to_vec(),
+            truncated,
+            terminator,
+        })
+    }
+}
+
+fn parse_u32_ascii(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut acc: u32 = 0;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+    }
+    Some(acc)
+}
+
+fn parse_osc_8(payload: &[u8]) -> Option<OscCommand> {
+    let semi = payload.iter().position(|&b| b == b';')?;
+    let params = &payload[..semi];
+    let uri = &payload[semi + 1..];
+    if uri.is_empty() {
+        return Some(OscCommand::HyperlinkEnd);
+    }
+    let mut id = None;
+    for kv in params.split(|&b| b == b':') {
+        if let Some(val) = kv.strip_prefix(b"id=")
+            && !val.is_empty()
+        {
+            id = Some(val.to_vec());
+        }
+    }
+    Some(OscCommand::HyperlinkStart {
+        id,
+        uri: uri.to_vec(),
+    })
+}
+
+fn parse_osc_52(payload: &[u8], terminator: Terminator) -> Option<OscCommand> {
+    let semi = payload.iter().position(|&b| b == b';')?;
+    let kind_bytes = &payload[..semi];
+    let data = &payload[semi + 1..];
+    // Ghostty uses first byte of selection kind (defaulting to b'c' when empty).
+    let kind = kind_bytes.first().copied().unwrap_or(b'c');
+    Some(OscCommand::ClipboardContents {
+        kind,
+        data: data.to_vec(),
+        terminator,
+    })
+}
+
+fn parse_osc_777(payload: &[u8]) -> Option<OscCommand> {
+    let rest = payload.strip_prefix(b"notify;")?;
+    let semi = rest.iter().position(|&b| b == b';')?;
+    Some(OscCommand::ShowDesktopNotification {
+        title: rest[..semi].to_vec(),
+        body: rest[semi + 1..].to_vec(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_window_title_and_unknown_capture() {
+        let mut p = OscParser::new();
+        p.next_slice(b"0;hello");
+        assert_eq!(
+            p.end(0x07),
+            Some(&OscCommand::ChangeWindowTitle(b"hello".to_vec()))
+        );
+
+        p.reset();
+        p.next_slice(b"7400;payload");
+        assert_eq!(p.end(0x07), None);
+
+        p.set_unknown_max_bytes(8);
+        p.reset();
+        p.next_slice(b"7400;payload");
+        assert_eq!(
+            p.end(0x07),
+            Some(&OscCommand::Unknown {
+                content: b"7400;pay".to_vec(),
+                truncated: true,
+                terminator: Terminator::Bel,
+            })
+        );
+    }
+
+    #[test]
+    fn parses_osc_52_large_payload() {
+        let mut p = OscParser::new();
+        p.next_slice(b"52;c;");
+        let chunk = vec![b'A'; 4096];
+        p.next_slice(&chunk);
+        match p.end(0x1b) {
+            Some(OscCommand::ClipboardContents {
+                kind,
+                data,
+                terminator,
+            }) => {
+                assert_eq!(*kind, b'c');
+                assert_eq!(data.len(), 4096);
+                assert_eq!(*terminator, Terminator::St);
+            }
+            other => panic!("unexpected OSC 52 result: {other:?}"),
+        }
+    }
+}

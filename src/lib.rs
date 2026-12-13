@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 pub mod grid;
+pub mod osc;
 pub mod parser;
 pub mod sgr;
 pub mod stream;
