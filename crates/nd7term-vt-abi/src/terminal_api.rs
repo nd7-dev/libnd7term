@@ -8,15 +8,158 @@ use core::ffi::c_void;
 use core::mem::size_of;
 use core::ptr;
 
-use nd7term::grid::{Config, Page, Style, StyleColor, Terminal};
+use nd7term::action::Mode;
+use nd7term::grid::{
+    ColorScheme, Config, DeviceAttributes, Effects, Page, ScreenId, Style, StyleColor, Terminal,
+};
+use nd7term::modes::{ModeTag, default_configurable};
 use nd7term::stream::{BoundarySet, EndReason, Introducer, StringKind};
 
 use crate::core_api::ghostty_alloc;
 use crate::types::*;
 
+/// C ABI callback table stored on each `TerminalHandle`.
+#[derive(Clone, Copy)]
+pub(crate) struct CCallbacks {
+    userdata: *mut c_void,
+    write_pty: Option<GhosttyTerminalWritePtyFn>,
+    bell: Option<GhosttyTerminalBellFn>,
+    enquiry: Option<GhosttyTerminalEnquiryFn>,
+    xtversion: Option<GhosttyTerminalXtversionFn>,
+    device_attributes: Option<GhosttyTerminalDeviceAttributesFn>,
+    color_scheme: Option<GhosttyTerminalColorSchemeFn>,
+    clipboard_read: Option<GhosttyTerminalClipboardReadFn>,
+}
+
+impl Default for CCallbacks {
+    fn default() -> Self {
+        Self {
+            userdata: ptr::null_mut(),
+            write_pty: None,
+            bell: None,
+            enquiry: None,
+            xtversion: None,
+            device_attributes: None,
+            color_scheme: None,
+            clipboard_read: None,
+        }
+    }
+}
+
+impl CCallbacks {
+    #[inline]
+    fn has_any(&self) -> bool {
+        self.write_pty.is_some()
+            || self.bell.is_some()
+            || self.enquiry.is_some()
+            || self.xtversion.is_some()
+            || self.device_attributes.is_some()
+            || self.color_scheme.is_some()
+            || self.clipboard_read.is_some()
+    }
+}
+
+struct CAbiEffects {
+    terminal: GhosttyTerminal,
+    cbs: CCallbacks,
+}
+
+impl Effects for CAbiEffects {
+    fn write_pty(&mut self, bytes: &[u8]) {
+        if let Some(cb) = self.cbs.write_pty {
+            // SAFETY: Invoking caller-registered C callback with borrowed slice.
+            unsafe {
+                cb(
+                    self.terminal,
+                    self.cbs.userdata,
+                    bytes.as_ptr(),
+                    bytes.len(),
+                )
+            };
+        }
+    }
+
+    fn has_write_pty(&self) -> bool {
+        self.cbs.write_pty.is_some()
+    }
+
+    fn xtversion(&mut self) -> Option<String> {
+        let cb = self.cbs.xtversion?;
+        // SAFETY: Invoking caller-registered C callback; returned slice is valid until callback returns.
+        let s = unsafe { cb(self.terminal, self.cbs.userdata) };
+        if s.ptr.is_null() || s.len == 0 {
+            return None;
+        }
+        // SAFETY: Callback contract guarantees `s.ptr` is readable for `s.len` bytes.
+        let slice = unsafe { core::slice::from_raw_parts(s.ptr, s.len) };
+        Some(String::from_utf8_lossy(slice).into_owned())
+    }
+
+    fn device_attributes(&mut self) -> Option<DeviceAttributes> {
+        let Some(cb) = self.cbs.device_attributes else {
+            return Some(DeviceAttributes::default());
+        };
+        // SAFETY: `GhosttyDeviceAttributes` is a POD C struct; zero-init matches Ghostty.
+        let mut raw: GhosttyDeviceAttributes = unsafe { core::mem::zeroed() };
+        // SAFETY: Invoking caller-registered C callback with writable `raw`.
+        let ok = unsafe { cb(self.terminal, self.cbs.userdata, &mut raw) };
+        if !ok {
+            return Some(DeviceAttributes::default());
+        }
+        let count = raw.primary.num_features.min(raw.primary.features.len());
+        Some(DeviceAttributes {
+            primary_conformance_level: raw.primary.conformance_level,
+            primary_features: raw.primary.features[..count].to_vec(),
+            secondary_device_type: raw.secondary.device_type,
+            secondary_firmware_version: raw.secondary.firmware_version,
+            secondary_rom_cartridge: raw.secondary.rom_cartridge,
+            tertiary_unit_id: raw.tertiary.unit_id,
+        })
+    }
+
+    fn enquiry(&mut self) -> Option<Vec<u8>> {
+        let cb = self.cbs.enquiry?;
+        // SAFETY: Invoking caller-registered C callback.
+        let s = unsafe { cb(self.terminal, self.cbs.userdata) };
+        if s.ptr.is_null() || s.len == 0 {
+            return None;
+        }
+        // SAFETY: Callback contract guarantees `s.ptr` is readable for `s.len` bytes.
+        let slice = unsafe { core::slice::from_raw_parts(s.ptr, s.len) };
+        Some(slice.to_vec())
+    }
+
+    fn color_scheme(&mut self) -> Option<ColorScheme> {
+        let cb = self.cbs.color_scheme?;
+        let mut out = GHOSTTY_COLOR_SCHEME_LIGHT;
+        // SAFETY: Invoking caller-registered C callback with writable `out`.
+        let ok = unsafe { cb(self.terminal, self.cbs.userdata, &mut out) };
+        if !ok {
+            return None;
+        }
+        match out {
+            GHOSTTY_COLOR_SCHEME_DARK => Some(ColorScheme::Dark),
+            GHOSTTY_COLOR_SCHEME_LIGHT => Some(ColorScheme::Light),
+            _ => None,
+        }
+    }
+
+    fn bell(&mut self) {
+        if let Some(cb) = self.cbs.bell {
+            // SAFETY: Invoking caller-registered C callback.
+            unsafe { cb(self.terminal, self.cbs.userdata) };
+        }
+    }
+
+    fn has_clipboard_read(&self) -> bool {
+        self.cbs.clipboard_read.is_some()
+    }
+}
+
 /// Internal handle backing `GhosttyTerminal`.
 pub(crate) struct TerminalHandle {
     pub(crate) term: Terminal,
+    pub(crate) cbs: CCallbacks,
 }
 
 pub(crate) fn style_to_c(s: Style) -> GhosttyStyle {
@@ -68,6 +211,7 @@ pub unsafe extern "C" fn ghostty_terminal_new(
     }
     let boxed = Box::new(TerminalHandle {
         term: Terminal::new(Config::new(cols, rows)),
+        cbs: CCallbacks::default(),
     });
     let raw = Box::into_raw(boxed).cast::<GhosttyTerminalImpl>();
     // SAFETY: Caller guarantees `terminal` is writable when non-null.
@@ -106,7 +250,15 @@ pub unsafe extern "C" fn ghostty_terminal_vt_write(
     let handle = unsafe { &mut *terminal.cast::<TerminalHandle>() };
     // SAFETY: Caller guarantees `data` is valid for `len` bytes.
     let bytes = unsafe { core::slice::from_raw_parts(data, len) };
-    handle.term.feed(bytes);
+    if handle.cbs.has_any() {
+        let mut effects = CAbiEffects {
+            terminal,
+            cbs: handle.cbs,
+        };
+        handle.term.feed_with_effects(bytes, &mut effects);
+    } else {
+        handle.term.feed(bytes);
+    }
 }
 
 /// Reset the terminal to its initial state (matching `RIS` / `ghostty_terminal_reset`).
@@ -156,13 +308,25 @@ pub unsafe extern "C" fn ghostty_terminal_get(
                 *out.cast::<bool>() = term.pending_wrap();
             }
             GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN => {
-                *out.cast::<GhosttyTerminalScreen>() = GHOSTTY_TERMINAL_SCREEN_PRIMARY;
+                *out.cast::<GhosttyTerminalScreen>() = match term.active_screen() {
+                    ScreenId::Primary => GHOSTTY_TERMINAL_SCREEN_PRIMARY,
+                    ScreenId::Alternate => GHOSTTY_TERMINAL_SCREEN_ALTERNATE,
+                };
             }
             GHOSTTY_TERMINAL_DATA_CURSOR_VISIBLE => {
                 *out.cast::<bool>() = term.cursor_visible();
             }
+            GHOSTTY_TERMINAL_DATA_KITTY_KEYBOARD_FLAGS => {
+                *out.cast::<u8>() = term.kitty_keyboard_flags();
+            }
             GHOSTTY_TERMINAL_DATA_CURSOR_SGR_STYLE => {
                 *out.cast::<GhosttyStyle>() = style_to_c(term.cursor_sgr_style());
+            }
+            GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING => {
+                *out.cast::<bool>() = term.get_mode(Mode::MouseEventX10)
+                    || term.get_mode(Mode::MouseEventNormal)
+                    || term.get_mode(Mode::MouseEventButton)
+                    || term.get_mode(Mode::MouseEventAny);
             }
             GHOSTTY_TERMINAL_DATA_TOTAL_ROWS => *out.cast::<usize>() = term.total_rows(),
             GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS => {
@@ -171,6 +335,16 @@ pub unsafe extern "C" fn ghostty_terminal_get(
             GHOSTTY_TERMINAL_DATA_VT_GROUND => *out.cast::<bool>() = term.is_vt_ground(),
             GHOSTTY_TERMINAL_DATA_CONTINUATION_MAX_BYTES => {
                 *out.cast::<usize>() = term.continuation_max_bytes();
+            }
+            GHOSTTY_TERMINAL_DATA_MODE => {
+                let cfg = out.cast::<GhosttyTerminalModeConfig>();
+                let Some(mode) = ModeTag::from_packed((*cfg).mode).to_mode() else {
+                    return GHOSTTY_INVALID_VALUE;
+                };
+                (*cfg).value = term.get_mode(mode);
+            }
+            GHOSTTY_TERMINAL_DATA_MODIFY_OTHER_KEYS_STATE_2 => {
+                *out.cast::<bool>() = term.modify_other_keys_2();
             }
             GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS => return GHOSTTY_UNSUPPORTED,
             GHOSTTY_TERMINAL_DATA_MEMORY_USAGE => {
@@ -646,6 +820,108 @@ pub unsafe extern "C" fn ghostty_terminal_set(
     let handle = unsafe { &mut *terminal.cast::<TerminalHandle>() };
 
     match option {
+        GHOSTTY_TERMINAL_OPT_USERDATA => {
+            handle.cbs.userdata = value.cast_mut();
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_TERMINAL_OPT_WRITE_PTY => {
+            handle.cbs.write_pty = if value.is_null() {
+                None
+            } else {
+                // SAFETY: Caller passes a `GhosttyTerminalWritePtyFn` function pointer.
+                let cb = unsafe {
+                    core::mem::transmute::<*const c_void, GhosttyTerminalWritePtyFn>(value)
+                };
+                Some(cb)
+            };
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_TERMINAL_OPT_BELL => {
+            handle.cbs.bell = if value.is_null() {
+                None
+            } else {
+                // SAFETY: Caller passes a `GhosttyTerminalBellFn` function pointer.
+                let cb =
+                    unsafe { core::mem::transmute::<*const c_void, GhosttyTerminalBellFn>(value) };
+                Some(cb)
+            };
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_TERMINAL_OPT_ENQUIRY => {
+            handle.cbs.enquiry = if value.is_null() {
+                None
+            } else {
+                // SAFETY: Caller passes a `GhosttyTerminalEnquiryFn` function pointer.
+                let cb = unsafe {
+                    core::mem::transmute::<*const c_void, GhosttyTerminalEnquiryFn>(value)
+                };
+                Some(cb)
+            };
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_TERMINAL_OPT_XTVERSION => {
+            handle.cbs.xtversion = if value.is_null() {
+                None
+            } else {
+                // SAFETY: Caller passes a `GhosttyTerminalXtversionFn` function pointer.
+                let cb = unsafe {
+                    core::mem::transmute::<*const c_void, GhosttyTerminalXtversionFn>(value)
+                };
+                Some(cb)
+            };
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_TERMINAL_OPT_DEVICE_ATTRIBUTES => {
+            handle.cbs.device_attributes = if value.is_null() {
+                None
+            } else {
+                // SAFETY: Caller passes a `GhosttyTerminalDeviceAttributesFn` function pointer.
+                let cb = unsafe {
+                    core::mem::transmute::<*const c_void, GhosttyTerminalDeviceAttributesFn>(value)
+                };
+                Some(cb)
+            };
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_TERMINAL_OPT_COLOR_SCHEME => {
+            handle.cbs.color_scheme = if value.is_null() {
+                None
+            } else {
+                // SAFETY: Caller passes a `GhosttyTerminalColorSchemeFn` function pointer.
+                let cb = unsafe {
+                    core::mem::transmute::<*const c_void, GhosttyTerminalColorSchemeFn>(value)
+                };
+                Some(cb)
+            };
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_TERMINAL_OPT_MODE => {
+            if value.is_null() {
+                return GHOSTTY_INVALID_VALUE;
+            }
+            // SAFETY: `MODE` takes `*const GhosttyTerminalModeConfig`.
+            let cfg = unsafe { *value.cast::<GhosttyTerminalModeConfig>() };
+            let Some(mode) = ModeTag::from_packed(cfg.mode).to_mode() else {
+                return GHOSTTY_INVALID_VALUE;
+            };
+            handle.term.set_mode_bit(mode, cfg.value);
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_TERMINAL_OPT_MODE_DEFAULT => {
+            if value.is_null() {
+                return GHOSTTY_INVALID_VALUE;
+            }
+            // SAFETY: `MODE_DEFAULT` takes `*const GhosttyTerminalModeConfig`.
+            let cfg = unsafe { *value.cast::<GhosttyTerminalModeConfig>() };
+            let Some(mode) = ModeTag::from_packed(cfg.mode).to_mode() else {
+                return GHOSTTY_INVALID_VALUE;
+            };
+            if !default_configurable(mode) {
+                return GHOSTTY_INVALID_VALUE;
+            }
+            handle.term.set_mode_default(mode, cfg.value);
+            GHOSTTY_SUCCESS
+        }
         GHOSTTY_TERMINAL_OPT_CONTINUATION_MAX_BYTES => {
             let max_bytes = if value.is_null() {
                 0
@@ -717,7 +993,18 @@ pub unsafe extern "C" fn ghostty_terminal_vt_write_until(
         unsafe { core::slice::from_raw_parts(data, len) }
     };
 
-    let Some(stop) = handle.term.feed_until(input, requested) else {
+    let stop_opt = if handle.cbs.has_any() {
+        let mut effects = CAbiEffects {
+            terminal,
+            cbs: handle.cbs,
+        };
+        handle
+            .term
+            .feed_until_with_effects(input, requested, &mut effects)
+    } else {
+        handle.term.feed_until(input, requested)
+    };
+    let Some(stop) = stop_opt else {
         let mut res = zeroed;
         res.consumed = len;
         // SAFETY: `out` has `out_size` writable bytes.
