@@ -18,6 +18,15 @@ pub const PAGE_ROWS: u16 = 256;
 /// Default maximum scrollback pages in the S1 prototype (byte cap lands in T3).
 pub const DEFAULT_MAX_SCROLLBACK_PAGES: usize = 64;
 
+/// Maximum suffix codepoints stored per cell in a grapheme cluster (matching Ghostty's cap).
+pub const MAX_GRAPHEME_SUFFIX_LEN: usize = 64;
+
+/// Maximum OSC 8 hyperlink URI length stored per page (matching Ghostty's cap).
+pub const MAX_HYPERLINK_URI_LEN: usize = 2048;
+
+/// Maximum distinct interned hyperlinks per page (prevents unbounded growth).
+pub const MAX_PAGE_HYPERLINKS: usize = 65_535;
+
 /// Style color representation matching `GhosttyStyleColor`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum StyleColor {
@@ -94,6 +103,10 @@ pub struct PackedCell(pub u64);
 
 impl PackedCell {
     pub const EMPTY: Self = Self(0);
+    const PROTECTED_BIT: u64 = 1 << 44;
+    const HYPERLINK_BIT: u64 = 1 << 45;
+    const SEMANTIC_SHIFT: u32 = 46;
+    const SEMANTIC_MASK: u64 = 0x3 << Self::SEMANTIC_SHIFT;
 
     #[inline]
     pub const fn codepoint(cp: u32, style_id: u16, wide: CellWide) -> Self {
@@ -162,6 +175,74 @@ impl PackedCell {
     pub fn set_wide(&mut self, wide: CellWide) {
         self.0 = (self.0 & !(0x3u64 << 42)) | (((wide as u8) as u64) << 42);
     }
+
+    #[inline]
+    pub const fn has_grapheme(self) -> bool {
+        self.content_tag() == 1
+    }
+
+    #[inline]
+    pub fn set_grapheme(&mut self, v: bool) {
+        if self.content_tag() <= 1 {
+            if v {
+                self.0 |= 1;
+            } else {
+                self.0 &= !1;
+            }
+        }
+    }
+
+    #[inline]
+    pub const fn is_protected(self) -> bool {
+        (self.0 & Self::PROTECTED_BIT) != 0
+    }
+
+    #[inline]
+    pub fn set_protected(&mut self, v: bool) {
+        if v {
+            self.0 |= Self::PROTECTED_BIT;
+        } else {
+            self.0 &= !Self::PROTECTED_BIT;
+        }
+    }
+
+    #[inline]
+    pub const fn with_protected(self, v: bool) -> Self {
+        if v {
+            Self(self.0 | Self::PROTECTED_BIT)
+        } else {
+            Self(self.0 & !Self::PROTECTED_BIT)
+        }
+    }
+
+    #[inline]
+    pub const fn has_hyperlink(self) -> bool {
+        (self.0 & Self::HYPERLINK_BIT) != 0
+    }
+
+    #[inline]
+    pub fn set_hyperlink(&mut self, v: bool) {
+        if v {
+            self.0 |= Self::HYPERLINK_BIT;
+        } else {
+            self.0 &= !Self::HYPERLINK_BIT;
+        }
+    }
+
+    #[inline]
+    pub const fn semantic_content(self) -> u8 {
+        ((self.0 & Self::SEMANTIC_MASK) >> Self::SEMANTIC_SHIFT) as u8
+    }
+
+    #[inline]
+    pub fn set_semantic_content(&mut self, v: u8) {
+        self.0 = (self.0 & !Self::SEMANTIC_MASK) | (((v & 0x3) as u64) << Self::SEMANTIC_SHIFT);
+    }
+
+    #[inline]
+    pub const fn has_text(self) -> bool {
+        self.content_tag() <= 1 && self.cp() != 0
+    }
 }
 
 /// Packed 64-bit row metadata matching `GhosttyRow`'s exact bit layout:
@@ -180,7 +261,11 @@ pub struct PackedRow(pub u64);
 impl PackedRow {
     const WRAP_BIT: u64 = 1 << 32;
     const WRAP_CONT_BIT: u64 = 1 << 33;
+    const GRAPHEME_BIT: u64 = 1 << 34;
     const STYLED_BIT: u64 = 1 << 35;
+    const HYPERLINK_BIT: u64 = 1 << 36;
+    const SEMANTIC_PROMPT_SHIFT: u32 = 37;
+    const SEMANTIC_PROMPT_MASK: u64 = 0x3 << Self::SEMANTIC_PROMPT_SHIFT;
     const DIRTY_BIT: u64 = 1 << 40;
 
     #[inline]
@@ -227,12 +312,56 @@ impl PackedRow {
     }
 
     #[inline]
+    pub const fn grapheme(self) -> bool {
+        (self.0 & Self::GRAPHEME_BIT) != 0
+    }
+
+    #[inline]
+    pub fn set_grapheme(&mut self, v: bool) {
+        if v {
+            self.0 |= Self::GRAPHEME_BIT;
+        } else {
+            self.0 &= !Self::GRAPHEME_BIT;
+        }
+    }
+
+    #[inline]
+    pub const fn styled(self) -> bool {
+        (self.0 & Self::STYLED_BIT) != 0
+    }
+
+    #[inline]
     pub fn set_styled(&mut self, v: bool) {
         if v {
             self.0 |= Self::STYLED_BIT;
         } else {
             self.0 &= !Self::STYLED_BIT;
         }
+    }
+
+    #[inline]
+    pub const fn hyperlink(self) -> bool {
+        (self.0 & Self::HYPERLINK_BIT) != 0
+    }
+
+    #[inline]
+    pub fn set_hyperlink(&mut self, v: bool) {
+        if v {
+            self.0 |= Self::HYPERLINK_BIT;
+        } else {
+            self.0 &= !Self::HYPERLINK_BIT;
+        }
+    }
+
+    #[inline]
+    pub const fn semantic_prompt(self) -> u8 {
+        ((self.0 & Self::SEMANTIC_PROMPT_MASK) >> Self::SEMANTIC_PROMPT_SHIFT) as u8
+    }
+
+    #[inline]
+    pub fn set_semantic_prompt(&mut self, v: u8) {
+        self.0 = (self.0 & !Self::SEMANTIC_PROMPT_MASK)
+            | (((v & 0x3) as u64) << Self::SEMANTIC_PROMPT_SHIFT);
     }
 
     #[inline]
@@ -297,11 +426,19 @@ impl StyleSet {
     }
 }
 
-/// Self-contained heap-allocated page of terminal rows, cells, and styles.
+/// Interned OSC 8 hyperlink entry stored inside a [`Page`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct HyperlinkEntry {
+    pub id: Option<Box<[u8]>>,
+    pub uri: Box<[u8]>,
+}
+
+/// Self-contained heap-allocated page of terminal rows, cells, styles, graphemes,
+/// and hyperlinks.
 ///
 /// Stored as `Box<Page>` inside `Terminal` so its address stays stable across
 /// `VecDeque` growth, allowing `nd7term-vt-abi` to expose a raw `*const Page`
-/// in `GhosttyGridRef.node`.
+/// in `GhosttyGridRef.node` (ADR-0005).
 #[derive(Debug)]
 pub struct Page {
     cols: u16,
@@ -309,6 +446,14 @@ pub struct Page {
     rows: Vec<PackedRow>,
     cells: Vec<PackedCell>,
     styles: StyleSet,
+    /// Per-cell suffix codepoints for grapheme clusters (`content_tag == 1`),
+    /// keyed by flat cell index (`row.cell_start() + x`). Capped at `MAX_GRAPHEME_SUFFIX_LEN`.
+    graphemes: HashMap<usize, Vec<u32>>,
+    /// Per-page interned OSC 8 hyperlink table (`index 0` is reserved for "no hyperlink").
+    hyperlinks: Vec<HyperlinkEntry>,
+    hyperlink_index: HashMap<HyperlinkEntry, u32>,
+    /// Per-cell hyperlink ID (`1..`), keyed by flat cell index.
+    cell_hyperlinks: HashMap<usize, u32>,
 }
 
 impl Page {
@@ -321,6 +466,13 @@ impl Page {
             rows: Vec::with_capacity(usize::from(rows_cap)),
             cells: vec![PackedCell::EMPTY; total_cells],
             styles: StyleSet::new(),
+            graphemes: HashMap::new(),
+            hyperlinks: vec![HyperlinkEntry {
+                id: None,
+                uri: Box::new([]),
+            }],
+            hyperlink_index: HashMap::new(),
+            cell_hyperlinks: HashMap::new(),
         })
     }
 
@@ -397,6 +549,204 @@ impl Page {
     #[inline]
     pub fn style(&self, id: u16) -> Style {
         self.styles.get(id)
+    }
+
+    #[inline]
+    fn flat_index(&self, x: u16, y: u16) -> Option<usize> {
+        if x >= self.cols {
+            return None;
+        }
+        let row = self.rows.get(usize::from(y))?;
+        Some(row.cell_start() + usize::from(x))
+    }
+
+    /// Return the suffix codepoints of a grapheme cell at `(x, y)`, if any.
+    #[inline]
+    pub fn cell_graphemes(&self, x: u16, y: u16) -> Option<&[u32]> {
+        let idx = self.flat_index(x, y)?;
+        let cell = *self.cells.get(idx)?;
+        if !cell.has_grapheme() {
+            return None;
+        }
+        self.graphemes.get(&idx).map(Vec::as_slice)
+    }
+
+    /// Append a trailing codepoint to the grapheme cluster at `(x, y)` (capped at
+    /// [`MAX_GRAPHEME_SUFFIX_LEN`]). Returns `true` if appended.
+    pub fn append_grapheme(&mut self, x: u16, y: u16, cp: u32) -> bool {
+        let Some(idx) = self.flat_index(x, y) else {
+            return false;
+        };
+        if self.cells[idx].content_tag() > 1 || self.cells[idx].cp() == 0 {
+            return false;
+        }
+        let entry = self.graphemes.entry(idx).or_default();
+        if entry.len() >= MAX_GRAPHEME_SUFFIX_LEN {
+            return false;
+        }
+        entry.push(cp);
+        self.cells[idx].set_grapheme(true);
+        self.rows[usize::from(y)].set_grapheme(true);
+        true
+    }
+
+    /// Replace the grapheme suffix list at `(x, y)` (used when moving/cloning cells).
+    pub fn set_cell_graphemes(&mut self, x: u16, y: u16, suffix: &[u32]) {
+        let Some(idx) = self.flat_index(x, y) else {
+            return;
+        };
+        if suffix.is_empty() {
+            self.graphemes.remove(&idx);
+            self.cells[idx].set_grapheme(false);
+        } else {
+            let capped = &suffix[..suffix.len().min(MAX_GRAPHEME_SUFFIX_LEN)];
+            self.graphemes.insert(idx, capped.to_vec());
+            self.cells[idx].set_grapheme(true);
+            self.rows[usize::from(y)].set_grapheme(true);
+        }
+    }
+
+    /// Intern an OSC 8 hyperlink `(id, uri)` in this page, returning its non-zero ID
+    /// (or `0` if `uri` is empty/too long or the page hyperlink table is full).
+    pub fn intern_hyperlink(&mut self, id: Option<&[u8]>, uri: &[u8]) -> u32 {
+        if uri.is_empty() || uri.len() > MAX_HYPERLINK_URI_LEN {
+            return 0;
+        }
+        let key = HyperlinkEntry {
+            id: id.filter(|b| !b.is_empty()).map(|b| b.into()),
+            uri: uri.into(),
+        };
+        if let Some(&existing) = self.hyperlink_index.get(&key) {
+            return existing;
+        }
+        if self.hyperlinks.len() > MAX_PAGE_HYPERLINKS {
+            return 0;
+        }
+        let link_id = self.hyperlinks.len() as u32;
+        self.hyperlinks.push(key.clone());
+        self.hyperlink_index.insert(key, link_id);
+        link_id
+    }
+
+    /// Associate a cell at `(x, y)` with an interned hyperlink ID (or clear if `0`).
+    pub fn set_cell_hyperlink(&mut self, x: u16, y: u16, link_id: u32) {
+        let Some(idx) = self.flat_index(x, y) else {
+            return;
+        };
+        if link_id == 0 {
+            self.cell_hyperlinks.remove(&idx);
+            self.cells[idx].set_hyperlink(false);
+        } else {
+            self.cell_hyperlinks.insert(idx, link_id);
+            self.cells[idx].set_hyperlink(true);
+            self.rows[usize::from(y)].set_hyperlink(true);
+        }
+    }
+
+    /// Read the hyperlink entry (if any) attached to `(x, y)`.
+    #[inline]
+    pub fn cell_hyperlink(&self, x: u16, y: u16) -> Option<&HyperlinkEntry> {
+        let idx = self.flat_index(x, y)?;
+        let cell = *self.cells.get(idx)?;
+        if !cell.has_hyperlink() {
+            return None;
+        }
+        let &link_id = self.cell_hyperlinks.get(&idx)?;
+        self.hyperlinks.get(link_id as usize)
+    }
+
+    /// Read the raw hyperlink URI bytes attached to `(x, y)`, if any.
+    #[inline]
+    pub fn cell_hyperlink_uri(&self, x: u16, y: u16) -> Option<&[u8]> {
+        self.cell_hyperlink(x, y).map(|e| e.uri.as_ref())
+    }
+
+    /// Clear side-table metadata (grapheme suffix and hyperlink) for a single cell
+    /// if its bit flags indicate any is present. Zero-cost on plain cells.
+    #[inline]
+    pub fn clear_cell_extras(&mut self, x: u16, y: u16) {
+        let Some(idx) = self.flat_index(x, y) else {
+            return;
+        };
+        let cell = self.cells[idx];
+        if cell.has_grapheme() {
+            self.graphemes.remove(&idx);
+        }
+        if cell.has_hyperlink() {
+            self.cell_hyperlinks.remove(&idx);
+        }
+    }
+
+    /// Clear side-table metadata for `start_x..end_x` in row `y` if the row has
+    /// any grapheme or hyperlink flag set. Zero-cost on plain rows.
+    pub fn clear_row_extras(&mut self, y: u16, start_x: u16, end_x: u16) {
+        let Some(&row) = self.rows.get(usize::from(y)) else {
+            return;
+        };
+        if !row.grapheme() && !row.hyperlink() {
+            return;
+        }
+        let start = row.cell_start();
+        let s = usize::from(start_x.min(self.cols));
+        let e = usize::from(end_x.min(self.cols));
+        for col in s..e {
+            let idx = start + col;
+            if row.grapheme() && self.cells[idx].has_grapheme() {
+                self.graphemes.remove(&idx);
+            }
+            if row.hyperlink() && self.cells[idx].has_hyperlink() {
+                self.cell_hyperlinks.remove(&idx);
+            }
+        }
+    }
+
+    /// Recompute `row.grapheme` and `row.hyperlink` flags from the row's cells.
+    pub fn update_row_extra_flags(&mut self, y: u16) {
+        let Some(&row) = self.rows.get(usize::from(y)) else {
+            return;
+        };
+        if !row.grapheme() && !row.hyperlink() {
+            return;
+        }
+        let start = row.cell_start();
+        let cells = &self.cells[start..start + usize::from(self.cols)];
+        let any_g = cells.iter().any(|c| c.has_grapheme());
+        let any_h = cells.iter().any(|c| c.has_hyperlink());
+        self.rows[usize::from(y)].set_grapheme(any_g);
+        self.rows[usize::from(y)].set_hyperlink(any_h);
+    }
+
+    /// Move a cell (including its grapheme suffix and hyperlink) from `(src_x, y)` to `(dst_x, y)`
+    /// within the same row, clearing any previous extras at `(dst_x, y)`.
+    pub fn move_cell_within_row(&mut self, y: u16, src_x: u16, dst_x: u16) {
+        if src_x == dst_x {
+            return;
+        }
+        let Some(src_idx) = self.flat_index(src_x, y) else {
+            return;
+        };
+        let Some(dst_idx) = self.flat_index(dst_x, y) else {
+            return;
+        };
+        let dst_old = self.cells[dst_idx];
+        if dst_old.has_grapheme() {
+            self.graphemes.remove(&dst_idx);
+        }
+        if dst_old.has_hyperlink() {
+            self.cell_hyperlinks.remove(&dst_idx);
+        }
+        let cell = self.cells[src_idx];
+        self.cells[dst_idx] = cell;
+        if cell.has_grapheme()
+            && let Some(g) = self.graphemes.remove(&src_idx)
+        {
+            self.graphemes.insert(dst_idx, g);
+        }
+        if cell.has_hyperlink()
+            && let Some(h) = self.cell_hyperlinks.remove(&src_idx)
+        {
+            self.cell_hyperlinks.insert(dst_idx, h);
+        }
     }
 }
 
@@ -1154,7 +1504,7 @@ impl Terminal {
                 let mut has_text = false;
                 let mut last_non_empty = 0usize;
 
-                for &cell in cells {
+                for (col_idx, &cell) in cells.iter().enumerate() {
                     match cell.wide() {
                         CellWide::SpacerTail | CellWide::SpacerHead => continue,
                         CellWide::Narrow | CellWide::Wide => {}
@@ -1166,6 +1516,13 @@ impl Terminal {
                         has_text = true;
                         let ch = char::from_u32(cp).unwrap_or('\u{FFFD}');
                         s.push(ch);
+                        if cell.has_grapheme()
+                            && let Some(suffix) = page.cell_graphemes(col_idx as u16, ly)
+                        {
+                            for &gcp in suffix {
+                                s.push(char::from_u32(gcp).unwrap_or('\u{FFFD}'));
+                            }
+                        }
                         last_non_empty = s.len();
                     }
                 }
@@ -1625,5 +1982,52 @@ mod tests {
         t.feed(b"\x1b[1;1H\x1bM");
         let (p, ly) = t.resolve_active_page(2).unwrap();
         assert!(!p.row(ly).unwrap().wrap());
+    }
+
+    #[test]
+    fn page_graphemes_hyperlinks_and_protection_respect_bounds() {
+        let mut p = Page::new(10, 4);
+        let y = p.push_blank_row();
+        p.row_cells_mut(y)[0] =
+            PackedCell::codepoint(b'e' as u32, 0, CellWide::Narrow).with_protected(true);
+        assert!(p.cell(0, y).unwrap().is_protected());
+        assert!(p.append_grapheme(0, y, 0x0301));
+        assert!(p.cell(0, y).unwrap().has_grapheme());
+        assert!(p.row(y).unwrap().grapheme());
+        assert_eq!(p.cell_graphemes(0, y), Some(&[0x0301][..]));
+
+        // Cap grapheme suffix length at MAX_GRAPHEME_SUFFIX_LEN.
+        for _ in 0..100 {
+            let _ = p.append_grapheme(0, y, 0x0302);
+        }
+        assert_eq!(
+            p.cell_graphemes(0, y).unwrap().len(),
+            MAX_GRAPHEME_SUFFIX_LEN
+        );
+
+        let link_id = p.intern_hyperlink(Some(b"id1"), b"https://example.com");
+        assert_ne!(link_id, 0);
+        assert_eq!(
+            p.intern_hyperlink(Some(b"id1"), b"https://example.com"),
+            link_id
+        );
+        p.set_cell_hyperlink(0, y, link_id);
+        assert!(p.cell(0, y).unwrap().has_hyperlink());
+        assert!(p.row(y).unwrap().hyperlink());
+        assert_eq!(
+            p.cell_hyperlink_uri(0, y),
+            Some(&b"https://example.com"[..])
+        );
+
+        // Moving within a row migrates both grapheme and hyperlink metadata.
+        p.move_cell_within_row(y, 0, 3);
+        assert_eq!(
+            p.cell_graphemes(3, y).unwrap().len(),
+            MAX_GRAPHEME_SUFFIX_LEN
+        );
+        assert_eq!(
+            p.cell_hyperlink_uri(3, y),
+            Some(&b"https://example.com"[..])
+        );
     }
 }

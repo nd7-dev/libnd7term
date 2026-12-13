@@ -451,28 +451,35 @@ pub unsafe extern "C" fn ghostty_grid_ref_graphemes(
         unsafe { *out_written = 0 };
         return GHOSTTY_SUCCESS;
     }
-    if buf.is_null() || buf_len < 1 {
+    let suffix = page.cell_graphemes(gref.x, gref.y).unwrap_or(&[]);
+    let total = 1 + suffix.len();
+    if buf.is_null() || buf_len < total {
         // SAFETY: Caller guarantees `out_written` is writable.
-        unsafe { *out_written = 1 };
+        unsafe { *out_written = total };
         return GHOSTTY_OUT_OF_SPACE;
     }
-    // SAFETY: Caller guarantees `buf` has space for at least 1 `u32` and `out_written` is writable.
+    // SAFETY: Caller guarantees `buf` has space for at least `total` `u32` values
+    // and `out_written` is writable.
     unsafe {
         *buf = cp;
-        *out_written = 1;
+        if !suffix.is_empty() {
+            core::ptr::copy_nonoverlapping(suffix.as_ptr(), buf.add(1), suffix.len());
+        }
+        *out_written = total;
     }
     GHOSTTY_SUCCESS
 }
 
-/// Read the hyperlink URI at a `GhosttyGridRef` (always empty in S1).
+/// Read the hyperlink URI at a `GhosttyGridRef`.
 ///
 /// # Safety
-/// `ref_` must be valid; `out_written` must be non-null and writable.
+/// `ref_` must be valid; `out_written` must be non-null and writable;
+/// `buf` must have space for `buf_len` bytes when non-null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ghostty_grid_ref_hyperlink_uri(
     ref_: *const GhosttyGridRef,
-    _buf: *mut u8,
-    _buf_len: usize,
+    buf: *mut u8,
+    buf_len: usize,
     out_written: *mut usize,
 ) -> GhosttyResult {
     if ref_.is_null() || out_written.is_null() {
@@ -483,8 +490,24 @@ pub unsafe extern "C" fn ghostty_grid_ref_hyperlink_uri(
     if gref.node.is_null() {
         return GHOSTTY_INVALID_VALUE;
     }
-    // SAFETY: Caller guarantees `out_written` is writable.
-    unsafe { *out_written = 0 };
+    // SAFETY: `gref.node` points to a live `Box<Page>`.
+    let page = unsafe { &*gref.node.cast::<Page>() };
+    let Some(uri) = page.cell_hyperlink_uri(gref.x, gref.y) else {
+        // SAFETY: Caller guarantees `out_written` is writable.
+        unsafe { *out_written = 0 };
+        return GHOSTTY_SUCCESS;
+    };
+    if buf.is_null() || buf_len < uri.len() {
+        // SAFETY: Caller guarantees `out_written` is writable.
+        unsafe { *out_written = uri.len() };
+        return GHOSTTY_OUT_OF_SPACE;
+    }
+    // SAFETY: Caller guarantees `buf` has space for at least `uri.len()` bytes
+    // and `out_written` is writable.
+    unsafe {
+        core::ptr::copy_nonoverlapping(uri.as_ptr(), buf, uri.len());
+        *out_written = uri.len();
+    }
     GHOSTTY_SUCCESS
 }
 
