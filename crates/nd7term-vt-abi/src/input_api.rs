@@ -12,6 +12,9 @@ use nd7term::action::Mode;
 use nd7term::clipboard::is_text_mime;
 use nd7term::focus::{self, FocusEvent};
 use nd7term::grid::{MouseEventMode, MouseFormat};
+use nd7term::key::{
+    self, Key, KeyAction, KeyEncoderOptions, KeyEvent, KeyWin32, OptionAsAlt, kitty_key_bits,
+};
 use nd7term::mouse::{
     MouseAction, MouseButton, MouseEncoder, MouseEncoderSize, MouseEvent, MousePosition,
 };
@@ -792,6 +795,573 @@ pub unsafe extern "C" fn ghostty_mouse_encoder_encode(
     }
     if buf.is_null() || buf_len < encoded.len() {
         enc.restore_last_cell(prev_last_cell);
+        return GHOSTTY_OUT_OF_SPACE;
+    }
+    // SAFETY: `buf` is non-null and `buf_len >= encoded.len()`.
+    unsafe { ptr::copy_nonoverlapping(encoded.as_ptr(), buf, encoded.len()) };
+    GHOSTTY_SUCCESS
+}
+
+// ===========================================================================
+// Key event & key encoder C ABI
+// ===========================================================================
+
+struct KeyEventHandle {
+    action: KeyAction,
+    key: Key,
+    mods: u16,
+    consumed_mods: u16,
+    composing: bool,
+    utf8_ptr: *const u8,
+    utf8_len: usize,
+    unshifted_codepoint: u32,
+    win32: KeyWin32,
+}
+
+impl Default for KeyEventHandle {
+    fn default() -> Self {
+        Self {
+            action: KeyAction::Press,
+            key: Key::Unidentified,
+            mods: 0,
+            consumed_mods: 0,
+            composing: false,
+            utf8_ptr: b"".as_ptr(),
+            utf8_len: 0,
+            unshifted_codepoint: 0,
+            win32: KeyWin32::default(),
+        }
+    }
+}
+
+struct KeyEncoderHandle {
+    opts: KeyEncoderOptions,
+}
+
+/// Allocate a new key event handle.
+///
+/// # Safety
+/// `event` must be valid writable storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_key_event_new(
+    _allocator: *const GhosttyAllocator,
+    event: *mut GhosttyKeyEvent,
+) -> GhosttyResult {
+    if event.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    let handle = Box::new(KeyEventHandle::default());
+    // SAFETY: Caller guarantees `event` is valid writable storage.
+    unsafe { *event = Box::into_raw(handle).cast() };
+    GHOSTTY_SUCCESS
+}
+
+/// Free a key event handle (NULL is a no-op).
+///
+/// # Safety
+/// `event` must be NULL or a handle returned by `ghostty_key_event_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_key_event_free(event: GhosttyKeyEvent) {
+    if event.is_null() {
+        return;
+    }
+    // SAFETY: `event` was allocated with `Box::into_raw` in `ghostty_key_event_new`.
+    unsafe { drop(Box::from_raw(event.cast::<KeyEventHandle>())) };
+}
+
+/// Set the key action on a key event.
+///
+/// # Safety
+/// `event` must be NULL or a valid `GhosttyKeyEvent`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_key_event_set_action(
+    event: GhosttyKeyEvent,
+    action: GhosttyKeyAction,
+) -> GhosttyResult {
+    if event.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    let Some(act) = KeyAction::from_i32(action.0) else {
+        return GHOSTTY_INVALID_VALUE;
+    };
+    // SAFETY: `event` is non-null and valid.
+    unsafe { (*event.cast::<KeyEventHandle>()).action = act };
+    GHOSTTY_SUCCESS
+}
+
+/// Get the key action from a key event (returns `RELEASE` if NULL).
+///
+/// # Safety
+/// `event` must be NULL or a valid `GhosttyKeyEvent`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_key_event_get_action(event: GhosttyKeyEvent) -> GhosttyKeyAction {
+    if event.is_null() {
+        return GHOSTTY_KEY_ACTION_RELEASE;
+    }
+    // SAFETY: `event` is non-null and valid.
+    GhosttyKeyAction(unsafe { (*event.cast::<KeyEventHandle>()).action } as i32)
+}
+
+/// Set the physical key on a key event.
+///
+/// # Safety
+/// `event` must be NULL or a valid `GhosttyKeyEvent`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_key_event_set_key(
+    event: GhosttyKeyEvent,
+    key_val: GhosttyKey,
+) -> GhosttyResult {
+    if event.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    let Some(k) = Key::from_i32(key_val.0) else {
+        return GHOSTTY_INVALID_VALUE;
+    };
+    // SAFETY: `event` is non-null and valid.
+    unsafe { (*event.cast::<KeyEventHandle>()).key = k };
+    GHOSTTY_SUCCESS
+}
+
+/// Get the physical key from a key event (returns `UNIDENTIFIED` if NULL).
+///
+/// # Safety
+/// `event` must be NULL or a valid `GhosttyKeyEvent`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_key_event_get_key(event: GhosttyKeyEvent) -> GhosttyKey {
+    if event.is_null() {
+        return GHOSTTY_KEY_UNIDENTIFIED;
+    }
+    // SAFETY: `event` is non-null and valid.
+    GhosttyKey(unsafe { (*event.cast::<KeyEventHandle>()).key } as i32)
+}
+
+/// Set active modifiers on a key event.
+///
+/// # Safety
+/// `event` must be NULL or a valid `GhosttyKeyEvent`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_key_event_set_mods(
+    event: GhosttyKeyEvent,
+    mods: GhosttyMods,
+) -> GhosttyResult {
+    if event.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    // SAFETY: `event` is non-null and valid.
+    unsafe { (*event.cast::<KeyEventHandle>()).mods = mods };
+    GHOSTTY_SUCCESS
+}
+
+/// Get active modifiers from a key event (returns `0` if NULL).
+///
+/// # Safety
+/// `event` must be NULL or a valid `GhosttyKeyEvent`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_key_event_get_mods(event: GhosttyKeyEvent) -> GhosttyMods {
+    if event.is_null() {
+        return 0;
+    }
+    // SAFETY: `event` is non-null and valid.
+    unsafe { (*event.cast::<KeyEventHandle>()).mods }
+}
+
+/// Set consumed modifiers on a key event.
+///
+/// # Safety
+/// `event` must be NULL or a valid `GhosttyKeyEvent`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_key_event_set_consumed_mods(
+    event: GhosttyKeyEvent,
+    consumed_mods: GhosttyMods,
+) -> GhosttyResult {
+    if event.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    // SAFETY: `event` is non-null and valid.
+    unsafe { (*event.cast::<KeyEventHandle>()).consumed_mods = consumed_mods };
+    GHOSTTY_SUCCESS
+}
+
+/// Get consumed modifiers from a key event (returns `0` if NULL).
+///
+/// # Safety
+/// `event` must be NULL or a valid `GhosttyKeyEvent`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_key_event_get_consumed_mods(
+    event: GhosttyKeyEvent,
+) -> GhosttyMods {
+    if event.is_null() {
+        return 0;
+    }
+    // SAFETY: `event` is non-null and valid.
+    unsafe { (*event.cast::<KeyEventHandle>()).consumed_mods }
+}
+
+/// Set IME composing state on a key event.
+///
+/// # Safety
+/// `event` must be NULL or a valid `GhosttyKeyEvent`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_key_event_set_composing(
+    event: GhosttyKeyEvent,
+    composing: bool,
+) -> GhosttyResult {
+    if event.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    // SAFETY: `event` is non-null and valid.
+    unsafe { (*event.cast::<KeyEventHandle>()).composing = composing };
+    GHOSTTY_SUCCESS
+}
+
+/// Get IME composing state from a key event (returns `false` if NULL).
+///
+/// # Safety
+/// `event` must be NULL or a valid `GhosttyKeyEvent`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_key_event_get_composing(event: GhosttyKeyEvent) -> bool {
+    if event.is_null() {
+        return false;
+    }
+    // SAFETY: `event` is non-null and valid.
+    unsafe { (*event.cast::<KeyEventHandle>()).composing }
+}
+
+/// Set borrowed UTF-8 text on a key event (zero length clears the text without reading `ptr`).
+///
+/// # Safety
+/// `event` must be NULL or valid; if `utf8.len > 0`, `utf8.ptr` must stay valid until replaced or freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_key_event_set_utf8(
+    event: GhosttyKeyEvent,
+    utf8: GhosttyString,
+) -> GhosttyResult {
+    if event.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    // SAFETY: `event` is non-null and valid.
+    let h = unsafe { &mut *event.cast::<KeyEventHandle>() };
+    if utf8.len == 0 {
+        h.utf8_ptr = b"".as_ptr();
+        h.utf8_len = 0;
+    } else {
+        h.utf8_ptr = utf8.ptr;
+        h.utf8_len = utf8.len;
+    }
+    GHOSTTY_SUCCESS
+}
+
+/// Get borrowed UTF-8 text from a key event (non-NULL empty string if NULL or unset).
+///
+/// # Safety
+/// `event` must be NULL or a valid `GhosttyKeyEvent`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_key_event_get_utf8(event: GhosttyKeyEvent) -> GhosttyString {
+    if event.is_null() {
+        return GhosttyString {
+            ptr: b"".as_ptr(),
+            len: 0,
+        };
+    }
+    // SAFETY: `event` is non-null and valid.
+    let h = unsafe { &*event.cast::<KeyEventHandle>() };
+    GhosttyString {
+        ptr: h.utf8_ptr,
+        len: h.utf8_len,
+    }
+}
+
+/// Set the unshifted Unicode codepoint on a key event (truncated to 21 bits).
+///
+/// # Safety
+/// `event` must be NULL or a valid `GhosttyKeyEvent`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_key_event_set_unshifted_codepoint(
+    event: GhosttyKeyEvent,
+    codepoint: u32,
+) -> GhosttyResult {
+    if event.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    // SAFETY: `event` is non-null and valid.
+    unsafe { (*event.cast::<KeyEventHandle>()).unshifted_codepoint = codepoint & 0x1F_FFFF };
+    GHOSTTY_SUCCESS
+}
+
+/// Get the unshifted Unicode codepoint from a key event (`0` if NULL).
+///
+/// # Safety
+/// `event` must be NULL or a valid `GhosttyKeyEvent`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_key_event_get_unshifted_codepoint(event: GhosttyKeyEvent) -> u32 {
+    if event.is_null() {
+        return 0;
+    }
+    // SAFETY: `event` is non-null and valid.
+    unsafe { (*event.cast::<KeyEventHandle>()).unshifted_codepoint }
+}
+
+/// Set Windows layout-aware key metadata on a key event.
+///
+/// # Safety
+/// `event` must be NULL or a valid `GhosttyKeyEvent`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_key_event_set_win32(
+    event: GhosttyKeyEvent,
+    win32: GhosttyKeyEventWin32,
+) -> GhosttyResult {
+    if event.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    if win32.virtual_key > 0xFF || win32.scan_code > 0xFF {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    // SAFETY: `event` is non-null and valid.
+    unsafe {
+        (*event.cast::<KeyEventHandle>()).win32 = KeyWin32 {
+            virtual_key: win32.virtual_key,
+            scan_code: win32.scan_code,
+            extended: win32.extended,
+            has_unicode_char: win32.has_unicode_char,
+            unicode_char: win32.unicode_char,
+        };
+    }
+    GHOSTTY_SUCCESS
+}
+
+/// Get Windows layout-aware key metadata from a key event (zeroed if NULL).
+///
+/// # Safety
+/// `event` must be NULL or a valid `GhosttyKeyEvent`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_key_event_get_win32(
+    event: GhosttyKeyEvent,
+) -> GhosttyKeyEventWin32 {
+    if event.is_null() {
+        return GhosttyKeyEventWin32 {
+            virtual_key: 0,
+            scan_code: 0,
+            extended: false,
+            has_unicode_char: false,
+            unicode_char: 0,
+        };
+    }
+    // SAFETY: `event` is non-null and valid.
+    let w = unsafe { (*event.cast::<KeyEventHandle>()).win32 };
+    GhosttyKeyEventWin32 {
+        virtual_key: w.virtual_key,
+        scan_code: w.scan_code,
+        extended: w.extended,
+        has_unicode_char: w.has_unicode_char,
+        unicode_char: w.unicode_char,
+    }
+}
+
+/// Allocate a new key encoder handle.
+///
+/// # Safety
+/// `encoder` must be valid writable storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_key_encoder_new(
+    _allocator: *const GhosttyAllocator,
+    encoder: *mut GhosttyKeyEncoder,
+) -> GhosttyResult {
+    if encoder.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    let handle = Box::new(KeyEncoderHandle {
+        opts: KeyEncoderOptions::default(),
+    });
+    // SAFETY: Caller guarantees `encoder` is valid writable storage.
+    unsafe { *encoder = Box::into_raw(handle).cast() };
+    GHOSTTY_SUCCESS
+}
+
+/// Free a key encoder handle (NULL is a no-op).
+///
+/// # Safety
+/// `encoder` must be NULL or a handle returned by `ghostty_key_encoder_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_key_encoder_free(encoder: GhosttyKeyEncoder) {
+    if encoder.is_null() {
+        return;
+    }
+    // SAFETY: `encoder` was allocated with `Box::into_raw` in `ghostty_key_encoder_new`.
+    unsafe { drop(Box::from_raw(encoder.cast::<KeyEncoderHandle>())) };
+}
+
+/// Set an option on a key encoder (NULL `value` resets that option to its default).
+///
+/// # Safety
+/// `encoder` must be valid when non-null; `value` must point to the documented type for `option`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_key_encoder_set(
+    encoder: GhosttyKeyEncoder,
+    option: GhosttyKeyEncoderOption,
+    value: *const c_void,
+) -> GhosttyResult {
+    match option {
+        GHOSTTY_KEY_ENCODER_OPT_INVALID => return GHOSTTY_INVALID_VALUE,
+        GHOSTTY_KEY_ENCODER_OPT_CURSOR_KEY_APPLICATION
+        | GHOSTTY_KEY_ENCODER_OPT_KEYPAD_KEY_APPLICATION
+        | GHOSTTY_KEY_ENCODER_OPT_IGNORE_KEYPAD_WITH_NUMLOCK
+        | GHOSTTY_KEY_ENCODER_OPT_ALT_ESC_PREFIX
+        | GHOSTTY_KEY_ENCODER_OPT_MODIFY_OTHER_KEYS_STATE_2
+        | GHOSTTY_KEY_ENCODER_OPT_KITTY_FLAGS
+        | GHOSTTY_KEY_ENCODER_OPT_MACOS_OPTION_AS_ALT
+        | GHOSTTY_KEY_ENCODER_OPT_BACKARROW_KEY_MODE
+        | GHOSTTY_KEY_ENCODER_OPT_WIN32_INPUT => {}
+        _ => return GHOSTTY_UNSUPPORTED,
+    }
+    if encoder.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    // SAFETY: `encoder` is non-null and valid.
+    let opts = unsafe { &mut (*encoder.cast::<KeyEncoderHandle>()).opts };
+    let defaults = KeyEncoderOptions::default();
+
+    if value.is_null() {
+        match option {
+            GHOSTTY_KEY_ENCODER_OPT_CURSOR_KEY_APPLICATION => {
+                opts.cursor_key_application = defaults.cursor_key_application;
+            }
+            GHOSTTY_KEY_ENCODER_OPT_KEYPAD_KEY_APPLICATION => {
+                opts.keypad_key_application = defaults.keypad_key_application;
+            }
+            GHOSTTY_KEY_ENCODER_OPT_IGNORE_KEYPAD_WITH_NUMLOCK => {
+                opts.ignore_keypad_with_numlock = defaults.ignore_keypad_with_numlock;
+            }
+            GHOSTTY_KEY_ENCODER_OPT_ALT_ESC_PREFIX => {
+                opts.alt_esc_prefix = defaults.alt_esc_prefix;
+            }
+            GHOSTTY_KEY_ENCODER_OPT_MODIFY_OTHER_KEYS_STATE_2 => {
+                opts.modify_other_keys_state_2 = defaults.modify_other_keys_state_2;
+            }
+            GHOSTTY_KEY_ENCODER_OPT_KITTY_FLAGS => {
+                opts.kitty_flags = defaults.kitty_flags;
+            }
+            GHOSTTY_KEY_ENCODER_OPT_MACOS_OPTION_AS_ALT => {
+                opts.macos_option_as_alt = defaults.macos_option_as_alt;
+            }
+            GHOSTTY_KEY_ENCODER_OPT_BACKARROW_KEY_MODE => {
+                opts.backarrow_key_mode = defaults.backarrow_key_mode;
+            }
+            GHOSTTY_KEY_ENCODER_OPT_WIN32_INPUT => {
+                opts.win32_input = defaults.win32_input;
+            }
+            _ => unreachable!(),
+        }
+        return GHOSTTY_SUCCESS;
+    }
+
+    match option {
+        GHOSTTY_KEY_ENCODER_OPT_CURSOR_KEY_APPLICATION => {
+            // SAFETY: Caller guarantees `value` points to `bool`.
+            opts.cursor_key_application = unsafe { *value.cast::<bool>() };
+        }
+        GHOSTTY_KEY_ENCODER_OPT_KEYPAD_KEY_APPLICATION => {
+            // SAFETY: Caller guarantees `value` points to `bool`.
+            opts.keypad_key_application = unsafe { *value.cast::<bool>() };
+        }
+        GHOSTTY_KEY_ENCODER_OPT_IGNORE_KEYPAD_WITH_NUMLOCK => {
+            // SAFETY: Caller guarantees `value` points to `bool`.
+            opts.ignore_keypad_with_numlock = unsafe { *value.cast::<bool>() };
+        }
+        GHOSTTY_KEY_ENCODER_OPT_ALT_ESC_PREFIX => {
+            // SAFETY: Caller guarantees `value` points to `bool`.
+            opts.alt_esc_prefix = unsafe { *value.cast::<bool>() };
+        }
+        GHOSTTY_KEY_ENCODER_OPT_MODIFY_OTHER_KEYS_STATE_2 => {
+            // SAFETY: Caller guarantees `value` points to `bool`.
+            opts.modify_other_keys_state_2 = unsafe { *value.cast::<bool>() };
+        }
+        GHOSTTY_KEY_ENCODER_OPT_KITTY_FLAGS => {
+            // SAFETY: Caller guarantees `value` points to `u8`.
+            opts.kitty_flags = unsafe { *value.cast::<u8>() } & kitty_key_bits::MASK;
+        }
+        GHOSTTY_KEY_ENCODER_OPT_MACOS_OPTION_AS_ALT => {
+            // SAFETY: Caller guarantees `value` points to `GhosttyOptionAsAlt`.
+            let raw = unsafe { *value.cast::<GhosttyOptionAsAlt>() };
+            let Some(v) = OptionAsAlt::from_i32(raw.0) else {
+                return GHOSTTY_INVALID_VALUE;
+            };
+            opts.macos_option_as_alt = v;
+        }
+        GHOSTTY_KEY_ENCODER_OPT_BACKARROW_KEY_MODE => {
+            // SAFETY: Caller guarantees `value` points to `bool`.
+            opts.backarrow_key_mode = unsafe { *value.cast::<bool>() };
+        }
+        GHOSTTY_KEY_ENCODER_OPT_WIN32_INPUT => {
+            // SAFETY: Caller guarantees `value` points to `bool`.
+            opts.win32_input = unsafe { *value.cast::<bool>() };
+        }
+        _ => unreachable!(),
+    }
+    GHOSTTY_SUCCESS
+}
+
+/// Synchronize key encoder options from a terminal's active mode/protocol state.
+///
+/// # Safety
+/// `encoder` and `terminal` must be valid handles when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_key_encoder_set_from_terminal(
+    encoder: GhosttyKeyEncoder,
+    terminal: GhosttyTerminal,
+) -> GhosttyResult {
+    if encoder.is_null() || terminal.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    // SAFETY: Both handles are non-null and valid.
+    let enc = unsafe { &mut *encoder.cast::<KeyEncoderHandle>() };
+    // SAFETY: `terminal` is non-null and valid.
+    let term = unsafe { &(*terminal.cast::<TerminalHandle>()).term };
+    enc.opts = KeyEncoderOptions::from_terminal(term);
+    GHOSTTY_SUCCESS
+}
+
+/// Encode a key event into `buf` using `encoder`.
+///
+/// # Safety
+/// `encoder`, `event`, and `out_written` must be valid; `buf` must be writable for `buf_len` bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_key_encoder_encode(
+    encoder: GhosttyKeyEncoder,
+    event: GhosttyKeyEvent,
+    buf: *mut u8,
+    buf_len: usize,
+    out_written: *mut usize,
+) -> GhosttyResult {
+    if encoder.is_null() || event.is_null() || out_written.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    // SAFETY: `encoder` is non-null and valid.
+    let opts = unsafe { (*encoder.cast::<KeyEncoderHandle>()).opts };
+    // SAFETY: `event` is non-null and valid.
+    let h = unsafe { &*event.cast::<KeyEventHandle>() };
+    let utf8: &[u8] = if h.utf8_len == 0 || h.utf8_ptr.is_null() {
+        b""
+    } else {
+        // SAFETY: Caller guarantees `utf8_ptr` remains readable for `utf8_len` bytes.
+        unsafe { core::slice::from_raw_parts(h.utf8_ptr, h.utf8_len) }
+    };
+    let ev = KeyEvent {
+        action: h.action,
+        key: h.key,
+        mods: h.mods,
+        consumed_mods: h.consumed_mods,
+        composing: h.composing,
+        utf8,
+        unshifted_codepoint: h.unshifted_codepoint,
+        win32: h.win32,
+    };
+    let encoded = key::encode(&ev, &opts);
+    // SAFETY: Caller guarantees `out_written` is valid writable storage.
+    unsafe { *out_written = encoded.len() };
+    if encoded.is_empty() {
+        return GHOSTTY_SUCCESS;
+    }
+    if buf.is_null() || buf_len < encoded.len() {
         return GHOSTTY_OUT_OF_SPACE;
     }
     // SAFETY: `buf` is non-null and `buf_len >= encoded.len()`.

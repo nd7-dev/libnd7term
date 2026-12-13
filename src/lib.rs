@@ -15,6 +15,8 @@ pub mod clipboard;
 pub mod color;
 pub mod focus;
 pub mod grid;
+pub mod key;
+mod key_table;
 pub mod modes;
 pub mod mouse;
 pub mod osc;
