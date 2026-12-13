@@ -233,7 +233,6 @@ c_abi::terminal::kitty_clipboard_write_via_c_effects
 c_abi::terminal::mode_2048_enable_and_disable_use_c_callbacks
 c_abi::terminal::mode_2048_enable_tolerates_missing_c_callbacks
 c_abi::terminal::pwd_changed_without_callback_is_silent
-c_abi::terminal::reset
 c_abi::terminal::resize
 c_abi::terminal::resize_disables_synchronized_output
 c_abi::terminal::resize_in_band_report_without_write_pty_callback

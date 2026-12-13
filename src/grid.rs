@@ -8,7 +8,9 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use crate::action::{Action, ActionHandler, ActionStream, SetAttributes};
+use crate::action::{
+    Action, ActionHandler, ActionStream, CursorStyle, Margin, Mode, ProtectedMode, SetAttributes,
+};
 use crate::sgr::{Attribute as SgrAttribute, Rgb as SgrRgb};
 use crate::stream::{BoundarySet, Stop};
 use crate::unicode::{GraphemeBreak, codepoint_width, properties as unicode_properties};
@@ -769,8 +771,74 @@ impl Config {
     }
 }
 
+/// 0-indexed inclusive scrolling region margins (`DECSTBM` + `DECSLRM`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrollingRegion {
+    pub top: u16,
+    pub bottom: u16,
+    pub left: u16,
+    pub right: u16,
+}
+
+impl ScrollingRegion {
+    #[inline]
+    pub const fn full(cols: u16, rows: u16) -> Self {
+        Self {
+            top: 0,
+            bottom: rows.saturating_sub(1),
+            left: 0,
+            right: cols.saturating_sub(1),
+        }
+    }
+
+    #[inline]
+    pub const fn has_left_right(&self, cols: u16) -> bool {
+        self.left > 0 || self.right < cols.saturating_sub(1)
+    }
+
+    #[inline]
+    pub const fn contains(&self, x: u16, y: u16) -> bool {
+        x >= self.left && x <= self.right && y >= self.top && y <= self.bottom
+    }
+}
+
+/// Saved cursor state for `DECSC` / `DECRC` (`ESC 7` / `ESC 8`) and `SCOSC` / `SCORC`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SavedCursor {
+    x: u16,
+    y: u16,
+    style: Style,
+    protected: bool,
+    pending_wrap: bool,
+    origin: bool,
+}
+
+/// Subset of terminal modes needed by T1 screen operations (full mode table lands in T2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CoreModes {
+    wraparound: bool,
+    origin: bool,
+    insert: bool,
+    linefeed: bool,
+    enable_left_and_right_margin: bool,
+    cursor_visible: bool,
+}
+
+impl Default for CoreModes {
+    fn default() -> Self {
+        Self {
+            wraparound: true,
+            origin: false,
+            insert: false,
+            linefeed: false,
+            enable_left_and_right_margin: false,
+            cursor_visible: true,
+        }
+    }
+}
+
 /// Headless VT terminal with page-based scrollback, SGR, graphemes, hyperlinks,
-/// and plain formatting.
+/// scroll regions, insert/delete, protection, and plain formatting.
 pub struct Terminal {
     cols: u16,
     rows: u16,
@@ -780,8 +848,14 @@ pub struct Terminal {
     cursor_x: u16,
     cursor_y: u16,
     pending_wrap: bool,
-    cursor_visible: bool,
     cursor_style: Style,
+    cursor_shape: CursorStyle,
+    cursor_protected: bool,
+    protected_mode: ProtectedMode,
+    saved_cursor: Option<SavedCursor>,
+    scrolling_region: ScrollingRegion,
+    modes: CoreModes,
+    previous_char: Option<char>,
     active_hyperlink: Option<HyperlinkEntry>,
     dirty_rows: Vec<u64>,
     stream: ActionStream,
@@ -809,8 +883,14 @@ impl Terminal {
             cursor_x: 0,
             cursor_y: 0,
             pending_wrap: false,
-            cursor_visible: true,
             cursor_style: Style::default(),
+            cursor_shape: CursorStyle::Default,
+            cursor_protected: false,
+            protected_mode: ProtectedMode::Off,
+            saved_cursor: None,
+            scrolling_region: ScrollingRegion::full(cols, rows),
+            modes: CoreModes::default(),
+            previous_char: None,
             active_hyperlink: None,
             dirty_rows: vec![0; dirty_words],
             stream: ActionStream::new(),
@@ -854,12 +934,60 @@ impl Terminal {
 
     #[inline]
     pub fn cursor_visible(&self) -> bool {
-        self.cursor_visible
+        self.modes.cursor_visible
     }
 
     #[inline]
     pub fn cursor_sgr_style(&self) -> Style {
         self.cursor_style
+    }
+
+    #[inline]
+    pub fn cursor_shape(&self) -> CursorStyle {
+        self.cursor_shape
+    }
+
+    #[inline]
+    pub fn scrolling_region(&self) -> ScrollingRegion {
+        self.scrolling_region
+    }
+
+    /// Perform a full terminal reset (`RIS`, `ESC c`, and `ghostty_terminal_reset`).
+    pub fn full_reset(&mut self) {
+        let page_cap = PAGE_ROWS.max(self.rows);
+        let mut page = Page::new(self.cols, page_cap);
+        for _ in 0..self.rows {
+            page.push_blank_row();
+        }
+        self.pages.clear();
+        self.pages.push_back(page);
+        self.total_rows = usize::from(self.rows);
+        self.cursor_x = 0;
+        self.cursor_y = 0;
+        self.pending_wrap = false;
+        self.cursor_style = Style::default();
+        self.cursor_shape = CursorStyle::Default;
+        self.cursor_protected = false;
+        self.protected_mode = ProtectedMode::Off;
+        self.saved_cursor = None;
+        self.scrolling_region = ScrollingRegion::full(self.cols, self.rows);
+        self.modes = CoreModes::default();
+        self.previous_char = None;
+        self.active_hyperlink = None;
+        for y in 0..self.rows {
+            self.mark_active_dirty(y);
+        }
+    }
+
+    /// Perform a soft terminal reset (`DECSTR`, `CSI ! p`).
+    pub fn soft_reset(&mut self) {
+        self.modes = CoreModes::default();
+        self.scrolling_region = ScrollingRegion::full(self.cols, self.rows);
+        self.cursor_style = Style::default();
+        self.cursor_shape = CursorStyle::Default;
+        self.cursor_protected = false;
+        self.protected_mode = ProtectedMode::Off;
+        self.saved_cursor = None;
     }
 
     #[inline]
@@ -1086,83 +1214,754 @@ impl Terminal {
         }
     }
 
-    /// Scroll the active area down by `n` rows (inserting blank lines at the top of active area).
-    fn scroll_down(&mut self, n: u16) {
-        let count = n.min(self.rows);
-        if count == 0 {
-            return;
-        }
-        let blank = self.blank_cell();
-        // Shift rows downward within active area.
-        for y in (count..self.rows).rev() {
-            let src_y = y - count;
-            let (sp, sly) = self.locate_active_row(src_y);
-            let (dp, dly) = self.locate_active_row(y);
-            let src_row = self.pages[sp].row(sly).expect("src row");
-            let mut src_cells: Vec<PackedCell> = self.pages[sp].row_cells(sly).to_vec();
-            if sp != dp {
-                let src_styles: Vec<Option<Style>> = src_cells
-                    .iter()
-                    .map(|c| {
-                        let sid = c.style_id();
-                        if sid != 0 {
-                            Some(self.pages[sp].styles.get(sid))
-                        } else {
-                            None
-                        }
+    /// Copy a slice of cells `[left..=right]` (with style, grapheme, and hyperlink remapping)
+    /// from active row `src_y` to active row `dst_y`.
+    fn copy_row_range(&mut self, src_y: u16, dst_y: u16, left: u16, right: u16, full_width: bool) {
+        let (sp, sly) = self.locate_active_row(src_y);
+        let (dp, dly) = self.locate_active_row(dst_y);
+        let l = usize::from(left);
+        let r_excl = usize::from(right) + 1;
+
+        let src_row = self.pages[sp].row(sly).expect("src row");
+        let mut src_cells: Vec<PackedCell> = self.pages[sp].row_cells(sly)[l..r_excl].to_vec();
+        let src_extras: Vec<(Option<Vec<u32>>, Option<HyperlinkEntry>)> =
+            if src_row.grapheme() || src_row.hyperlink() {
+                (left..=right)
+                    .map(|x| {
+                        let g = self.pages[sp].cell_graphemes(x, sly).map(|s| s.to_vec());
+                        let h = self.pages[sp].cell_hyperlink(x, sly).cloned();
+                        (g, h)
                     })
-                    .collect();
-                let dst_page = &mut self.pages[dp];
-                for (cell, st) in src_cells.iter_mut().zip(src_styles) {
-                    if let Some(style) = st {
-                        let new_sid = dst_page.intern_style(style);
-                        let cleared = cell.0 & !(0xFFFFu64 << 26);
-                        cell.0 = cleared | ((new_sid as u64) << 26);
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+        if sp != dp {
+            let src_styles: Vec<Option<Style>> = src_cells
+                .iter()
+                .map(|c| {
+                    let sid = c.style_id();
+                    if sid != 0 {
+                        Some(self.pages[sp].styles.get(sid))
+                    } else {
+                        None
                     }
+                })
+                .collect();
+            let dst_page = &mut self.pages[dp];
+            for (cell, st) in src_cells.iter_mut().zip(src_styles) {
+                if let Some(style) = st {
+                    let new_sid = dst_page.intern_style(style);
+                    let cleared = cell.0 & !(0xFFFFu64 << 26);
+                    cell.0 = cleared | ((new_sid as u64) << 26);
                 }
             }
-            let dst_page = &mut self.pages[dp];
-            dst_page.row_cells_mut(dly).copy_from_slice(&src_cells);
+        }
+
+        let dst_page = &mut self.pages[dp];
+        dst_page.clear_row_extras(dly, left, right + 1);
+        dst_page.row_cells_mut(dly)[l..r_excl].copy_from_slice(&src_cells);
+        if !src_extras.is_empty() {
+            for (offset, (g, h)) in src_extras.into_iter().enumerate() {
+                let x = left + offset as u16;
+                if let Some(suffix) = g {
+                    dst_page.set_cell_graphemes(x, dly, &suffix);
+                }
+                if let Some(entry) = h {
+                    let link_id = dst_page.intern_hyperlink(entry.id.as_deref(), &entry.uri);
+                    dst_page.set_cell_hyperlink(x, dly, link_id);
+                }
+            }
+        }
+        if full_width {
             let drow = dst_page.row_mut(dly).expect("dst row");
             let start = drow.cell_start() as u64;
             drow.0 = start | (src_row.0 & !0xFFFF_FFFF) | PackedRow::DIRTY_BIT;
-            self.mark_active_dirty(y);
+        } else {
+            dst_page.update_row_extra_flags(dly);
+            let drow = dst_page.row_mut(dly).expect("dst row");
+            if src_row.styled() {
+                drow.set_styled(true);
+            }
+            drow.set_dirty(true);
         }
-        // Clear top `count` rows.
-        for y in 0..count {
-            let (dp, dly) = self.locate_active_row(y);
-            let dst_page = &mut self.pages[dp];
-            dst_page.row_cells_mut(dly).fill(blank);
+        self.mark_active_dirty(dst_y);
+    }
+
+    /// Fill `[left..=right]` on active row `y` with `blank`, resetting row flags when `full_width`.
+    fn clear_row_region(
+        &mut self,
+        y: u16,
+        left: u16,
+        right: u16,
+        blank: PackedCell,
+        full_width: bool,
+    ) {
+        let (dp, dly) = self.locate_active_row(y);
+        let l = usize::from(left);
+        let r_excl = usize::from(right) + 1;
+        let dst_page = &mut self.pages[dp];
+        dst_page.clear_row_extras(dly, left, right + 1);
+        dst_page.row_cells_mut(dly)[l..r_excl].fill(blank);
+        if full_width {
             let drow = dst_page.row_mut(dly).expect("dst row");
             drow.clear_flags_keep_cells();
             if blank != PackedCell::EMPTY {
                 drow.set_styled(true);
             }
-            self.mark_active_dirty(y);
+        } else {
+            dst_page.update_row_extra_flags(dly);
+            let drow = dst_page.row_mut(dly).expect("dst row");
+            if blank != PackedCell::EMPTY {
+                drow.set_styled(true);
+            }
+            drow.set_dirty(true);
         }
-        // Match Ghostty `Terminal.insertLines` wrap-boundary repair:
-        // - The row above active row 0 (last scrollback row, if any) now precedes a blank row.
-        let sb = self.scrollback_rows();
-        if sb > 0 {
-            self.row_clear_wrap_screen(sb - 1);
-        }
-        // - The first moved row now follows a blank row.
-        if count < self.rows {
-            self.row_clear_wrap_continuation(count);
-        }
-        // - The rows that followed the new bottom row were pushed out of the region.
-        self.row_clear_wrap(self.rows - 1);
+        self.mark_active_dirty(y);
     }
 
-    /// Move cursor down one line, scrolling if at the bottom row.
-    #[inline]
-    fn linefeed(&mut self) {
+    /// Scroll rows `0..=bottom` up by 1 into scrollback (Ghostty `Screen.cursorScrollAbove`),
+    /// leaving rows `(bottom + 1)..rows` intact in place.
+    fn scroll_above_into_scrollback(&mut self, bottom: u16) {
+        if bottom + 1 >= self.rows {
+            self.scroll_up_one();
+            return;
+        }
+        // Push row 0 into scrollback by appending a blank row at the end of active area,
+        // then rotate active rows `bottom..rows` down by 1 so the blank row lands at `bottom`.
+        self.scroll_up_one();
+        for y in ((bottom + 1)..self.rows).rev() {
+            self.copy_row_range(y - 1, y, 0, self.cols - 1, true);
+        }
+        let blank = self.blank_cell();
+        self.clear_row_region(bottom, 0, self.cols - 1, blank, true);
+    }
+
+    /// Insert `count` blank lines starting at `start_y` within `scrolling_region` (Ghostty `insertLines`).
+    fn insert_lines_at(&mut self, start_y: u16, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let region = self.scrolling_region;
+        if start_y < region.top || start_y > region.bottom {
+            return;
+        }
+        let rem = usize::from(region.bottom - start_y) + 1;
+        let adjusted = count.min(rem) as u16;
+        let full_width = !region.has_left_right(self.cols);
+        let blank = self.blank_cell();
+
+        for y in ((start_y + adjusted)..=region.bottom).rev() {
+            self.copy_row_range(y - adjusted, y, region.left, region.right, full_width);
+        }
+        for y in start_y..(start_y + adjusted) {
+            self.clear_row_region(y, region.left, region.right, blank, full_width);
+        }
+
+        if full_width {
+            // Match Ghostty `Terminal.insertLines` wrap-boundary repair:
+            let sb = self.scrollback_rows();
+            let top_screen_y = sb + usize::from(start_y);
+            if top_screen_y > 0 {
+                self.row_clear_wrap_screen(top_screen_y - 1);
+            }
+            if usize::from(adjusted) < rem {
+                self.row_clear_wrap_continuation(start_y + adjusted);
+            }
+            self.row_clear_wrap(region.bottom);
+            if region.bottom + 1 < self.rows {
+                self.row_clear_wrap_continuation(region.bottom + 1);
+            }
+        }
+    }
+
+    /// Delete `count` lines starting at `start_y` within `scrolling_region` (Ghostty `deleteLines`).
+    fn delete_lines_at(&mut self, start_y: u16, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let region = self.scrolling_region;
+        if start_y < region.top || start_y > region.bottom {
+            return;
+        }
+        let rem = usize::from(region.bottom - start_y) + 1;
+        let adjusted = count.min(rem) as u16;
+        let full_width = !region.has_left_right(self.cols);
+        let blank = self.blank_cell();
+
+        for y in start_y..=(region.bottom - adjusted) {
+            self.copy_row_range(y + adjusted, y, region.left, region.right, full_width);
+        }
+        for y in (region.bottom + 1 - adjusted)..=region.bottom {
+            self.clear_row_region(y, region.left, region.right, blank, full_width);
+        }
+
+        if full_width {
+            // Match Ghostty `Terminal.deleteLines` wrap-boundary repair:
+            let sb = self.scrollback_rows();
+            let top_screen_y = sb + usize::from(start_y);
+            if top_screen_y > 0 {
+                self.row_clear_wrap_screen(top_screen_y - 1);
+            }
+            self.row_clear_wrap_continuation(start_y);
+            if usize::from(adjusted) < rem {
+                self.row_clear_wrap(region.bottom - adjusted);
+            }
+            if region.bottom + 1 < self.rows {
+                self.row_clear_wrap_continuation(region.bottom + 1);
+            }
+        }
+    }
+
+    /// `IL` (`CSI Ps L`): insert lines at cursor row inside the scrolling region.
+    fn insert_lines(&mut self, count: usize) {
+        if count == 0 || !self.scrolling_region.contains(self.cursor_x, self.cursor_y) {
+            return;
+        }
+        self.insert_lines_at(self.cursor_y, count);
+        self.cursor_x = self.scrolling_region.left;
         self.pending_wrap = false;
+    }
+
+    /// `DL` (`CSI Ps M`): delete lines at cursor row inside the scrolling region.
+    fn delete_lines(&mut self, count: usize) {
+        if count == 0 || !self.scrolling_region.contains(self.cursor_x, self.cursor_y) {
+            return;
+        }
+        self.delete_lines_at(self.cursor_y, count);
+        self.cursor_x = self.scrolling_region.left;
+        self.pending_wrap = false;
+    }
+
+    /// `SU` (`CSI Ps S`): scroll the active scrolling region up by `count` lines.
+    /// Preserves cursor position and `pending_wrap` (matching Ghostty `Terminal.scrollUp`).
+    fn scroll_up(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let region = self.scrolling_region;
+        if region.top == 0 && !region.has_left_right(self.cols) {
+            let adjusted = count.min(usize::from(region.bottom) + 1);
+            for _ in 0..adjusted {
+                self.scroll_above_into_scrollback(region.bottom);
+            }
+            return;
+        }
+        self.delete_lines_at(region.top, count);
+    }
+
+    /// `SD` (`CSI Ps T`): scroll the active scrolling region down by `count` lines.
+    /// Preserves cursor position and `pending_wrap` (matching Ghostty `Terminal.scrollDown`).
+    fn scroll_down(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        self.insert_lines_at(self.scrolling_region.top, count);
+    }
+
+    /// Reset soft-wrap on the cursor row, `wrap_continuation` on the next row,
+    /// and any trailing `SpacerHead` on the cursor row (Ghostty `Screen.cursorResetWrap`).
+    fn cursor_reset_wrap(&mut self) {
+        self.pending_wrap = false;
+        let (pidx, ly) = self.locate_active_row(self.cursor_y);
+        let row = self.pages[pidx].row_mut(ly).expect("row");
+        if !row.wrap() {
+            return;
+        }
+        row.set_wrap(false);
+        row.set_dirty(true);
+        if self.cursor_y + 1 < self.rows {
+            self.row_clear_wrap_continuation(self.cursor_y + 1);
+        }
+        let blank = self.blank_cell();
+        let last_col = self.cols - 1;
+        if self.pages[pidx]
+            .cell(last_col, ly)
+            .is_some_and(|c| c.wide() == CellWide::SpacerHead)
+        {
+            self.pages[pidx].clear_cell_extras(last_col, ly);
+            self.pages[pidx].row_cells_mut(ly)[usize::from(last_col)] = blank;
+            if blank != PackedCell::EMPTY {
+                self.pages[pidx].row_mut(ly).expect("row").set_styled(true);
+            }
+        }
+        self.mark_active_dirty(self.cursor_y);
+    }
+
+    /// Split any wide character or trailing `SpacerHead` straddling column boundary `x`
+    /// on `active_y` (Ghostty `Screen.splitCellBoundary`).
+    fn split_cell_boundary(&mut self, active_y: u16, x: u16) {
+        let blank = self.blank_cell();
+        let (pidx, ly) = self.locate_active_row(active_y);
+        if x == self.cols {
+            let row = self.pages[pidx].row(ly).expect("row");
+            if !row.wrap() {
+                return;
+            }
+            let last = usize::from(self.cols - 1);
+            if self.pages[pidx].row_cells(ly)[last].wide() == CellWide::SpacerHead {
+                self.pages[pidx].clear_cell_extras(self.cols - 1, ly);
+                self.pages[pidx].row_cells_mut(ly)[last] = blank;
+                if blank != PackedCell::EMPTY {
+                    self.pages[pidx].row_mut(ly).expect("row").set_styled(true);
+                }
+            }
+            return;
+        }
+
+        if x <= 1 && self.pages[pidx].row(ly).expect("row").wrap_continuation() {
+            let first_wide = self.pages[pidx].row_cells(ly)[0].wide() == CellWide::Wide;
+            if first_wide && active_y > 0 {
+                let (pp, ply) = self.locate_active_row(active_y - 1);
+                let last = usize::from(self.cols - 1);
+                if self.pages[pp].row_cells(ply)[last].wide() == CellWide::SpacerHead {
+                    self.pages[pp].clear_cell_extras(self.cols - 1, ply);
+                    self.pages[pp].row_cells_mut(ply)[last] = blank;
+                    let prow = self.pages[pp].row_mut(ply).expect("prev row");
+                    if blank != PackedCell::EMPTY {
+                        prow.set_styled(true);
+                    }
+                    prow.set_dirty(true);
+                    self.mark_active_dirty(active_y - 1);
+                }
+            }
+        }
+
+        if x == 0 {
+            return;
+        }
+
+        let xi = usize::from(x);
+        if self.pages[pidx].row_cells(ly)[xi - 1].wide() == CellWide::Wide {
+            self.pages[pidx].clear_cell_extras(x - 1, ly);
+            self.pages[pidx].clear_cell_extras(x, ly);
+            let cells = self.pages[pidx].row_cells_mut(ly);
+            cells[xi - 1] = blank;
+            cells[xi] = blank;
+            if blank != PackedCell::EMPTY {
+                self.pages[pidx].row_mut(ly).expect("row").set_styled(true);
+            }
+        }
+    }
+
+    /// `ICH` (`CSI Ps @`): insert `count` blank characters at cursor within horizontal margins.
+    fn insert_blanks(&mut self, count: usize) {
+        self.pending_wrap = false;
+        if count == 0 {
+            return;
+        }
+        let region = self.scrolling_region;
+        if self.cursor_x < region.left || self.cursor_x > region.right {
+            return;
+        }
+        let blank = self.blank_cell();
+        let (pidx, ly) = self.locate_active_row(self.cursor_y);
+        let cx = self.cursor_x;
+
+        // If cursor is on a SpacerTail, clear both halves first.
+        if self.pages[pidx].row_cells(ly)[usize::from(cx)].wide() == CellWide::SpacerTail && cx > 0
+        {
+            self.pages[pidx].clear_cell_extras(cx - 1, ly);
+            self.pages[pidx].clear_cell_extras(cx, ly);
+            let cells = self.pages[pidx].row_cells_mut(ly);
+            cells[usize::from(cx - 1)] = blank;
+            cells[usize::from(cx)] = blank;
+        }
+
+        let rem = usize::from(region.right - cx) + 1;
+        // If the cell at the right margin is Wide, its SpacerTail sits outside the region.
+        let right_idx = usize::from(region.right);
+        if right_idx + 1 < usize::from(self.cols)
+            && self.pages[pidx].row_cells(ly)[right_idx].wide() == CellWide::Wide
+        {
+            self.pages[pidx].clear_cell_extras(region.right, ly);
+            self.pages[pidx].clear_cell_extras(region.right + 1, ly);
+            let cells = self.pages[pidx].row_cells_mut(ly);
+            cells[right_idx] = blank;
+            cells[right_idx + 1] = blank;
+        }
+
+        let adjusted = count.min(rem);
+        let scroll_amount = rem - adjusted;
+        if scroll_amount > 0 {
+            let last_shifted = cx + (scroll_amount as u16) - 1;
+            if usize::from(last_shifted) + 1 < usize::from(self.cols)
+                && self.pages[pidx].row_cells(ly)[usize::from(last_shifted)].wide()
+                    == CellWide::Wide
+            {
+                self.pages[pidx].clear_cell_extras(last_shifted, ly);
+                self.pages[pidx].clear_cell_extras(last_shifted + 1, ly);
+                let cells = self.pages[pidx].row_cells_mut(ly);
+                cells[usize::from(last_shifted)] = blank;
+                cells[usize::from(last_shifted + 1)] = blank;
+            }
+            for i in (0..scroll_amount).rev() {
+                let src_x = cx + i as u16;
+                let dst_x = src_x + adjusted as u16;
+                self.pages[pidx].move_cell_within_row(ly, src_x, dst_x);
+            }
+        }
+
+        self.pages[pidx].clear_row_extras(ly, cx, cx + adjusted as u16);
+        self.pages[pidx].row_cells_mut(ly)[usize::from(cx)..usize::from(cx) + adjusted].fill(blank);
+        self.pages[pidx].update_row_extra_flags(ly);
+        let row = self.pages[pidx].row_mut(ly).expect("row");
+        if blank != PackedCell::EMPTY {
+            row.set_styled(true);
+        }
+        row.set_dirty(true);
+        self.mark_active_dirty(self.cursor_y);
+    }
+
+    /// `DCH` (`CSI Ps P`): delete `count` characters at cursor within horizontal margins.
+    fn delete_chars(&mut self, count_req: usize) {
+        if count_req == 0 {
+            return;
+        }
+        let region = self.scrolling_region;
+        if self.cursor_x < region.left || self.cursor_x > region.right {
+            return;
+        }
+        let cx = self.cursor_x;
+        let rem = usize::from(region.right - cx) + 1;
+        let count = count_req.min(rem);
+
+        self.split_cell_boundary(self.cursor_y, cx);
+        self.split_cell_boundary(self.cursor_y, cx + count as u16);
+        self.split_cell_boundary(self.cursor_y, region.right + 1);
+
+        let blank = self.blank_cell();
+        let (pidx, ly) = self.locate_active_row(self.cursor_y);
+        let scroll_amount = rem - count;
+        for i in 0..scroll_amount {
+            let src_x = cx + (count + i) as u16;
+            let dst_x = cx + i as u16;
+            self.pages[pidx].move_cell_within_row(ly, src_x, dst_x);
+        }
+        let clear_start = cx + scroll_amount as u16;
+        let clear_end = region.right + 1;
+        self.pages[pidx].clear_row_extras(ly, clear_start, clear_end);
+        self.pages[pidx].row_cells_mut(ly)[usize::from(clear_start)..usize::from(clear_end)]
+            .fill(blank);
+        self.pages[pidx].update_row_extra_flags(ly);
+        if blank != PackedCell::EMPTY {
+            self.pages[pidx].row_mut(ly).expect("row").set_styled(true);
+        }
+        self.cursor_reset_wrap();
+        self.pages[pidx].row_mut(ly).expect("row").set_dirty(true);
+        self.mark_active_dirty(self.cursor_y);
+    }
+
+    /// `DECIC` (`CSI Ps ' }`): insert columns across all rows in the scrolling region.
+    fn insert_columns(&mut self, count: usize) {
+        if !self.scrolling_region.contains(self.cursor_x, self.cursor_y) {
+            return;
+        }
+        let old_x = self.cursor_x;
+        let old_y = self.cursor_y;
+        for y in self.scrolling_region.top..=self.scrolling_region.bottom {
+            self.cursor_x = old_x;
+            self.cursor_y = y;
+            self.insert_blanks(count);
+        }
+        self.cursor_x = old_x;
+        self.cursor_y = old_y;
+    }
+
+    /// `DECDC` (`CSI Ps ' ~`): delete columns across all rows in the scrolling region.
+    fn delete_columns(&mut self, count: usize) {
+        if !self.scrolling_region.contains(self.cursor_x, self.cursor_y) {
+            return;
+        }
+        let old_x = self.cursor_x;
+        let old_y = self.cursor_y;
+        for y in self.scrolling_region.top..=self.scrolling_region.bottom {
+            self.cursor_x = old_x;
+            self.cursor_y = y;
+            self.delete_chars(count);
+        }
+        self.cursor_x = old_x;
+        self.cursor_y = old_y;
+    }
+
+    /// `DECBI` (`ESC 6`): back index.
+    fn back_index(&mut self) {
+        self.pending_wrap = false;
+        if self.cursor_x == self.scrolling_region.left {
+            self.insert_columns(1);
+            return;
+        }
+        self.cursor_x = self.cursor_x.saturating_sub(1);
+    }
+
+    /// `DECFI` (`ESC 9`): forward index.
+    fn forward_index(&mut self) {
+        self.pending_wrap = false;
+        if self.cursor_x == self.scrolling_region.right {
+            let old_x = self.cursor_x;
+            self.cursor_x = self.scrolling_region.left;
+            self.delete_columns(1);
+            self.cursor_x = old_x;
+            return;
+        }
+        if self.cursor_x + 1 < self.cols {
+            self.cursor_x += 1;
+        }
+    }
+
+    /// `ECH` (`CSI Ps X`): erase `count` characters starting at cursor without moving cursor.
+    fn erase_chars(&mut self, count_req: usize) {
+        let remaining = usize::from(self.cols - self.cursor_x);
+        let mut count = count_req.max(1).min(remaining);
+        if count != remaining {
+            let (pidx, ly) = self.locate_active_row(self.cursor_y);
+            let last_x = usize::from(self.cursor_x) + count - 1;
+            if self.pages[pidx].row_cells(ly)[last_x].wide() == CellWide::Wide {
+                count += 1;
+            }
+        }
+        let cx = self.cursor_x;
+        self.split_cell_boundary(self.cursor_y, cx);
+        self.split_cell_boundary(self.cursor_y, cx + count as u16);
+        self.cursor_reset_wrap();
+        let respect_protected = self.protected_mode == ProtectedMode::Iso;
+        self.erase_row_range(
+            self.cursor_y,
+            cx,
+            cx + count as u16,
+            false,
+            respect_protected,
+        );
+    }
+
+    /// `REP` (`CSI Ps b`): repeat the previously printed character.
+    fn print_repeat(&mut self, count_req: usize) {
+        let Some(ch) = self.previous_char else {
+            return;
+        };
+        // Bound repetition count to avoid DoS via huge CSI parameter values while
+        // still matching any realistic terminal screen fill.
+        let count = count_req.clamp(1, 65_535);
+        if ch.is_ascii() && (0x20..=0x7E).contains(&(ch as u32)) && !self.modes.insert {
+            let buf = [ch as u8; 256];
+            let mut rem = count;
+            while rem > 0 {
+                let n = rem.min(buf.len());
+                self.print_ascii_run(&buf[..n]);
+                rem -= n;
+            }
+        } else {
+            for _ in 0..count {
+                self.print_char(ch);
+            }
+        }
+    }
+
+    /// `DECALN` (`ESC # 8`): screen alignment pattern (fills active area with `'E'`).
+    fn decaln(&mut self) {
+        // Keep only fg/bg colors, reset attribute flags and underline color (Ghostty Terminal.decaln).
+        self.cursor_style = Style {
+            fg: self.cursor_style.fg,
+            bg: self.cursor_style.bg,
+            underline_color: StyleColor::None,
+            flags: 0,
+        };
+        self.scrolling_region = ScrollingRegion::full(self.cols, self.rows);
+        self.modes.origin = false;
+        self.set_cursor_pos(1, 1);
+
+        for y in 0..self.rows {
+            let (pidx, ly) = self.locate_active_row(y);
+            let style_id = self.pages[pidx].intern_style(self.cursor_style);
+            let e_cell = PackedCell::codepoint(b'E' as u32, style_id, CellWide::Narrow);
+            self.pages[pidx].clear_row_extras(ly, 0, self.cols);
+            self.pages[pidx].row_cells_mut(ly).fill(e_cell);
+            let row = self.pages[pidx].row_mut(ly).expect("row");
+            row.clear_flags_keep_cells();
+            if style_id != 0 {
+                row.set_styled(true);
+            }
+            self.mark_active_dirty(y);
+        }
+    }
+
+    /// `DECSC` / `SCOSC`: save cursor position and attributes.
+    fn save_cursor(&mut self) {
+        self.saved_cursor = Some(SavedCursor {
+            x: self.cursor_x,
+            y: self.cursor_y,
+            style: self.cursor_style,
+            protected: self.cursor_protected,
+            pending_wrap: self.pending_wrap,
+            origin: self.modes.origin,
+        });
+    }
+
+    /// `DECRC` / `SCORC`: restore cursor position and attributes (or defaults if never saved).
+    fn restore_cursor(&mut self) {
+        let saved = self.saved_cursor.unwrap_or(SavedCursor {
+            x: 0,
+            y: 0,
+            style: Style::default(),
+            protected: false,
+            pending_wrap: false,
+            origin: false,
+        });
+        self.cursor_style = saved.style;
+        self.modes.origin = saved.origin;
+        self.pending_wrap = saved.pending_wrap;
+        self.cursor_protected = saved.protected;
+        self.cursor_x = saved.x.min(self.cols - 1);
+        self.cursor_y = saved.y.min(self.rows - 1);
+    }
+
+    /// `DECSTBM` (`CSI Pt ; Pb r`): set top and bottom scrolling margins (1-indexed).
+    fn set_top_and_bottom_margin(&mut self, margin: Margin) {
+        let top = margin.top_left.max(1);
+        let bottom = if margin.bottom_right == 0 {
+            self.rows
+        } else {
+            margin.bottom_right.min(self.rows)
+        };
+        if top >= bottom {
+            return;
+        }
+        self.scrolling_region.top = top - 1;
+        self.scrolling_region.bottom = bottom - 1;
+        self.set_cursor_pos(1, 1);
+    }
+
+    /// `DECSLRM` (`CSI Pl ; Pr s`): set left and right scrolling margins (1-indexed).
+    fn set_left_and_right_margin(&mut self, margin: Margin) {
+        if !self.modes.enable_left_and_right_margin {
+            return;
+        }
+        let left = margin.top_left.max(1);
+        let right = if margin.bottom_right == 0 {
+            self.cols
+        } else {
+            margin.bottom_right.min(self.cols)
+        };
+        if left >= right {
+            return;
+        }
+        self.scrolling_region.left = left - 1;
+        self.scrolling_region.right = right - 1;
+        self.set_cursor_pos(1, 1);
+    }
+
+    /// `CUP` / `HVP`: set cursor position (1-indexed, respecting origin mode).
+    fn set_cursor_pos(&mut self, row_req: u16, col_req: u16) {
+        self.pending_wrap = false;
+        let row = row_req.max(1);
+        let col = col_req.max(1);
+        if self.modes.origin {
+            let y = row
+                .saturating_sub(1)
+                .saturating_add(self.scrolling_region.top)
+                .min(self.scrolling_region.bottom);
+            let x = col
+                .saturating_sub(1)
+                .saturating_add(self.scrolling_region.left)
+                .min(self.scrolling_region.right);
+            self.cursor_y = y;
+            self.cursor_x = x;
+        } else {
+            self.cursor_y = row.saturating_sub(1).min(self.rows - 1);
+            self.cursor_x = col.saturating_sub(1).min(self.cols - 1);
+        }
+    }
+
+    /// `IND`: move cursor down one line within the scrolling region, scrolling if at bottom margin.
+    fn index(&mut self) {
+        self.pending_wrap = false;
+        let region = self.scrolling_region;
+        if self.cursor_y < region.top || self.cursor_y > region.bottom {
+            if self.cursor_y + 1 < self.rows {
+                self.cursor_y += 1;
+            }
+            return;
+        }
+        if self.cursor_y == region.bottom
+            && self.cursor_x >= region.left
+            && self.cursor_x <= region.right
+        {
+            if region.top == 0 && !region.has_left_right(self.cols) {
+                self.scroll_above_into_scrollback(region.bottom);
+            } else {
+                self.delete_lines_at(region.top, 1);
+            }
+            return;
+        }
         if self.cursor_y + 1 < self.rows {
             self.cursor_y += 1;
-        } else {
-            self.scroll_up_one();
         }
+    }
+
+    /// `LF`: index, plus CR if `LNM` (mode 20) is set.
+    #[inline]
+    fn linefeed(&mut self) {
+        self.index();
+        if self.modes.linefeed {
+            self.carriage_return();
+        }
+    }
+
+    /// `CR`: move cursor to left margin (or column 0 if left of left margin outside origin mode).
+    #[inline]
+    fn carriage_return(&mut self) {
+        self.pending_wrap = false;
+        if self.modes.origin || self.cursor_x >= self.scrolling_region.left {
+            self.cursor_x = self.scrolling_region.left;
+        } else {
+            self.cursor_x = 0;
+        }
+    }
+
+    /// `CUU`: move cursor up within top margin.
+    fn cursor_up(&mut self, count_req: u16) {
+        self.pending_wrap = false;
+        let max = if self.cursor_y >= self.scrolling_region.top {
+            self.cursor_y - self.scrolling_region.top
+        } else {
+            self.cursor_y
+        };
+        self.cursor_y -= count_req.max(1).min(max);
+    }
+
+    /// `CUD`: move cursor down within bottom margin.
+    fn cursor_down(&mut self, count_req: u16) {
+        self.pending_wrap = false;
+        let max = if self.cursor_y <= self.scrolling_region.bottom {
+            self.scrolling_region.bottom - self.cursor_y
+        } else {
+            self.rows - 1 - self.cursor_y
+        };
+        self.cursor_y += count_req.max(1).min(max);
+    }
+
+    /// `CUF`: move cursor right within right margin.
+    fn cursor_right(&mut self, count_req: u16) {
+        self.pending_wrap = false;
+        let max = if self.cursor_x <= self.scrolling_region.right {
+            self.scrolling_region.right - self.cursor_x
+        } else {
+            self.cols - 1 - self.cursor_x
+        };
+        self.cursor_x += count_req.max(1).min(max);
+    }
+
+    /// `CUB`: move cursor left within left margin.
+    fn cursor_left(&mut self, count_req: u16) {
+        self.pending_wrap = false;
+        let left_margin = if self.cursor_x < self.scrolling_region.left {
+            0
+        } else {
+            self.scrolling_region.left
+        };
+        let max = self.cursor_x - left_margin;
+        self.cursor_x -= count_req.max(1).min(max);
     }
 
     /// Clear any half of a split wide character at `x` in `cells` with `blank` (BCE),
@@ -1197,23 +1996,23 @@ impl Terminal {
         }
     }
 
-    /// Perform soft-wrap from the current row onto the next line.
+    /// Perform soft-wrap from the current row onto the next line (Ghostty `Terminal.printWrap`).
     fn perform_wrap(&mut self) {
-        let (pidx, ly) = self.locate_active_row(self.cursor_y);
-        self.pages[pidx].row_mut(ly).expect("row").set_wrap(true);
-        self.mark_active_dirty(self.cursor_y);
-
-        if self.cursor_y + 1 < self.rows {
-            self.cursor_y += 1;
-        } else {
-            self.scroll_up_one();
+        let mark_wrap = self.cursor_x == self.cols - 1;
+        if mark_wrap {
+            let (pidx, ly) = self.locate_active_row(self.cursor_y);
+            self.pages[pidx].row_mut(ly).expect("row").set_wrap(true);
+            self.mark_active_dirty(self.cursor_y);
         }
-        let (npidx, nly) = self.locate_active_row(self.cursor_y);
-        self.pages[npidx]
-            .row_mut(nly)
-            .expect("next row")
-            .set_wrap_continuation(true);
-        self.cursor_x = 0;
+        self.index();
+        self.cursor_x = self.scrolling_region.left;
+        if mark_wrap {
+            let (npidx, nly) = self.locate_active_row(self.cursor_y);
+            self.pages[npidx]
+                .row_mut(nly)
+                .expect("next row")
+                .set_wrap_continuation(true);
+        }
         self.pending_wrap = false;
     }
 
@@ -1222,7 +2021,11 @@ impl Terminal {
         let width = codepoint_width(cp);
         if width == 0 {
             // Attach zero-width combining marks to the preceding cell (Ghostty Terminal.print).
-            let left: u16 = if self.pending_wrap { 0 } else { 1 };
+            let left: u16 = if self.modes.wraparound && self.pending_wrap {
+                0
+            } else {
+                1
+            };
             if self.cursor_x < left {
                 return;
             }
@@ -1254,35 +2057,91 @@ impl Terminal {
             }
             return;
         }
-        if width == 2 && self.cols < 2 {
-            // 1-column terminal cannot fit a 2-cell glyph; ignore.
-            return;
-        }
+
+        self.previous_char = Some(ch);
+
+        let mut right_limit = if self.cursor_x <= self.scrolling_region.right {
+            self.scrolling_region.right + 1
+        } else {
+            self.cols
+        };
 
         if self.pending_wrap {
-            self.perform_wrap();
+            if self.modes.wraparound {
+                self.perform_wrap();
+                right_limit = self.scrolling_region.right + 1;
+            } else {
+                self.pending_wrap = false;
+            }
+        }
+
+        if self.modes.insert && self.cursor_x + u16::from(width) < self.cols {
+            self.insert_blanks(usize::from(width));
         }
 
         let blank = self.blank_cell();
 
-        if width == 2 && self.cursor_x + 1 >= self.cols {
-            // Wide char at right margin: place SpacerHead at last column and wrap.
-            let (pidx, ly) = self.locate_active_row(self.cursor_y);
-            let style_id = self.pages[pidx].intern_style(self.cursor_style);
-            let x = usize::from(self.cursor_x);
-            self.pages[pidx].clear_cell_extras(self.cursor_x, ly);
-            let cells = self.pages[pidx].row_cells_mut(ly);
-            let clear_prev = Self::fixup_wide_overwrite(cells, x, CellWide::SpacerHead, blank);
-            cells[x] = PackedCell::spacer_head(style_id);
-            let row = self.pages[pidx].row_mut(ly).expect("row");
-            if style_id != 0 || blank != PackedCell::EMPTY {
-                row.set_styled(true);
+        if width == 2 {
+            let region_width = right_limit.saturating_sub(self.scrolling_region.left);
+            if region_width <= 1 {
+                // Degenerate 1-column region: write narrow cell (Ghostty Terminal.print).
+                let (pidx, ly) = self.locate_active_row(self.cursor_y);
+                let style_id = self.pages[pidx].intern_style(self.cursor_style);
+                let x = usize::from(self.cursor_x);
+                self.pages[pidx].clear_cell_extras(self.cursor_x, ly);
+                let cells = self.pages[pidx].row_cells_mut(ly);
+                let clear_prev = Self::fixup_wide_overwrite(cells, x, CellWide::Narrow, blank);
+                cells[x] = PackedCell::codepoint(0, style_id, CellWide::Narrow)
+                    .with_protected(self.cursor_protected);
+                let row = self.pages[pidx].row_mut(ly).expect("row");
+                if style_id != 0 || blank != PackedCell::EMPTY {
+                    row.set_styled(true);
+                }
+                row.set_dirty(true);
+                if clear_prev {
+                    self.clear_prev_row_spacer_head(self.cursor_y);
+                }
+                self.mark_active_dirty(self.cursor_y);
+                if self.cursor_x + 1 >= right_limit {
+                    self.pending_wrap = true;
+                } else {
+                    self.cursor_x += 1;
+                }
+                return;
             }
-            row.set_dirty(true);
-            if clear_prev {
-                self.clear_prev_row_spacer_head(self.cursor_y);
+
+            if self.cursor_x == right_limit - 1 {
+                if !self.modes.wraparound {
+                    return;
+                }
+                let (pidx, ly) = self.locate_active_row(self.cursor_y);
+                let style_id = self.pages[pidx].intern_style(self.cursor_style);
+                let x = usize::from(self.cursor_x);
+                self.pages[pidx].clear_cell_extras(self.cursor_x, ly);
+                let wide_tag = if right_limit == self.cols {
+                    CellWide::SpacerHead
+                } else {
+                    CellWide::Narrow
+                };
+                let cells = self.pages[pidx].row_cells_mut(ly);
+                let clear_prev = Self::fixup_wide_overwrite(cells, x, wide_tag, blank);
+                cells[x] = if wide_tag == CellWide::SpacerHead {
+                    PackedCell::spacer_head(style_id).with_protected(self.cursor_protected)
+                } else {
+                    PackedCell::codepoint(0, style_id, CellWide::Narrow)
+                        .with_protected(self.cursor_protected)
+                };
+                let row = self.pages[pidx].row_mut(ly).expect("row");
+                if style_id != 0 || blank != PackedCell::EMPTY {
+                    row.set_styled(true);
+                }
+                row.set_dirty(true);
+                if clear_prev {
+                    self.clear_prev_row_spacer_head(self.cursor_y);
+                }
+                self.perform_wrap();
+                right_limit = self.scrolling_region.right + 1;
             }
-            self.perform_wrap();
         }
 
         let (pidx, ly) = self.locate_active_row(self.cursor_y);
@@ -1299,8 +2158,9 @@ impl Terminal {
             let clear_prev_0 = Self::fixup_wide_overwrite(cells, x, CellWide::Wide, blank);
             let clear_prev_1 =
                 Self::fixup_wide_overwrite(cells, x + 1, CellWide::SpacerTail, blank);
-            cells[x] = PackedCell::codepoint(cp, style_id, CellWide::Wide);
-            cells[x + 1] = PackedCell::spacer_tail(style_id);
+            cells[x] = PackedCell::codepoint(cp, style_id, CellWide::Wide)
+                .with_protected(self.cursor_protected);
+            cells[x + 1] = PackedCell::spacer_tail(style_id).with_protected(self.cursor_protected);
             if link_id != 0 {
                 self.pages[pidx].set_cell_hyperlink(self.cursor_x, ly, link_id);
                 self.pages[pidx].set_cell_hyperlink(self.cursor_x + 1, ly, link_id);
@@ -1314,8 +2174,8 @@ impl Terminal {
                 self.clear_prev_row_spacer_head(self.cursor_y);
             }
             self.mark_active_dirty(self.cursor_y);
-            if self.cursor_x + 2 >= self.cols {
-                self.cursor_x = self.cols - 1;
+            if self.cursor_x + 2 >= right_limit {
+                self.cursor_x = right_limit - 1;
                 self.pending_wrap = true;
             } else {
                 self.cursor_x += 2;
@@ -1324,7 +2184,8 @@ impl Terminal {
             self.pages[pidx].clear_cell_extras(self.cursor_x, ly);
             let cells = self.pages[pidx].row_cells_mut(ly);
             let clear_prev = Self::fixup_wide_overwrite(cells, x, CellWide::Narrow, blank);
-            cells[x] = PackedCell::codepoint(cp, style_id, CellWide::Narrow);
+            cells[x] = PackedCell::codepoint(cp, style_id, CellWide::Narrow)
+                .with_protected(self.cursor_protected);
             if link_id != 0 {
                 self.pages[pidx].set_cell_hyperlink(self.cursor_x, ly, link_id);
             }
@@ -1337,7 +2198,7 @@ impl Terminal {
                 self.clear_prev_row_spacer_head(self.cursor_y);
             }
             self.mark_active_dirty(self.cursor_y);
-            if self.cursor_x + 1 >= self.cols {
+            if self.cursor_x + 1 >= right_limit {
                 self.pending_wrap = true;
             } else {
                 self.cursor_x += 1;
@@ -1345,7 +2206,14 @@ impl Terminal {
         }
     }
 
-    fn erase_row_range(&mut self, active_y: u16, start_x: u16, end_x_excl: u16, reset_wrap: bool) {
+    fn erase_row_range(
+        &mut self,
+        active_y: u16,
+        start_x: u16,
+        end_x_excl: u16,
+        reset_wrap: bool,
+        respect_protected: bool,
+    ) {
         let blank = self.blank_cell();
         let (pidx, ly) = self.locate_active_row(active_y);
         let s = usize::from(start_x.min(self.cols));
@@ -1353,20 +2221,48 @@ impl Terminal {
         if s >= e {
             return;
         }
-        self.pages[pidx].clear_row_extras(ly, s as u16, e as u16);
-        let cells = self.pages[pidx].row_cells_mut(ly);
-        if s > 0 && cells[s].wide() == CellWide::SpacerTail && cells[s - 1].wide() == CellWide::Wide
-        {
-            cells[s - 1] = blank;
+        if respect_protected {
+            for col in s..e {
+                let cell = self.pages[pidx].row_cells(ly)[col];
+                if cell.is_protected() {
+                    continue;
+                }
+                self.pages[pidx].clear_cell_extras(col as u16, ly);
+                let cells = self.pages[pidx].row_cells_mut(ly);
+                match cell.wide() {
+                    CellWide::Wide => {
+                        if col + 1 < cells.len() && cells[col + 1].wide() == CellWide::SpacerTail {
+                            cells[col + 1] = blank;
+                        }
+                    }
+                    CellWide::SpacerTail => {
+                        if col > 0 && cells[col - 1].wide() == CellWide::Wide {
+                            cells[col - 1] = blank;
+                        }
+                    }
+                    CellWide::Narrow | CellWide::SpacerHead => {}
+                }
+                cells[col] = blank;
+            }
+            self.pages[pidx].update_row_extra_flags(ly);
+        } else {
+            self.pages[pidx].clear_row_extras(ly, s as u16, e as u16);
+            let cells = self.pages[pidx].row_cells_mut(ly);
+            if s > 0
+                && cells[s].wide() == CellWide::SpacerTail
+                && cells[s - 1].wide() == CellWide::Wide
+            {
+                cells[s - 1] = blank;
+            }
+            if e < cells.len()
+                && cells[e - 1].wide() == CellWide::Wide
+                && cells[e].wide() == CellWide::SpacerTail
+            {
+                cells[e] = blank;
+            }
+            cells[s..e].fill(blank);
+            self.pages[pidx].update_row_extra_flags(ly);
         }
-        if e < cells.len()
-            && cells[e - 1].wide() == CellWide::Wide
-            && cells[e].wide() == CellWide::SpacerTail
-        {
-            cells[e] = blank;
-        }
-        cells[s..e].fill(blank);
-        self.pages[pidx].update_row_extra_flags(ly);
         let row = self.pages[pidx].row_mut(ly).expect("row");
         if blank != PackedCell::EMPTY {
             row.set_styled(true);
@@ -1384,29 +2280,42 @@ impl Terminal {
         self.mark_active_dirty(active_y);
     }
 
-    fn erase_display(&mut self, mode: u16) {
+    fn erase_display(&mut self, mode: u16, protected_req: bool) {
+        let respect_protected = protected_req || self.protected_mode == ProtectedMode::Iso;
         match mode {
             0 => {
                 // Cursor to end of display.
                 self.pending_wrap = false;
-                self.erase_row_range(self.cursor_y, self.cursor_x, self.cols, true);
+                self.erase_row_range(
+                    self.cursor_y,
+                    self.cursor_x,
+                    self.cols,
+                    true,
+                    respect_protected,
+                );
                 for y in (self.cursor_y + 1)..self.rows {
-                    self.erase_row_range(y, 0, self.cols, true);
+                    self.erase_row_range(y, 0, self.cols, true, respect_protected);
                 }
             }
             1 => {
                 // Start of display to cursor inclusive.
                 self.pending_wrap = false;
                 for y in 0..self.cursor_y {
-                    self.erase_row_range(y, 0, self.cols, true);
+                    self.erase_row_range(y, 0, self.cols, true, respect_protected);
                 }
-                self.erase_row_range(self.cursor_y, 0, self.cursor_x + 1, false);
+                self.erase_row_range(
+                    self.cursor_y,
+                    0,
+                    self.cursor_x + 1,
+                    false,
+                    respect_protected,
+                );
             }
             2 => {
                 // Entire active display.
                 self.pending_wrap = false;
                 for y in 0..self.rows {
-                    self.erase_row_range(y, 0, self.cols, true);
+                    self.erase_row_range(y, 0, self.cols, true, respect_protected);
                 }
             }
             3 => {
@@ -1452,19 +2361,32 @@ impl Terminal {
         }
     }
 
-    fn erase_line(&mut self, mode: u16) {
+    fn erase_line(&mut self, mode: u16, protected_req: bool) {
+        let respect_protected = protected_req || self.protected_mode == ProtectedMode::Iso;
         match mode {
             0 => {
                 self.pending_wrap = false;
-                self.erase_row_range(self.cursor_y, self.cursor_x, self.cols, true);
+                self.erase_row_range(
+                    self.cursor_y,
+                    self.cursor_x,
+                    self.cols,
+                    true,
+                    respect_protected,
+                );
             }
             1 => {
                 self.pending_wrap = false;
-                self.erase_row_range(self.cursor_y, 0, self.cursor_x + 1, false);
+                self.erase_row_range(
+                    self.cursor_y,
+                    0,
+                    self.cursor_x + 1,
+                    false,
+                    respect_protected,
+                );
             }
             2 => {
                 self.pending_wrap = false;
-                self.erase_row_range(self.cursor_y, 0, self.cols, true);
+                self.erase_row_range(self.cursor_y, 0, self.cols, true, respect_protected);
             }
             _ => {}
         }
@@ -1597,8 +2519,29 @@ impl Terminal {
         out
     }
     fn print_ascii_run(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        // Slow fallback when insert mode or non-wraparound or left/right margins are active.
+        if self.modes.insert
+            || !self.modes.wraparound
+            || self.scrolling_region.has_left_right(self.cols)
+        {
+            for &b in bytes {
+                self.print_char(b as char);
+            }
+            return;
+        }
+
+        self.previous_char = Some(bytes[bytes.len() - 1] as char);
+
         let mut offset = 0;
         let cols = usize::from(self.cols);
+        let prot_bits = if self.cursor_protected {
+            PackedCell::PROTECTED_BIT
+        } else {
+            0
+        };
 
         while offset < bytes.len() {
             if self.pending_wrap {
@@ -1612,7 +2555,7 @@ impl Terminal {
                 Some(h) => self.pages[pidx].intern_hyperlink(h.id.as_deref(), &h.uri),
                 None => 0,
             };
-            let style_bits = (style_id as u64) << 26;
+            let style_bits = ((style_id as u64) << 26) | prot_bits;
             let start_x = usize::from(self.cursor_x);
             let avail = cols - start_x;
             let run = avail.min(bytes.len() - offset);
@@ -1669,6 +2612,34 @@ impl Terminal {
             }
         }
     }
+
+    fn set_core_mode(&mut self, mode: Mode, enabled: bool) {
+        match mode {
+            Mode::Wraparound => self.modes.wraparound = enabled,
+            Mode::Insert => self.modes.insert = enabled,
+            Mode::Linefeed => self.modes.linefeed = enabled,
+            Mode::CursorVisible => self.modes.cursor_visible = enabled,
+            Mode::Origin => {
+                self.modes.origin = enabled;
+                self.set_cursor_pos(1, 1);
+            }
+            Mode::EnableLeftAndRightMargin => {
+                self.modes.enable_left_and_right_margin = enabled;
+                if !enabled {
+                    self.scrolling_region.left = 0;
+                    self.scrolling_region.right = self.cols - 1;
+                }
+            }
+            Mode::SaveCursor => {
+                if enabled {
+                    self.save_cursor();
+                } else {
+                    self.restore_cursor();
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 impl ActionHandler for Terminal {
@@ -1677,92 +2648,130 @@ impl ActionHandler for Terminal {
         match action {
             Action::Print(ch) => self.print_char(ch),
             Action::PrintAscii(bytes) => self.print_ascii_run(bytes),
-            Action::Backspace => {
-                self.pending_wrap = false;
-                self.cursor_x = self.cursor_x.saturating_sub(1);
-            }
+            Action::PrintRepeat(n) => self.print_repeat(n),
+            Action::Backspace => self.cursor_left(1),
             Action::HorizontalTab(n) => {
+                let right = self.scrolling_region.right;
                 for _ in 0..n {
-                    let next_tab = ((self.cursor_x / 8) + 1).saturating_mul(8);
-                    self.cursor_x = next_tab.min(self.cols - 1);
+                    if self.cursor_x < right {
+                        let next_tab = ((self.cursor_x / 8) + 1).saturating_mul(8);
+                        self.cursor_x = next_tab.min(right);
+                    }
                 }
             }
-            Action::Linefeed | Action::Index => self.linefeed(),
-            Action::CarriageReturn => {
-                self.pending_wrap = false;
-                self.cursor_x = 0;
+            Action::HorizontalTabBack(n) => {
+                let left = if self.modes.origin {
+                    self.scrolling_region.left
+                } else {
+                    0
+                };
+                for _ in 0..n {
+                    if self.cursor_x > left {
+                        let prev = self.cursor_x.saturating_sub(1);
+                        self.cursor_x = ((prev / 8) * 8).max(left);
+                    }
+                }
             }
+            Action::Linefeed => self.linefeed(),
+            Action::Index => self.index(),
+            Action::CarriageReturn => self.carriage_return(),
             Action::NextLine => {
-                self.cursor_x = 0;
-                self.linefeed();
+                self.index();
+                self.carriage_return();
             }
             Action::ReverseIndex => {
-                if self.cursor_y > 0 {
-                    self.pending_wrap = false;
-                    self.cursor_y -= 1;
+                let r = self.scrolling_region;
+                if self.cursor_y != r.top || self.cursor_x < r.left || self.cursor_x > r.right {
+                    self.cursor_up(1);
                 } else {
                     self.scroll_down(1);
                 }
             }
-            Action::CursorUp(n) => {
-                self.pending_wrap = false;
-                self.cursor_y = self.cursor_y.saturating_sub(n.max(1));
-            }
-            Action::CursorDown(n) => {
-                self.pending_wrap = false;
-                self.cursor_y = self.cursor_y.saturating_add(n.max(1)).min(self.rows - 1);
-            }
-            Action::CursorRight(n) => {
-                self.pending_wrap = false;
-                self.cursor_x = self.cursor_x.saturating_add(n.max(1)).min(self.cols - 1);
-            }
-            Action::CursorLeft(n) => {
-                self.pending_wrap = false;
-                self.cursor_x = self.cursor_x.saturating_sub(n.max(1));
-            }
+            Action::CursorUp(n) => self.cursor_up(n),
+            Action::CursorDown(n) => self.cursor_down(n),
+            Action::CursorRight(n) => self.cursor_right(n),
+            Action::CursorLeft(n) => self.cursor_left(n),
             Action::CursorCol(col) => {
                 self.pending_wrap = false;
-                self.cursor_x = col.max(1).saturating_sub(1).min(self.cols - 1);
+                let c = col.max(1);
+                if self.modes.origin {
+                    self.cursor_x = c
+                        .saturating_sub(1)
+                        .saturating_add(self.scrolling_region.left)
+                        .min(self.scrolling_region.right);
+                } else {
+                    self.cursor_x = c.saturating_sub(1).min(self.cols - 1);
+                }
             }
             Action::CursorRow(row) => {
                 self.pending_wrap = false;
-                self.cursor_y = row.max(1).saturating_sub(1).min(self.rows - 1);
-            }
-            Action::CursorColRelative(n) => {
-                self.pending_wrap = false;
-                self.cursor_x = self.cursor_x.saturating_add(n.max(1)).min(self.cols - 1);
-            }
-            Action::CursorRowRelative(n) => {
-                self.pending_wrap = false;
-                self.cursor_y = self.cursor_y.saturating_add(n.max(1)).min(self.rows - 1);
-            }
-            Action::CursorPos { row, col } => {
-                self.pending_wrap = false;
-                self.cursor_y = row.max(1).saturating_sub(1).min(self.rows - 1);
-                self.cursor_x = col.max(1).saturating_sub(1).min(self.cols - 1);
-            }
-            Action::EraseDisplayBelow { .. } => self.erase_display(0),
-            Action::EraseDisplayAbove { .. } => self.erase_display(1),
-            Action::EraseDisplayComplete { .. } => self.erase_display(2),
-            Action::EraseDisplayScrollback { .. } => self.erase_display(3),
-            Action::EraseLineRight { .. } => self.erase_line(0),
-            Action::EraseLineLeft { .. } => self.erase_line(1),
-            Action::EraseLineComplete { .. } => self.erase_line(2),
-            Action::EraseChars(n) => {
-                self.pending_wrap = false;
-                let count = n.clamp(1, usize::from(self.cols)) as u16;
-                let end = self.cursor_x.saturating_add(count).min(self.cols);
-                self.erase_row_range(self.cursor_y, self.cursor_x, end, false);
-            }
-            Action::ScrollUp(n) => {
-                for _ in 0..n.max(1) {
-                    self.scroll_up_one();
+                let r = row.max(1);
+                if self.modes.origin {
+                    self.cursor_y = r
+                        .saturating_sub(1)
+                        .saturating_add(self.scrolling_region.top)
+                        .min(self.scrolling_region.bottom);
+                } else {
+                    self.cursor_y = r.saturating_sub(1).min(self.rows - 1);
                 }
             }
-            Action::ScrollDown(n) => {
-                let count = n.clamp(1, usize::from(self.rows)) as u16;
-                self.scroll_down(count);
+            Action::CursorColRelative(n) => self.cursor_right(n),
+            Action::CursorRowRelative(n) => self.cursor_down(n),
+            Action::CursorPos { row, col } => self.set_cursor_pos(row, col),
+            Action::CursorStyle(style) => self.cursor_shape = style,
+            Action::EraseDisplayBelow { protected } => self.erase_display(0, protected),
+            Action::EraseDisplayAbove { protected } => self.erase_display(1, protected),
+            Action::EraseDisplayComplete { protected } => self.erase_display(2, protected),
+            Action::EraseDisplayScrollback { protected } => self.erase_display(3, protected),
+            Action::EraseLineRight { protected } => self.erase_line(0, protected),
+            Action::EraseLineLeft { protected } => self.erase_line(1, protected),
+            Action::EraseLineComplete { protected } => self.erase_line(2, protected),
+            Action::EraseLineRightUnlessPendingWrap { protected } => {
+                if !self.pending_wrap {
+                    self.erase_line(0, protected);
+                }
             }
+            Action::EraseChars(n) => self.erase_chars(n),
+            Action::InsertBlanks(n) => self.insert_blanks(n),
+            Action::DeleteChars(n) => self.delete_chars(n),
+            Action::InsertLines(n) => self.insert_lines(n),
+            Action::DeleteLines(n) => self.delete_lines(n),
+            Action::InsertColumns(n) => self.insert_columns(n),
+            Action::DeleteColumns(n) => self.delete_columns(n),
+            Action::BackIndex => self.back_index(),
+            Action::ForwardIndex => self.forward_index(),
+            Action::ScrollUp(n) => self.scroll_up(n),
+            Action::ScrollDown(n) => self.scroll_down(n),
+            Action::TopAndBottomMargin(m) => self.set_top_and_bottom_margin(m),
+            Action::LeftAndRightMargin(m) => self.set_left_and_right_margin(m),
+            Action::LeftAndRightMarginAmbiguous => {
+                if self.modes.enable_left_and_right_margin {
+                    self.set_left_and_right_margin(Margin {
+                        top_left: 0,
+                        bottom_right: 0,
+                    });
+                } else {
+                    self.save_cursor();
+                }
+            }
+            Action::SaveCursor => self.save_cursor(),
+            Action::RestoreCursor => self.restore_cursor(),
+            Action::ProtectedModeOff => {
+                self.cursor_protected = false;
+            }
+            Action::ProtectedModeIso => {
+                self.cursor_protected = true;
+                self.protected_mode = ProtectedMode::Iso;
+            }
+            Action::ProtectedModeDec => {
+                self.cursor_protected = true;
+                self.protected_mode = ProtectedMode::Dec;
+            }
+            Action::Decaln => self.decaln(),
+            Action::FullReset => self.full_reset(),
+            Action::SoftReset => self.soft_reset(),
+            Action::SetMode(m) => self.set_core_mode(m, true),
+            Action::ResetMode(m) => self.set_core_mode(m, false),
             Action::SetAttributes(sgr) => self.apply_sgr_attributes(sgr),
             Action::StartHyperlink { id, uri } => {
                 if uri.is_empty() || uri.len() > MAX_HYPERLINK_URI_LEN {

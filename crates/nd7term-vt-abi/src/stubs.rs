@@ -1167,9 +1167,6 @@ pub unsafe extern "C" fn ghostty_terminal_paste(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_terminal_reset(_terminal: GhosttyTerminal) {}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ghostty_terminal_resize(
     _terminal: GhosttyTerminal,
     _cols: u16,

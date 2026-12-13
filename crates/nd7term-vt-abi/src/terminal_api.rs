@@ -109,6 +109,20 @@ pub unsafe extern "C" fn ghostty_terminal_vt_write(
     handle.term.feed(bytes);
 }
 
+/// Reset the terminal to its initial state (matching `RIS` / `ghostty_terminal_reset`).
+///
+/// # Safety
+/// `terminal` must be a valid handle from `ghostty_terminal_new` or NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_terminal_reset(terminal: GhosttyTerminal) {
+    if terminal.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `terminal` is a live `TerminalHandle`.
+    let handle = unsafe { &mut *terminal.cast::<TerminalHandle>() };
+    handle.term.full_reset();
+}
+
 /// Read a single data field from a terminal.
 ///
 /// # Safety
