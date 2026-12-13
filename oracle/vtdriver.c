@@ -128,6 +128,7 @@ int main(int argc, char **argv) {
     bool dump_styles = true;
     bool dump_full = false;
     int bench_iters = 0;
+    int bench_ops_iters = 0;
     const char *input_path = NULL;
     uint16_t resize_cols[16];
     uint16_t resize_rows[16];
@@ -154,6 +155,8 @@ int main(int argc, char **argv) {
             dump_full = true;
         } else if (strcmp(argv[i], "--bench") == 0 && i + 1 < argc) {
             bench_iters = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--bench-ops") == 0 && i + 1 < argc) {
+            bench_ops_iters = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--input") == 0 && i + 1 < argc) {
             input_path = argv[++i];
         } else {
@@ -190,6 +193,110 @@ int main(int argc, char **argv) {
         double mib = (double)len / (1024.0 * 1024.0);
         printf("bytes=%zu iters=%d best_s=%.6f mean_s=%.6f best_mib_s=%.2f mean_mib_s=%.2f\n",
                len, bench_iters, best, mean, mib / best, mib / mean);
+        free(input);
+        return 0;
+    }
+
+    if (bench_ops_iters > 0) {
+        GhosttyTerminal term = NULL;
+        if (ghostty_terminal_new(NULL, &term, cols, rows) != GHOSTTY_SUCCESS) {
+            fprintf(stderr, "error: ghostty_terminal_new failed\n");
+            free(input);
+            return 1;
+        }
+        ghostty_terminal_vt_write(term, input, len);
+
+        /* 1. RenderState steady-state (clean) & 1-line dirty update */
+        GhosttyRenderState rs = NULL;
+        ghostty_render_state_new(NULL, &rs);
+        ghostty_render_state_update(rs, term);
+        GhosttyRenderStateDirty clean = GHOSTTY_RENDER_STATE_DIRTY_FALSE;
+        ghostty_render_state_set(rs, GHOSTTY_RENDER_STATE_OPT_DIRTY, &clean);
+
+        int r_iters = bench_ops_iters * 200;
+        double t0 = now_secs();
+        for (int i = 0; i < r_iters; i++) {
+            ghostty_render_state_update(rs, term);
+            ghostty_render_state_set(rs, GHOSTTY_RENDER_STATE_OPT_DIRTY, &clean);
+        }
+        double render_clean_us = (now_secs() - t0) * 1e6 / (double)r_iters;
+
+        const uint8_t tick_line[] = "\x1b[1;1HFrame 00001 \x1b[32mOK\x1b[0m";
+        t0 = now_secs();
+        for (int i = 0; i < r_iters; i++) {
+            ghostty_terminal_vt_write(term, tick_line, sizeof(tick_line) - 1);
+            ghostty_render_state_update(rs, term);
+            ghostty_render_state_set(rs, GHOSTTY_RENDER_STATE_OPT_DIRTY, &clean);
+        }
+        double render_dirty_us = (now_secs() - t0) * 1e6 / (double)r_iters;
+        ghostty_render_state_free(rs);
+
+        /* 2. Formatter PLAIN and VT */
+        GhosttyFormatterFormat emit_plain = GHOSTTY_FORMATTER_FORMAT_PLAIN;
+        GhosttyFormatterFormat emit_vt = GHOSTTY_FORMATTER_FORMAT_VT;
+        bool fmt_trim = true;
+
+        double fmt_plain_best = 1e9;
+        for (int i = 0; i < bench_ops_iters; i++) {
+            GhosttyFormatter fmt = NULL;
+            uint8_t *buf = NULL;
+            size_t out_len = 0;
+            t0 = now_secs();
+            ghostty_formatter_terminal_new(NULL, &fmt, term);
+            ghostty_formatter_set(fmt, GHOSTTY_FORMATTER_OPT_EMIT, &emit_plain);
+            ghostty_formatter_set(fmt, GHOSTTY_FORMATTER_OPT_TRIM, &fmt_trim);
+            ghostty_formatter_format_alloc(fmt, NULL, &buf, &out_len);
+            double dt = now_secs() - t0;
+            if (dt < fmt_plain_best) fmt_plain_best = dt;
+            ghostty_free(NULL, buf, out_len);
+            ghostty_formatter_free(fmt);
+        }
+
+        double fmt_vt_best = 1e9;
+        for (int i = 0; i < bench_ops_iters; i++) {
+            GhosttyFormatter fmt = NULL;
+            uint8_t *buf = NULL;
+            size_t out_len = 0;
+            t0 = now_secs();
+            ghostty_formatter_terminal_new(NULL, &fmt, term);
+            ghostty_formatter_set(fmt, GHOSTTY_FORMATTER_OPT_EMIT, &emit_vt);
+            ghostty_formatter_set(fmt, GHOSTTY_FORMATTER_OPT_TRIM, &fmt_trim);
+            ghostty_formatter_format_alloc(fmt, NULL, &buf, &out_len);
+            double dt = now_secs() - t0;
+            if (dt < fmt_vt_best) fmt_vt_best = dt;
+            ghostty_free(NULL, buf, out_len);
+            ghostty_formatter_free(fmt);
+        }
+
+        /* 3. Search full history */
+        double search_best = 1e9;
+        GhosttyString needle = {.ptr = (const uint8_t *)"process", .len = 7};
+        for (int i = 0; i < bench_ops_iters; i++) {
+            GhosttySearch s = NULL;
+            t0 = now_secs();
+            ghostty_search_new(NULL, &s, term);
+            ghostty_search_set(s, GHOSTTY_SEARCH_OPT_NEEDLE, &needle);
+            ghostty_search_run(s);
+            double dt = now_secs() - t0;
+            if (dt < search_best) search_best = dt;
+            ghostty_search_free(s);
+        }
+
+        /* 4. Resize/reflow shrink + grow */
+        double reflow_best = 1e9;
+        for (int i = 0; i < bench_ops_iters; i++) {
+            t0 = now_secs();
+            ghostty_terminal_resize(term, (uint16_t)(cols > 40 ? cols / 2 : 40), rows, 8, 16);
+            ghostty_terminal_resize(term, cols, rows, 8, 16);
+            double dt = now_secs() - t0;
+            if (dt < reflow_best) reflow_best = dt;
+        }
+
+        printf("render_clean_us=%.2f render_dirty_us=%.2f fmt_plain_ms=%.3f fmt_vt_ms=%.3f search_ms=%.3f reflow_ms=%.3f\n",
+               render_clean_us, render_dirty_us, fmt_plain_best * 1e3, fmt_vt_best * 1e3,
+               search_best * 1e3, reflow_best * 1e3);
+
+        ghostty_terminal_free(term);
         free(input);
         return 0;
     }
