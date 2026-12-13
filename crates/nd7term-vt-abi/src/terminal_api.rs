@@ -1,0 +1,518 @@
+//! Terminal, grid-ref, and Unicode width C ABI implementations backed by `nd7term`.
+//!
+//! Translated from Ghostty's `src/terminal/c/{terminal,grid_ref,unicode}.zig`
+//! at tag `vt-1.1.0` (commit `58deb5fb92503433c9da25047f9e7932b0ef1a2c`, MIT).
+//! See `THIRD_PARTY_NOTICES`.
+
+use core::ffi::c_void;
+use core::ptr;
+
+use nd7term::grid::{Config, Page, Style, StyleColor, Terminal};
+
+use crate::types::*;
+
+/// Internal handle backing `GhosttyTerminal`.
+pub(crate) struct TerminalHandle {
+    pub(crate) term: Terminal,
+}
+
+pub(crate) fn style_to_c(s: Style) -> GhosttyStyle {
+    GhosttyStyle {
+        fg_color: style_color_to_c(s.fg),
+        bg_color: style_color_to_c(s.bg),
+        underline_color: style_color_to_c(s.underline_color),
+        flags: s.flags,
+        reserved: 0,
+    }
+}
+
+fn style_color_to_c(c: StyleColor) -> GhosttyStyleColor {
+    match c {
+        StyleColor::None => GhosttyStyleColor {
+            tag: GHOSTTY_STYLE_COLOR_NONE.0 as u8,
+            value: GhosttyStyleColorValue {
+                rgb: GhosttyColorRgb { r: 0, g: 0, b: 0 },
+            },
+        },
+        StyleColor::Palette(idx) => GhosttyStyleColor {
+            tag: GHOSTTY_STYLE_COLOR_PALETTE.0 as u8,
+            value: GhosttyStyleColorValue {
+                rgb: GhosttyColorRgb { r: idx, g: 0, b: 0 },
+            },
+        },
+        StyleColor::Rgb(r, g, b) => GhosttyStyleColor {
+            tag: GHOSTTY_STYLE_COLOR_RGB.0 as u8,
+            value: GhosttyStyleColorValue {
+                rgb: GhosttyColorRgb { r, g, b },
+            },
+        },
+    }
+}
+
+/// Create a new terminal instance.
+///
+/// # Safety
+/// `terminal` must be a valid writable pointer (or NULL, returning `GHOSTTY_INVALID_VALUE`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_terminal_new(
+    _allocator: *const GhosttyAllocator,
+    terminal: *mut GhosttyTerminal,
+    cols: u16,
+    rows: u16,
+) -> GhosttyResult {
+    if terminal.is_null() || cols == 0 || rows == 0 {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    let boxed = Box::new(TerminalHandle {
+        term: Terminal::new(Config::new(cols, rows)),
+    });
+    let raw = Box::into_raw(boxed).cast::<GhosttyTerminalImpl>();
+    // SAFETY: Caller guarantees `terminal` is writable when non-null.
+    unsafe { *terminal = raw };
+    GHOSTTY_SUCCESS
+}
+
+/// Free a terminal instance created by `ghostty_terminal_new`.
+///
+/// # Safety
+/// `terminal` must be NULL or a live handle returned by `ghostty_terminal_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_terminal_free(terminal: GhosttyTerminal) {
+    if terminal.is_null() {
+        return;
+    }
+    // SAFETY: `terminal` was allocated by `Box::into_raw` in `ghostty_terminal_new`.
+    let _ = unsafe { Box::from_raw(terminal.cast::<TerminalHandle>()) };
+}
+
+/// Feed raw VT bytes into the terminal.
+///
+/// # Safety
+/// `terminal` must be NULL or a valid `GhosttyTerminal`; `data` must be valid
+/// for `len` readable bytes when non-null and `len > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_terminal_vt_write(
+    terminal: GhosttyTerminal,
+    data: *const u8,
+    len: usize,
+) {
+    if terminal.is_null() || data.is_null() || len == 0 {
+        return;
+    }
+    // SAFETY: Caller guarantees `terminal` is a live `TerminalHandle`.
+    let handle = unsafe { &mut *terminal.cast::<TerminalHandle>() };
+    // SAFETY: Caller guarantees `data` is valid for `len` bytes.
+    let bytes = unsafe { core::slice::from_raw_parts(data, len) };
+    handle.term.feed(bytes);
+}
+
+/// Read a single data field from a terminal.
+///
+/// # Safety
+/// `terminal` must be a valid handle (or NULL); `out` must point to storage
+/// matching the output type of `data`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_terminal_get(
+    terminal: GhosttyTerminal,
+    data: GhosttyTerminalData,
+    out: *mut c_void,
+) -> GhosttyResult {
+    // Check key validity before dereferencing handle (matching Ghostty's contract).
+    if data.0 < 0 || data.0 > GHOSTTY_TERMINAL_DATA_MODIFY_OTHER_KEYS_STATE_2.0 {
+        return GHOSTTY_UNSUPPORTED;
+    }
+    if data == GHOSTTY_TERMINAL_DATA_INVALID || terminal.is_null() || out.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    // SAFETY: Caller guarantees `terminal` is a live `TerminalHandle`.
+    let handle = unsafe { &*terminal.cast::<TerminalHandle>() };
+    let term = &handle.term;
+
+    // SAFETY: Caller guarantees `out` points to valid storage for the queried key.
+    unsafe {
+        match data {
+            GHOSTTY_TERMINAL_DATA_COLS => *out.cast::<u16>() = term.cols(),
+            GHOSTTY_TERMINAL_DATA_ROWS => *out.cast::<u16>() = term.rows(),
+            GHOSTTY_TERMINAL_DATA_CURSOR_X => *out.cast::<u16>() = term.cursor_x(),
+            GHOSTTY_TERMINAL_DATA_CURSOR_Y => *out.cast::<u16>() = term.cursor_y(),
+            GHOSTTY_TERMINAL_DATA_CURSOR_PENDING_WRAP => {
+                *out.cast::<bool>() = term.pending_wrap();
+            }
+            GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN => {
+                *out.cast::<GhosttyTerminalScreen>() = GHOSTTY_TERMINAL_SCREEN_PRIMARY;
+            }
+            GHOSTTY_TERMINAL_DATA_CURSOR_VISIBLE => {
+                *out.cast::<bool>() = term.cursor_visible();
+            }
+            GHOSTTY_TERMINAL_DATA_CURSOR_SGR_STYLE => {
+                *out.cast::<GhosttyStyle>() = style_to_c(term.cursor_sgr_style());
+            }
+            GHOSTTY_TERMINAL_DATA_TOTAL_ROWS => *out.cast::<usize>() = term.total_rows(),
+            GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS => {
+                *out.cast::<usize>() = term.scrollback_rows();
+            }
+            GHOSTTY_TERMINAL_DATA_VT_GROUND => *out.cast::<bool>() = term.is_vt_ground(),
+            GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS => return GHOSTTY_UNSUPPORTED,
+            GHOSTTY_TERMINAL_DATA_MEMORY_USAGE => {
+                let usage = out.cast::<GhosttyTerminalMemoryUsage>();
+                let sz = (*usage).size;
+                if sz < core::mem::size_of::<GhosttyTerminalMemoryUsage>() {
+                    return GHOSTTY_INVALID_VALUE;
+                }
+                ptr::write_bytes(out.cast::<u8>(), 0, sz);
+                (*usage).size = sz;
+                (*usage).compression_supported = false;
+            }
+            _ => return GHOSTTY_UNSUPPORTED,
+        }
+    }
+    GHOSTTY_SUCCESS
+}
+
+/// Read multiple data fields from a terminal.
+///
+/// # Safety
+/// `keys` and `values` must hold at least `count` entries when `count > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_terminal_get_multi(
+    terminal: GhosttyTerminal,
+    count: usize,
+    keys: *const GhosttyTerminalData,
+    values: *mut *mut c_void,
+    out_written: *mut usize,
+) -> GhosttyResult {
+    if keys.is_null() || values.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    for i in 0..count {
+        // SAFETY: Caller guarantees `keys` and `values` hold at least `count` entries.
+        let key = unsafe { *keys.add(i) };
+        // SAFETY: Caller guarantees `values[i]` is valid for `key`.
+        let val = unsafe { *values.add(i) };
+        // SAFETY: Forwarding validated key and value pointer.
+        let res = unsafe { ghostty_terminal_get(terminal, key, val) };
+        if res != GHOSTTY_SUCCESS {
+            if !out_written.is_null() {
+                // SAFETY: Caller guarantees `out_written` is writable when non-null.
+                unsafe { *out_written = i };
+            }
+            return res;
+        }
+    }
+    if !out_written.is_null() {
+        // SAFETY: Caller guarantees `out_written` is writable when non-null.
+        unsafe { *out_written = count };
+    }
+    GHOSTTY_SUCCESS
+}
+
+/// Return the compression activity token (constant 0 while compression is unsupported).
+///
+/// # Safety
+/// `terminal` must be valid and `out_activity` writable when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_terminal_compression_activity(
+    terminal: GhosttyTerminal,
+    out_activity: *mut u64,
+) -> GhosttyResult {
+    if terminal.is_null() || out_activity.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    // SAFETY: Caller guarantees `out_activity` is writable.
+    unsafe { *out_activity = 0 };
+    GHOSTTY_SUCCESS
+}
+
+/// Report scrollback compression as unsupported in v1 (documented valid ABI response).
+///
+/// # Safety
+/// `terminal` must be valid and `out_result` writable when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_terminal_compress(
+    terminal: GhosttyTerminal,
+    mode: GhosttyTerminalCompressionMode,
+    out_result: *mut GhosttyTerminalCompressionResult,
+) -> GhosttyResult {
+    if terminal.is_null() || out_result.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    if mode != GHOSTTY_TERMINAL_COMPRESSION_MODE_INCREMENTAL
+        && mode != GHOSTTY_TERMINAL_COMPRESSION_MODE_FULL
+    {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    // SAFETY: Caller guarantees `out_result` is writable.
+    unsafe { *out_result = GHOSTTY_TERMINAL_COMPRESSION_RESULT_UNSUPPORTED };
+    GHOSTTY_SUCCESS
+}
+
+/// Resolve a `GhosttyPoint` to a `GhosttyGridRef`.
+///
+/// # Safety
+/// `terminal` must be a live handle; `out_ref` must be writable when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_terminal_grid_ref(
+    terminal: GhosttyTerminal,
+    point: GhosttyPoint,
+    out_ref: *mut GhosttyGridRef,
+) -> GhosttyResult {
+    if terminal.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    // SAFETY: Caller guarantees `terminal` is a live `TerminalHandle`.
+    let handle = unsafe { &*terminal.cast::<TerminalHandle>() };
+    let term = &handle.term;
+    // SAFETY: All `GhosttyPointTag` variants store `coordinate` in `point.value`.
+    let coord = unsafe { point.value.coordinate };
+    if coord.x >= term.cols() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+
+    let resolved = match point.tag {
+        GHOSTTY_POINT_TAG_ACTIVE | GHOSTTY_POINT_TAG_VIEWPORT => {
+            if coord.y >= u32::from(term.rows()) {
+                return GHOSTTY_INVALID_VALUE;
+            }
+            term.resolve_active_page(coord.y as u16)
+        }
+        GHOSTTY_POINT_TAG_SCREEN => term.resolve_screen_page(coord.y as usize),
+        GHOSTTY_POINT_TAG_HISTORY => {
+            if (coord.y as usize) >= term.scrollback_rows() {
+                return GHOSTTY_INVALID_VALUE;
+            }
+            term.resolve_screen_page(coord.y as usize)
+        }
+        _ => return GHOSTTY_INVALID_VALUE,
+    };
+
+    let Some((page, local_y)) = resolved else {
+        return GHOSTTY_INVALID_VALUE;
+    };
+
+    if !out_ref.is_null() {
+        // SAFETY: Caller guarantees `out_ref` is writable.
+        unsafe {
+            *out_ref = GhosttyGridRef {
+                node: (page as *const Page).cast::<c_void>().cast_mut(),
+                x: coord.x,
+                y: local_y,
+            };
+        }
+    }
+    GHOSTTY_SUCCESS
+}
+
+/// Convert a `GhosttyGridRef` back to coordinates in the requested coordinate system.
+///
+/// # Safety
+/// `terminal` and `ref_` must be valid; `out` must be writable when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_terminal_point_from_grid_ref(
+    terminal: GhosttyTerminal,
+    ref_: *const GhosttyGridRef,
+    tag: GhosttyPointTag,
+    out: *mut GhosttyPointCoordinate,
+) -> GhosttyResult {
+    if terminal.is_null() || ref_.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    // SAFETY: Caller guarantees `ref_` is readable.
+    let gref = unsafe { &*ref_ };
+    if gref.node.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    // SAFETY: Caller guarantees `terminal` is a live `TerminalHandle`.
+    let handle = unsafe { &*terminal.cast::<TerminalHandle>() };
+    let term = &handle.term;
+
+    let Some(screen_y) = term.screen_y_from_page_ptr(gref.node.cast::<Page>(), gref.y) else {
+        return GHOSTTY_INVALID_VALUE;
+    };
+    let scrollback = term.scrollback_rows();
+
+    let y = match tag {
+        GHOSTTY_POINT_TAG_ACTIVE | GHOSTTY_POINT_TAG_VIEWPORT => {
+            if screen_y < scrollback {
+                return GHOSTTY_NO_VALUE;
+            }
+            (screen_y - scrollback) as u32
+        }
+        GHOSTTY_POINT_TAG_SCREEN => screen_y as u32,
+        GHOSTTY_POINT_TAG_HISTORY => {
+            if screen_y >= scrollback {
+                return GHOSTTY_NO_VALUE;
+            }
+            screen_y as u32
+        }
+        _ => return GHOSTTY_INVALID_VALUE,
+    };
+
+    if !out.is_null() {
+        // SAFETY: Caller guarantees `out` is writable.
+        unsafe {
+            *out = GhosttyPointCoordinate { x: gref.x, y };
+        }
+    }
+    GHOSTTY_SUCCESS
+}
+
+/// Read the packed cell at a `GhosttyGridRef`.
+///
+/// # Safety
+/// `ref_` must be valid and non-stale; `out_cell` must be writable when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_grid_ref_cell(
+    ref_: *const GhosttyGridRef,
+    out_cell: *mut GhosttyCell,
+) -> GhosttyResult {
+    if ref_.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    // SAFETY: Caller guarantees `ref_` is valid.
+    let gref = unsafe { &*ref_ };
+    if gref.node.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    // SAFETY: `gref.node` points to a live `Box<Page>` until the next mutating terminal call.
+    let page = unsafe { &*gref.node.cast::<Page>() };
+    let Some(cell) = page.cell(gref.x, gref.y) else {
+        return GHOSTTY_INVALID_VALUE;
+    };
+    if !out_cell.is_null() {
+        // SAFETY: Caller guarantees `out_cell` is writable.
+        unsafe { *out_cell = cell.raw() };
+    }
+    GHOSTTY_SUCCESS
+}
+
+/// Read the packed row at a `GhosttyGridRef`.
+///
+/// # Safety
+/// `ref_` must be valid and non-stale; `out_row` must be writable when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_grid_ref_row(
+    ref_: *const GhosttyGridRef,
+    out_row: *mut GhosttyRow,
+) -> GhosttyResult {
+    if ref_.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    // SAFETY: Caller guarantees `ref_` is valid.
+    let gref = unsafe { &*ref_ };
+    if gref.node.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    // SAFETY: `gref.node` points to a live `Box<Page>` until the next mutating terminal call.
+    let page = unsafe { &*gref.node.cast::<Page>() };
+    let Some(row) = page.row(gref.y) else {
+        return GHOSTTY_INVALID_VALUE;
+    };
+    if !out_row.is_null() {
+        // SAFETY: Caller guarantees `out_row` is writable.
+        unsafe { *out_row = row.raw() };
+    }
+    GHOSTTY_SUCCESS
+}
+
+/// Read the grapheme codepoints at a `GhosttyGridRef` (single codepoint in S1).
+///
+/// # Safety
+/// `ref_` must be valid; `buf` must hold `buf_len` `u32` elements when non-null;
+/// `out_written` must be non-null and writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_grid_ref_graphemes(
+    ref_: *const GhosttyGridRef,
+    buf: *mut u32,
+    buf_len: usize,
+    out_written: *mut usize,
+) -> GhosttyResult {
+    if ref_.is_null() || out_written.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    // SAFETY: Caller guarantees `ref_` is valid.
+    let gref = unsafe { &*ref_ };
+    if gref.node.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    // SAFETY: `gref.node` points to a live `Box<Page>`.
+    let page = unsafe { &*gref.node.cast::<Page>() };
+    let Some(cell) = page.cell(gref.x, gref.y) else {
+        return GHOSTTY_INVALID_VALUE;
+    };
+    let cp = cell.cp();
+    if cp == 0 {
+        // SAFETY: Caller guarantees `out_written` is writable.
+        unsafe { *out_written = 0 };
+        return GHOSTTY_SUCCESS;
+    }
+    if buf.is_null() || buf_len < 1 {
+        // SAFETY: Caller guarantees `out_written` is writable.
+        unsafe { *out_written = 1 };
+        return GHOSTTY_OUT_OF_SPACE;
+    }
+    // SAFETY: Caller guarantees `buf` has space for at least 1 `u32` and `out_written` is writable.
+    unsafe {
+        *buf = cp;
+        *out_written = 1;
+    }
+    GHOSTTY_SUCCESS
+}
+
+/// Read the hyperlink URI at a `GhosttyGridRef` (always empty in S1).
+///
+/// # Safety
+/// `ref_` must be valid; `out_written` must be non-null and writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_grid_ref_hyperlink_uri(
+    ref_: *const GhosttyGridRef,
+    _buf: *mut u8,
+    _buf_len: usize,
+    out_written: *mut usize,
+) -> GhosttyResult {
+    if ref_.is_null() || out_written.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    // SAFETY: Caller guarantees `ref_` is valid.
+    let gref = unsafe { &*ref_ };
+    if gref.node.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    // SAFETY: Caller guarantees `out_written` is writable.
+    unsafe { *out_written = 0 };
+    GHOSTTY_SUCCESS
+}
+
+/// Read the `GhosttyStyle` at a `GhosttyGridRef`.
+///
+/// # Safety
+/// `ref_` must be valid and non-stale; `out_style` must be writable when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ghostty_grid_ref_style(
+    ref_: *const GhosttyGridRef,
+    out_style: *mut GhosttyStyle,
+) -> GhosttyResult {
+    if ref_.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    // SAFETY: Caller guarantees `ref_` is valid.
+    let gref = unsafe { &*ref_ };
+    if gref.node.is_null() {
+        return GHOSTTY_INVALID_VALUE;
+    }
+    // SAFETY: `gref.node` points to a live `Box<Page>`.
+    let page = unsafe { &*gref.node.cast::<Page>() };
+    let Some(style) = page.cell_style(gref.x, gref.y) else {
+        return GHOSTTY_INVALID_VALUE;
+    };
+    if !out_style.is_null() {
+        // SAFETY: Caller guarantees `out_style` is writable.
+        unsafe { *out_style = style_to_c(style) };
+    }
+    GHOSTTY_SUCCESS
+}
+
+/// Return the terminal display width of a Unicode codepoint (provisional in S1).
+#[unsafe(no_mangle)]
+pub extern "C" fn ghostty_unicode_codepoint_width(cp: u32) -> u8 {
+    nd7term::width::codepoint_width(cp)
+}

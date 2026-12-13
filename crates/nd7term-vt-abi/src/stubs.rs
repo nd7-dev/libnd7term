@@ -110,114 +110,6 @@ pub unsafe extern "C" fn ghostty_focus_encode(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_formatter_format(
-    _formatter: GhosttyFormatter,
-    _writer: GhosttyWriter,
-) -> GhosttyResult {
-    GHOSTTY_UNSUPPORTED
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_formatter_format_alloc(
-    _formatter: GhosttyFormatter,
-    _allocator: *const GhosttyAllocator,
-    _out_ptr: *mut *mut u8,
-    _out_len: *mut usize,
-) -> GhosttyResult {
-    GHOSTTY_UNSUPPORTED
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_formatter_format_buf(
-    _formatter: GhosttyFormatter,
-    _buf: *mut u8,
-    _buf_len: usize,
-    _out_written: *mut usize,
-) -> GhosttyResult {
-    GHOSTTY_UNSUPPORTED
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_formatter_free(_formatter: GhosttyFormatter) {}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_formatter_get(
-    _formatter: GhosttyFormatter,
-    _option: GhosttyFormatterOption,
-    _out: *mut core::ffi::c_void,
-) -> GhosttyResult {
-    GHOSTTY_UNSUPPORTED
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_formatter_set(
-    _formatter: GhosttyFormatter,
-    _option: GhosttyFormatterOption,
-    _value: *const core::ffi::c_void,
-) -> GhosttyResult {
-    GHOSTTY_UNSUPPORTED
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_formatter_terminal_new(
-    _allocator: *const GhosttyAllocator,
-    _formatter: *mut GhosttyFormatter,
-    _terminal: GhosttyTerminal,
-) -> GhosttyResult {
-    if !_formatter.is_null() {
-        // SAFETY: caller passed a valid out-pointer or NULL.
-        unsafe {
-            *_formatter = core::ptr::null_mut();
-        }
-    }
-    GHOSTTY_UNSUPPORTED
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_grid_ref_cell(
-    _ref: *const GhosttyGridRef,
-    _out_cell: *mut GhosttyCell,
-) -> GhosttyResult {
-    GHOSTTY_UNSUPPORTED
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_grid_ref_graphemes(
-    _ref: *const GhosttyGridRef,
-    _buf: *mut u32,
-    _buf_len: usize,
-    _out_written: *mut usize,
-) -> GhosttyResult {
-    GHOSTTY_UNSUPPORTED
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_grid_ref_hyperlink_uri(
-    _ref: *const GhosttyGridRef,
-    _buf: *mut u8,
-    _buf_len: usize,
-    _out_written: *mut usize,
-) -> GhosttyResult {
-    GHOSTTY_UNSUPPORTED
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_grid_ref_row(
-    _ref: *const GhosttyGridRef,
-    _out_row: *mut GhosttyRow,
-) -> GhosttyResult {
-    GHOSTTY_UNSUPPORTED
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_grid_ref_style(
-    _ref: *const GhosttyGridRef,
-    _out_style: *mut GhosttyStyle,
-) -> GhosttyResult {
-    GHOSTTY_UNSUPPORTED
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ghostty_key_encoder_encode(
     _encoder: GhosttyKeyEncoder,
     _event: GhosttyKeyEvent,
@@ -1381,23 +1273,6 @@ pub unsafe extern "C" fn ghostty_snapshot_encode_buf(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_terminal_compress(
-    _terminal: GhosttyTerminal,
-    _mode: GhosttyTerminalCompressionMode,
-    _out_result: *mut GhosttyTerminalCompressionResult,
-) -> GhosttyResult {
-    GHOSTTY_UNSUPPORTED
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_terminal_compression_activity(
-    _terminal: GhosttyTerminal,
-    _out_activity: *mut u64,
-) -> GhosttyResult {
-    GHOSTTY_UNSUPPORTED
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ghostty_terminal_continuation_alloc(
     _terminal: GhosttyTerminal,
     _allocator: *const GhosttyAllocator,
@@ -1426,38 +1301,6 @@ pub unsafe extern "C" fn ghostty_terminal_continuation_write(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_terminal_free(_terminal: GhosttyTerminal) {}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_terminal_get(
-    _terminal: GhosttyTerminal,
-    _data: GhosttyTerminalData,
-    _out: *mut core::ffi::c_void,
-) -> GhosttyResult {
-    GHOSTTY_UNSUPPORTED
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_terminal_get_multi(
-    _terminal: GhosttyTerminal,
-    _count: usize,
-    _keys: *const GhosttyTerminalData,
-    _values: *mut *mut core::ffi::c_void,
-    _out_written: *mut usize,
-) -> GhosttyResult {
-    GHOSTTY_UNSUPPORTED
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_terminal_grid_ref(
-    _terminal: GhosttyTerminal,
-    _point: GhosttyPoint,
-    _out_ref: *mut GhosttyGridRef,
-) -> GhosttyResult {
-    GHOSTTY_UNSUPPORTED
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ghostty_terminal_grid_ref_track(
     _terminal: GhosttyTerminal,
     _point: GhosttyPoint,
@@ -1467,36 +1310,10 @@ pub unsafe extern "C" fn ghostty_terminal_grid_ref_track(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_terminal_new(
-    _allocator: *const GhosttyAllocator,
-    _terminal: *mut GhosttyTerminal,
-    _cols: u16,
-    _rows: u16,
-) -> GhosttyResult {
-    if !_terminal.is_null() {
-        // SAFETY: caller passed a valid out-pointer or NULL.
-        unsafe {
-            *_terminal = core::ptr::null_mut();
-        }
-    }
-    GHOSTTY_UNSUPPORTED
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ghostty_terminal_paste(
     _terminal: GhosttyTerminal,
     _paste: *const GhosttyPaste,
     _out_pasted: *mut bool,
-) -> GhosttyResult {
-    GHOSTTY_UNSUPPORTED
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_terminal_point_from_grid_ref(
-    _terminal: GhosttyTerminal,
-    _ref: *const GhosttyGridRef,
-    _tag: GhosttyPointTag,
-    _out: *mut GhosttyPointCoordinate,
 ) -> GhosttyResult {
     GHOSTTY_UNSUPPORTED
 }
@@ -1625,14 +1442,6 @@ pub unsafe extern "C" fn ghostty_terminal_set(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_terminal_vt_write(
-    _terminal: GhosttyTerminal,
-    _data: *const u8,
-    _len: usize,
-) {
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ghostty_terminal_vt_write_until(
     _terminal: GhosttyTerminal,
     _data: *const u8,
@@ -1675,11 +1484,6 @@ pub unsafe extern "C" fn ghostty_tracked_grid_ref_snapshot(
     _out_ref: *mut GhosttyGridRef,
 ) -> GhosttyResult {
     GHOSTTY_UNSUPPORTED
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_unicode_codepoint_width(_cp: u32) -> u8 {
-    0
 }
 
 #[unsafe(no_mangle)]
