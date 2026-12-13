@@ -477,10 +477,7 @@ impl Page {
             cells: vec![PackedCell::EMPTY; total_cells],
             styles: StyleSet::new(),
             graphemes: HashMap::new(),
-            hyperlinks: vec![HyperlinkEntry {
-                id: None,
-                uri: Box::new([]),
-            }],
+            hyperlinks: Vec::new(),
             hyperlink_index: HashMap::new(),
             cell_hyperlinks: HashMap::new(),
         })
@@ -629,11 +626,11 @@ impl Page {
         if let Some(&existing) = self.hyperlink_index.get(&key) {
             return existing;
         }
-        if self.hyperlinks.len() > MAX_PAGE_HYPERLINKS {
+        if self.hyperlinks.len() >= MAX_PAGE_HYPERLINKS {
             return 0;
         }
-        let link_id = self.hyperlinks.len() as u32;
         self.hyperlinks.push(key.clone());
+        let link_id = self.hyperlinks.len() as u32;
         self.hyperlink_index.insert(key, link_id);
         link_id
     }
@@ -662,7 +659,8 @@ impl Page {
             return None;
         }
         let &link_id = self.cell_hyperlinks.get(&idx)?;
-        self.hyperlinks.get(link_id as usize)
+        let slot = usize::try_from(link_id.checked_sub(1)?).ok()?;
+        self.hyperlinks.get(slot)
     }
 
     /// Read the raw hyperlink URI bytes attached to `(x, y)`, if any.
@@ -691,6 +689,7 @@ impl Page {
 
     /// Clear side-table metadata for `start_x..end_x` in row `y` if the row has
     /// any grapheme or hyperlink flag set. Zero-cost on plain rows.
+    #[inline]
     pub fn clear_row_extras(&mut self, y: u16, start_x: u16, end_x: u16) {
         let Some(&row) = self.rows.get(usize::from(y)) else {
             return;
@@ -2649,6 +2648,7 @@ impl Terminal {
 
         let mut offset = 0;
         let cols = usize::from(self.cols);
+        let blank = self.blank_cell();
         let prot_bits = if self.cursor_protected {
             PackedCell::PROTECTED_BIT
         } else {
@@ -2660,7 +2660,6 @@ impl Terminal {
                 self.perform_wrap();
             }
 
-            let blank = self.blank_cell();
             let (pidx, ly) = self.locate_active_row(self.cursor_y);
             let style_id = self.pages[pidx].intern_style(self.cursor_style);
             let link_id = match &self.active_hyperlink {
