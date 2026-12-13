@@ -28,6 +28,7 @@ use crate::osc::{
     ColorRequest, ColorTarget, ProgressState, Terminator as OscTerminator, base64_decode,
 };
 use crate::parser::Dcs;
+use crate::selection::{ScreenPoint, Selection, TrackedSelection};
 use crate::sgr::{Attribute as SgrAttribute, Rgb as SgrRgb};
 use crate::size_report::{self, Size as SizeReportSize, Style as SizeReportStyle};
 use crate::stream::{BoundarySet, Stop};
@@ -1936,6 +1937,7 @@ struct InactiveScreen {
     active_hyperlink: Option<HyperlinkEntry>,
     kitty_keyboard: KittyKeyboardStack,
     tracked_pins: HashMap<u64, TrackedPinEntry>,
+    selection: Option<TrackedSelection>,
     dirty_rows: Vec<u64>,
 }
 
@@ -1967,6 +1969,7 @@ impl InactiveScreen {
             active_hyperlink: None,
             kitty_keyboard: KittyKeyboardStack::new(),
             tracked_pins: HashMap::new(),
+            selection: None,
             dirty_rows: vec![0; dirty_words],
         })
     }
@@ -1988,6 +1991,7 @@ pub struct Terminal {
     alternate_generation: u64,
     next_pin_id: u64,
     tracked_pins: HashMap<u64, TrackedPinEntry>,
+    selection: Option<TrackedSelection>,
     inactive_screen: Option<Box<InactiveScreen>>,
     pages: VecDeque<Box<Page>>,
     total_rows: usize,
@@ -2068,6 +2072,7 @@ impl Terminal {
             alternate_generation: 0,
             next_pin_id: 1,
             tracked_pins: HashMap::new(),
+            selection: None,
             inactive_screen: None,
             pages,
             total_rows: usize::from(rows),
@@ -3126,6 +3131,7 @@ impl Terminal {
         core::mem::swap(&mut self.active_hyperlink, &mut other.active_hyperlink);
         core::mem::swap(&mut self.kitty_keyboard, &mut other.kitty_keyboard);
         core::mem::swap(&mut self.tracked_pins, &mut other.tracked_pins);
+        core::mem::swap(&mut self.selection, &mut other.selection);
         core::mem::swap(&mut self.dirty_rows, &mut other.dirty_rows);
 
         self.inactive_screen = Some(other);
@@ -3361,6 +3367,7 @@ impl Terminal {
         self.primary_generation = self.primary_generation.wrapping_add(1);
         self.alternate_generation = self.alternate_generation.wrapping_add(1);
         self.tracked_pins.clear();
+        self.selection = None;
         self.active_screen = ScreenId::Primary;
         self.inactive_screen = None;
         let page_cap = PAGE_ROWS.max(self.rows);
@@ -4239,6 +4246,99 @@ impl Terminal {
             ScreenId::Primary => self.primary_generation,
             ScreenId::Alternate => self.alternate_generation,
         }
+    }
+
+    /// Generation counter for the currently active screen.
+    #[inline]
+    pub fn active_screen_generation(&self) -> u64 {
+        self.screen_generation(self.active_screen)
+    }
+
+    /// Whether a semantic prompt sequence (OSC 133) has been observed on the active screen.
+    #[inline]
+    pub fn semantic_prompt_seen(&self) -> bool {
+        self.semantic_prompt_seen
+    }
+
+    /// Read a row by screen-absolute index `0..total_rows`.
+    #[inline]
+    pub fn screen_row(&self, screen_y: usize) -> Option<PackedRow> {
+        let (page, ly) = self.resolve_screen_page(screen_y)?;
+        page.row(ly)
+    }
+
+    /// Read a cell by screen-absolute row `0..total_rows` and column `0..cols`.
+    #[inline]
+    pub fn screen_cell(&self, screen_y: usize, x: u16) -> Option<PackedCell> {
+        let (page, ly) = self.resolve_screen_page(screen_y)?;
+        page.cell(x, ly)
+    }
+
+    /// Read the grapheme suffix codepoints of a cell at `(screen_y, x)`.
+    #[inline]
+    pub fn screen_cell_graphemes(&self, screen_y: usize, x: u16) -> Option<&[u32]> {
+        let (page, ly) = self.resolve_screen_page(screen_y)?;
+        page.cell_graphemes(x, ly)
+    }
+
+    /// Read the resolved style of a cell at `(screen_y, x)`.
+    #[inline]
+    pub fn screen_cell_style(&self, screen_y: usize, x: u16) -> Option<Style> {
+        let (page, ly) = self.resolve_screen_page(screen_y)?;
+        page.cell_style(x, ly)
+    }
+
+    /// Read the hyperlink entry of a cell at `(screen_y, x)`.
+    #[inline]
+    pub fn screen_cell_hyperlink(&self, screen_y: usize, x: u16) -> Option<&HyperlinkEntry> {
+        let (page, ly) = self.resolve_screen_page(screen_y)?;
+        page.cell_hyperlink(x, ly)
+    }
+
+    /// Return the currently active tracked selection as screen-absolute endpoints, if any.
+    pub fn selection(&self) -> Option<Selection> {
+        let sel = self.selection?;
+        let (sy, sx, _, _, _) = self.tracked_pin_location(sel.start)?;
+        let (ey, ex, _, _, _) = self.tracked_pin_location(sel.end)?;
+        Some(Selection::new(
+            ScreenPoint::new(sy, sx),
+            ScreenPoint::new(ey, ex),
+            sel.rectangle,
+        ))
+    }
+
+    /// Clear any active selection on the active screen.
+    pub fn clear_selection(&mut self) {
+        if let Some(old) = self.selection.take() {
+            self.untrack_pin(old.start);
+            self.untrack_pin(old.end);
+        }
+    }
+
+    /// Set the active selection on the active screen (replacing any existing selection).
+    /// Returns `false` if either endpoint is out of bounds.
+    pub fn set_selection(&mut self, sel: Selection) -> bool {
+        if sel.start.y >= self.total_rows
+            || sel.start.x >= self.cols
+            || sel.end.y >= self.total_rows
+            || sel.end.x >= self.cols
+        {
+            return false;
+        }
+        self.clear_selection();
+        let Some(start) = self.track_pin(sel.start.y, sel.start.x) else {
+            return false;
+        };
+        let Some(end) = self.track_pin(sel.end.y, sel.end.x) else {
+            self.untrack_pin(start);
+            return false;
+        };
+        self.selection = Some(TrackedSelection {
+            start,
+            end,
+            rectangle: sel.rectangle,
+        });
+        true
     }
 
     fn locate_row_in_pages(

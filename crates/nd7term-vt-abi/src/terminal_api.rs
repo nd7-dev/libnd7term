@@ -27,6 +27,7 @@ use nd7term::size_report::{self, Size as SizeReportSize, Style as SizeReportStyl
 use nd7term::stream::{BoundarySet, EndReason, Introducer, StringKind};
 
 use crate::core_api::{ghostty_alloc, ghostty_free};
+use crate::selection_api::{selection_from_c, selection_to_c};
 use crate::types::*;
 
 /// C ABI callback table stored on each `TerminalHandle`.
@@ -926,6 +927,15 @@ pub unsafe extern "C" fn ghostty_terminal_get(
             GHOSTTY_TERMINAL_DATA_VIEWPORT_ACTIVE => {
                 *out.cast::<bool>() = term.viewport_active();
             }
+            GHOSTTY_TERMINAL_DATA_SELECTION => {
+                let Some(sel) = term.selection() else {
+                    return GHOSTTY_NO_VALUE;
+                };
+                let Some(c_sel) = selection_to_c(term, sel) else {
+                    return GHOSTTY_NO_VALUE;
+                };
+                *out.cast::<GhosttySelection>() = c_sel;
+            }
             GHOSTTY_TERMINAL_DATA_CURSOR_AT_PROMPT => {
                 *out.cast::<bool>() = term.cursor_is_at_prompt();
             }
@@ -1277,7 +1287,10 @@ pub unsafe extern "C" fn ghostty_terminal_point_from_grid_ref(
     GHOSTTY_SUCCESS
 }
 
-fn resolve_point_to_screen_y(term: &Terminal, point: GhosttyPoint) -> Option<(usize, u16)> {
+pub(crate) fn resolve_point_to_screen_y(
+    term: &Terminal,
+    point: GhosttyPoint,
+) -> Option<(usize, u16)> {
     // SAFETY: All `GhosttyPointTag` variants store `coordinate` in `point.value`.
     let coord = unsafe { point.value.coordinate };
     if coord.x >= term.cols() {
@@ -2184,6 +2197,21 @@ pub unsafe extern "C" fn ghostty_terminal_set(
                 unsafe { *value.cast::<bool>() }
             };
             handle.term.set_glyph_protocol(enabled);
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_TERMINAL_OPT_SELECTION => {
+            if value.is_null() {
+                handle.term.clear_selection();
+                return GHOSTTY_SUCCESS;
+            }
+            // SAFETY: `SELECTION` takes `*const GhosttySelection`.
+            let c_sel = unsafe { &*value.cast::<GhosttySelection>() };
+            let Some(sel) = selection_from_c(&handle.term, c_sel) else {
+                return GHOSTTY_INVALID_VALUE;
+            };
+            if !handle.term.set_selection(sel) {
+                return GHOSTTY_INVALID_VALUE;
+            }
             GHOSTTY_SUCCESS
         }
         GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_STYLE => {

@@ -22,6 +22,7 @@ pub mod mouse;
 pub mod osc;
 pub mod parser;
 pub mod paste;
+pub mod selection;
 pub mod sgr;
 pub mod size_report;
 pub mod stream;
