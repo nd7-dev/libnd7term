@@ -219,18 +219,32 @@ int main(int argc, char **argv) {
                 ghostty_grid_ref_cell(&ref, &cell);
                 GhosttyCellWide wide = GHOSTTY_CELL_WIDE_NARROW;
                 ghostty_cell_get(cell, GHOSTTY_CELL_DATA_WIDE, &wide);
+                GhosttyCellContentTag ctag = GHOSTTY_CELL_CONTENT_CODEPOINT;
+                ghostty_cell_get(cell, GHOSTTY_CELL_DATA_CONTENT_TAG, &ctag);
                 GhosttyStyle st;
                 ghostty_style_default(&st);
                 ghostty_grid_ref_style(&ref, &st);
+                bool inline_bg = (ctag == GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE ||
+                                  ctag == GHOSTTY_CELL_CONTENT_BG_COLOR_RGB);
                 bool non_default_style = !ghostty_style_is_default(&st);
-                if (non_default_style || wide != GHOSTTY_CELL_WIDE_NARROW) {
+                if (non_default_style || wide != GHOSTTY_CELL_WIDE_NARROW || inline_bg) {
                     printf("cell %u,%u: w=%d fg=", (unsigned)x, (unsigned)y, (int)wide);
                     print_color(st.fg_color);
                     printf(" bg=");
                     print_color(st.bg_color);
                     printf(" ul=");
                     print_color(st.underline_color);
-                    printf(" flags=0x%04x\n", (unsigned)(st.flags & 0x07FF));
+                    printf(" flags=0x%04x", (unsigned)(st.flags & 0x07FF));
+                    if (ctag == GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE) {
+                        uint8_t idx = 0;
+                        ghostty_cell_get(cell, GHOSTTY_CELL_DATA_COLOR_PALETTE, &idx);
+                        printf(" ibg=p%u", (unsigned)idx);
+                    } else if (ctag == GHOSTTY_CELL_CONTENT_BG_COLOR_RGB) {
+                        GhosttyColorRgb rgb = {0, 0, 0};
+                        ghostty_cell_get(cell, GHOSTTY_CELL_DATA_COLOR_RGB, &rgb);
+                        printf(" ibg=#%02x%02x%02x", (unsigned)rgb.r, (unsigned)rgb.g, (unsigned)rgb.b);
+                    }
+                    printf("\n");
                 }
             }
         }

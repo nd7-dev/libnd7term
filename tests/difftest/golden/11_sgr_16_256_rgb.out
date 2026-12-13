@@ -1,0 +1,12 @@
+# ghostty_commit=58deb5fb92503433c9da25047f9e7932b0ef1a2c cols=20 rows=6
+cols=20 rows=6 cursor=7,0 pending_wrap=0 scrollback=0
+--- PLAIN ---
+ABCDEFG
+--- META ---
+cell 0,0: w=0 fg=p1 bg=p4 ul=- flags=0x0000
+cell 1,0: w=0 fg=p10 bg=p11 ul=- flags=0x0000
+cell 2,0: w=0 fg=p196 bg=p21 ul=- flags=0x0000
+cell 3,0: w=0 fg=#0c2238 bg=#4e5a7b ul=- flags=0x0000
+cell 4,0: w=0 fg=#0c2238 bg=#4e5a7b ul=p220 flags=0x0100
+cell 5,0: w=0 fg=#0c2238 bg=#4e5a7b ul=#010203 flags=0x0100
+cell 6,0: w=0 fg=- bg=- ul=- flags=0x0100

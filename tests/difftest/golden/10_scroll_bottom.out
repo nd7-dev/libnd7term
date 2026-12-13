@@ -1,0 +1,16 @@
+# ghostty_commit=58deb5fb92503433c9da25047f9e7932b0ef1a2c cols=20 rows=6
+cols=20 rows=6 cursor=9,5 pending_wrap=0 scrollback=6
+--- PLAIN ---
+line-01
+line-02
+line-03
+line-04
+line-05
+line-06
+line-07
+line-08
+line-09
+line-10
+line-11
+last-line
+--- META ---
