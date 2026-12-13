@@ -8,7 +8,7 @@
 //! (commit `58deb5fb92503433c9da25047f9e7932b0ef1a2c`, MIT).
 //! See `THIRD_PARTY_NOTICES`.
 
-use crate::osc::{ColorRequest, OscCommand, OscParser, Terminator};
+use crate::osc::{ColorRequest, OscCommand, OscParser, ProgressState, Terminator};
 use crate::parser::{Csi, Dcs, Esc};
 use crate::sgr::SgrParser;
 use crate::stream::{BoundarySet, Handler, Stop, Stream};
@@ -611,6 +611,7 @@ pub enum Action<'a> {
     ApcStart,
     ApcPut(u8),
     ApcEnd,
+    ApcCancel,
     ActiveStatusDisplay(StatusDisplay),
     Decaln,
     ConfigureCharset {
@@ -648,7 +649,14 @@ pub enum Action<'a> {
         terminator: Terminator,
     },
     SemanticPrompt(&'a [u8]),
-    ProgramStatus(&'a [u8]),
+    ProgressReport {
+        state: ProgressState,
+        progress: Option<u8>,
+    },
+    ProgramStatus {
+        payload: &'a [u8],
+        terminator: Terminator,
+    },
     OscUnknown {
         content: &'a [u8],
         truncated: bool,
@@ -827,6 +835,10 @@ impl<H: ActionHandler> Handler for ActionAdapter<'_, H> {
     #[inline]
     fn apc_end(&mut self) {
         self.handler.handle(Action::ApcEnd);
+    }
+
+    fn apc_cancel(&mut self) {
+        self.handler.handle(Action::ApcCancel);
     }
 }
 
@@ -1684,8 +1696,20 @@ fn dispatch_osc(cmd: &OscCommand, handler: &mut impl ActionHandler) {
         OscCommand::ShowDesktopNotification { title, body } => {
             handler.handle(Action::ShowDesktopNotification { title, body });
         }
-        OscCommand::ProgramStatus(payload) => {
-            handler.handle(Action::ProgramStatus(payload));
+        OscCommand::ProgressReport { state, progress } => {
+            handler.handle(Action::ProgressReport {
+                state: *state,
+                progress: *progress,
+            });
+        }
+        OscCommand::ProgramStatus {
+            payload,
+            terminator,
+        } => {
+            handler.handle(Action::ProgramStatus {
+                payload,
+                terminator: *terminator,
+            });
         }
         OscCommand::Unknown {
             content,

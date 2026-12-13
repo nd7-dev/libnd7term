@@ -12,9 +12,10 @@ use nd7term::action::{CursorStyle, Mode, ResizeWindow};
 use nd7term::color::{DEFAULT_PALETTE, Palette};
 use nd7term::grid::{
     ColorScheme, Config, DEFAULT_CLIPBOARD_WRITE_MAX_BYTES, DEFAULT_MAX_SCROLLBACK_BYTES,
-    DeviceAttributes, Effects, Page, ScreenId, ScrollViewport, Style, StyleColor, Terminal,
-    TrackedPin,
+    DeviceAttributes, Effects, Page, ProgramStatusReport, ScreenId, ScrollViewport,
+    SemanticPromptEvent, Style, StyleColor, Terminal, TrackedPin,
 };
+use nd7term::osc::{ProgressState, Terminator as OscTerminator};
 
 use crate::color_api::{rgb_from_c, rgb_to_c};
 use nd7term::modes::{ModeTag, default_configurable};
@@ -40,6 +41,11 @@ pub(crate) struct CCallbacks {
     title_changed: Option<GhosttyTerminalTitleChangedFn>,
     pwd_changed: Option<GhosttyTerminalPwdChangedFn>,
     reset: Option<GhosttyTerminalResetFn>,
+    desktop_notification: Option<GhosttyTerminalDesktopNotificationFn>,
+    progress_report: Option<GhosttyTerminalProgressReportFn>,
+    program_status: Option<GhosttyTerminalProgramStatusFn>,
+    semantic_prompt: Option<GhosttyTerminalSemanticPromptFn>,
+    unknown_sequence: Option<GhosttyTerminalUnknownSequenceFn>,
     clipboard_read: Option<GhosttyTerminalClipboardReadFn>,
 }
 
@@ -59,6 +65,11 @@ impl Default for CCallbacks {
             title_changed: None,
             pwd_changed: None,
             reset: None,
+            desktop_notification: None,
+            progress_report: None,
+            program_status: None,
+            semantic_prompt: None,
+            unknown_sequence: None,
             clipboard_read: None,
         }
     }
@@ -79,6 +90,11 @@ impl CCallbacks {
             || self.title_changed.is_some()
             || self.pwd_changed.is_some()
             || self.reset.is_some()
+            || self.desktop_notification.is_some()
+            || self.progress_report.is_some()
+            || self.program_status.is_some()
+            || self.semantic_prompt.is_some()
+            || self.unknown_sequence.is_some()
             || self.clipboard_read.is_some()
     }
 }
@@ -261,6 +277,99 @@ impl Effects for CAbiEffects<'_> {
         }
     }
 
+    fn desktop_notification(&mut self, title: &[u8], body: &[u8]) {
+        if let Some(cb) = self.cbs.desktop_notification {
+            let notif = GhosttyTerminalDesktopNotification {
+                title: slice_to_gstr(title),
+                body: slice_to_gstr(body),
+            };
+            // SAFETY: Invoking caller-registered C callback with borrowed `notif`.
+            unsafe { cb(self.terminal, self.cbs.userdata, &notif) };
+        }
+    }
+
+    fn progress_report(&mut self, state: ProgressState, progress: Option<u8>) {
+        if let Some(cb) = self.cbs.progress_report {
+            let report = GhosttyTerminalProgressReport {
+                state: GhosttyTerminalProgressState(state as i32),
+                progress: progress.map_or(-1, |p| p as i8),
+            };
+            // SAFETY: Invoking caller-registered C callback with borrowed `report`.
+            unsafe { cb(self.terminal, self.cbs.userdata, &report) };
+        }
+    }
+
+    fn has_program_status(&self) -> bool {
+        self.cbs.program_status.is_some()
+    }
+
+    fn program_status(&mut self, report: &ProgramStatusReport) {
+        if let Some(cb) = self.cbs.program_status {
+            let c_rep = GhosttyTerminalProgramStatus {
+                state: GhosttyProgramStatusState(report.state as i32),
+                kind: GhosttyProgramStatusKind(report.kind as i32),
+                progress: report.progress,
+                id: slice_to_gstr(&report.id),
+                app: slice_to_gstr(&report.app),
+                title: slice_to_gstr(&report.title),
+                message: slice_to_gstr(&report.message),
+            };
+            // SAFETY: Invoking caller-registered C callback with borrowed `c_rep`.
+            unsafe { cb(self.terminal, self.cbs.userdata, &c_rep) };
+        }
+    }
+
+    fn semantic_prompt(&mut self, event: &SemanticPromptEvent) {
+        if let Some(cb) = self.cbs.semantic_prompt {
+            let c_ev = GhosttyTerminalSemanticPrompt {
+                kind: GhosttySemanticPromptKind(event.kind as i32),
+                prompt_kind: GhosttySemanticPromptPromptKind(event.prompt_kind as i32),
+                has_exit_code: event.exit_code.is_some(),
+                exit_code: event.exit_code.unwrap_or(0),
+                command: slice_to_gstr(&event.command),
+                error: slice_to_gstr(&event.error),
+            };
+            // SAFETY: Invoking caller-registered C callback with borrowed `c_ev`.
+            unsafe { cb(self.terminal, self.cbs.userdata, &c_ev) };
+        }
+    }
+
+    fn unknown_osc(&mut self, content: &[u8], truncated: bool, terminator: OscTerminator) {
+        if let Some(cb) = self.cbs.unknown_sequence {
+            let c_seq = GhosttyTerminalUnknownSequence {
+                tag: GHOSTTY_TERMINAL_UNKNOWN_SEQUENCE_OSC,
+                value: GhosttyTerminalUnknownSequenceValue {
+                    osc: GhosttyTerminalUnknownOscSequence {
+                        content: slice_to_gstr(content),
+                        truncated,
+                        terminator: match terminator {
+                            OscTerminator::Bel => GHOSTTY_OSC_TERMINATOR_BEL,
+                            OscTerminator::St => GHOSTTY_OSC_TERMINATOR_ST,
+                        },
+                    },
+                },
+            };
+            // SAFETY: Invoking caller-registered C callback with borrowed `c_seq`.
+            unsafe { cb(self.terminal, self.cbs.userdata, &c_seq) };
+        }
+    }
+
+    fn unknown_apc(&mut self, content: &[u8], truncated: bool) {
+        if let Some(cb) = self.cbs.unknown_sequence {
+            let c_seq = GhosttyTerminalUnknownSequence {
+                tag: GHOSTTY_TERMINAL_UNKNOWN_SEQUENCE_APC,
+                value: GhosttyTerminalUnknownSequenceValue {
+                    apc: GhosttyTerminalUnknownStringSequence {
+                        content: slice_to_gstr(content),
+                        truncated,
+                    },
+                },
+            };
+            // SAFETY: Invoking caller-registered C callback with borrowed `c_seq`.
+            unsafe { cb(self.terminal, self.cbs.userdata, &c_seq) };
+        }
+    }
+
     fn has_clipboard_read(&self) -> bool {
         self.cbs.clipboard_read.is_some()
     }
@@ -270,6 +379,18 @@ impl Effects for CAbiEffects<'_> {
 pub(crate) struct TrackedGridRefHandle {
     terminal: GhosttyTerminal,
     pin: TrackedPin,
+}
+
+#[inline]
+fn slice_to_gstr(bytes: &[u8]) -> GhosttyString {
+    GhosttyString {
+        ptr: if bytes.is_empty() {
+            ptr::null()
+        } else {
+            bytes.as_ptr()
+        },
+        len: bytes.len(),
+    }
 }
 
 /// Internal handle backing `GhosttyTerminal`.
@@ -1610,6 +1731,78 @@ pub unsafe extern "C" fn ghostty_terminal_set(
                     unsafe { core::mem::transmute::<*const c_void, GhosttyTerminalResetFn>(value) };
                 Some(cb)
             };
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_TERMINAL_OPT_DESKTOP_NOTIFICATION => {
+            handle.cbs.desktop_notification = if value.is_null() {
+                None
+            } else {
+                // SAFETY: Caller passes a `GhosttyTerminalDesktopNotificationFn` function pointer.
+                let cb = unsafe {
+                    core::mem::transmute::<*const c_void, GhosttyTerminalDesktopNotificationFn>(
+                        value,
+                    )
+                };
+                Some(cb)
+            };
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_TERMINAL_OPT_PROGRESS_REPORT => {
+            handle.cbs.progress_report = if value.is_null() {
+                None
+            } else {
+                // SAFETY: Caller passes a `GhosttyTerminalProgressReportFn` function pointer.
+                let cb = unsafe {
+                    core::mem::transmute::<*const c_void, GhosttyTerminalProgressReportFn>(value)
+                };
+                Some(cb)
+            };
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_TERMINAL_OPT_PROGRAM_STATUS => {
+            handle.cbs.program_status = if value.is_null() {
+                None
+            } else {
+                // SAFETY: Caller passes a `GhosttyTerminalProgramStatusFn` function pointer.
+                let cb = unsafe {
+                    core::mem::transmute::<*const c_void, GhosttyTerminalProgramStatusFn>(value)
+                };
+                Some(cb)
+            };
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT => {
+            handle.cbs.semantic_prompt = if value.is_null() {
+                None
+            } else {
+                // SAFETY: Caller passes a `GhosttyTerminalSemanticPromptFn` function pointer.
+                let cb = unsafe {
+                    core::mem::transmute::<*const c_void, GhosttyTerminalSemanticPromptFn>(value)
+                };
+                Some(cb)
+            };
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_TERMINAL_OPT_UNKNOWN_SEQUENCE => {
+            handle.cbs.unknown_sequence = if value.is_null() {
+                None
+            } else {
+                // SAFETY: Caller passes a `GhosttyTerminalUnknownSequenceFn` function pointer.
+                let cb = unsafe {
+                    core::mem::transmute::<*const c_void, GhosttyTerminalUnknownSequenceFn>(value)
+                };
+                Some(cb)
+            };
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_TERMINAL_OPT_UNKNOWN_MAX_BYTES => {
+            let max_bytes = if value.is_null() {
+                0
+            } else {
+                // SAFETY: `UNKNOWN_MAX_BYTES` takes `*const usize`.
+                unsafe { *value.cast::<usize>() }
+            };
+            handle.term.set_unknown_max_bytes(max_bytes);
             GHOSTTY_SUCCESS
         }
         GHOSTTY_TERMINAL_OPT_TITLE => {

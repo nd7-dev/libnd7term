@@ -611,6 +611,7 @@ pub trait ParserSink {
     fn apc_start(&mut self);
     fn apc_put(&mut self, byte: u8);
     fn apc_end(&mut self);
+    fn apc_cancel(&mut self) {}
 }
 
 /// Table-driven VT escape sequence parser with bounded fixed-capacity state.
@@ -695,7 +696,12 @@ impl Parser {
                     }
                 }
                 State::DcsPassthrough => sink.dcs_unhook(),
-                State::SosPmApcString => sink.apc_end(),
+                State::SosPmApcString => {
+                    if byte == 0x18 || byte == 0x1A {
+                        sink.apc_cancel();
+                    }
+                    sink.apc_end();
+                }
                 _ => {}
             }
         }

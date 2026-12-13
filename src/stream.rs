@@ -154,6 +154,9 @@ pub trait Handler {
 
     /// End an APC/SOS/PM string.
     fn apc_end(&mut self) {}
+
+    /// APC/SOS/PM string cancelled by CAN (`0x18`) or SUB (`0x1A`).
+    fn apc_cancel(&mut self) {}
 }
 
 struct ParserAdapter<'a, H: Handler> {
@@ -233,6 +236,10 @@ impl<H: Handler> ParserSink for ParserAdapter<'_, H> {
     #[inline]
     fn apc_end(&mut self) {
         self.handler.apc_end();
+    }
+
+    fn apc_cancel(&mut self) {
+        self.handler.apc_cancel();
     }
 }
 

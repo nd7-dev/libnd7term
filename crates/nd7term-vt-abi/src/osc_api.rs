@@ -26,9 +26,10 @@ fn command_type_of(cmd: &OscCommand) -> GhosttyOscCommandType {
         OscCommand::ReportPwd(_) => GHOSTTY_OSC_COMMAND_REPORT_PWD,
         OscCommand::MouseShape(_) => GHOSTTY_OSC_COMMAND_MOUSE_SHAPE,
         OscCommand::ShowDesktopNotification { .. } => GHOSTTY_OSC_COMMAND_SHOW_DESKTOP_NOTIFICATION,
+        OscCommand::ProgressReport { .. } => GHOSTTY_OSC_COMMAND_CONEMU_PROGRESS_REPORT,
         OscCommand::HyperlinkStart { .. } => GHOSTTY_OSC_COMMAND_HYPERLINK_START,
         OscCommand::HyperlinkEnd => GHOSTTY_OSC_COMMAND_HYPERLINK_END,
-        OscCommand::ProgramStatus(_) => GHOSTTY_OSC_COMMAND_PROGRAM_STATUS,
+        OscCommand::ProgramStatus { .. } => GHOSTTY_OSC_COMMAND_PROGRAM_STATUS,
         OscCommand::Unknown { .. } => GHOSTTY_OSC_COMMAND_UNKNOWN,
     }
 }

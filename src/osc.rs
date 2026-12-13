@@ -57,6 +57,17 @@ pub enum ColorRequest {
     ResetSpecial,
 }
 
+/// ConEmu / OSC 9;4 progress report state (matches `GhosttyTerminalProgressState`).
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgressState {
+    Remove = 0,
+    Set = 1,
+    Error = 2,
+    Indeterminate = 3,
+    Pause = 4,
+}
+
 /// Parsed OSC command produced by `OscParser::end`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OscCommand {
@@ -93,8 +104,16 @@ pub enum OscCommand {
     SemanticPrompt(Vec<u8>),
     /// OSC 9 or OSC 777: desktop notification.
     ShowDesktopNotification { title: Vec<u8>, body: Vec<u8> },
+    /// OSC 9;4: progress report (`state`, optional `0..=100` percentage).
+    ProgressReport {
+        state: ProgressState,
+        progress: Option<u8>,
+    },
     /// OSC 7501: program status protocol payload.
-    ProgramStatus(Vec<u8>),
+    ProgramStatus {
+        payload: Vec<u8>,
+        terminator: Terminator,
+    },
     /// Unknown OSC sequence captured when `unknown_max_bytes > 0`.
     Unknown {
         content: Vec<u8>,
@@ -281,11 +300,11 @@ impl OscParser {
                 if self.overflowed {
                     return None;
                 }
-                // Plain OSC 9;<msg> desktop notification (ConEmu 9;1..11 handled in T4).
-                if payload.starts_with(b"1;")
+                if let Some(rest) = payload.strip_prefix(b"4;") {
+                    parse_osc_9_4(rest)
+                } else if payload.starts_with(b"1;")
                     || payload.starts_with(b"2;")
                     || payload.starts_with(b"3;")
-                    || payload.starts_with(b"4;")
                     || payload == b"5"
                 {
                     self.capture_unknown(terminator)
@@ -335,7 +354,10 @@ impl OscParser {
                 if self.overflowed {
                     None
                 } else {
-                    Some(OscCommand::ProgramStatus(payload.to_vec()))
+                    Some(OscCommand::ProgramStatus {
+                        payload: payload.to_vec(),
+                        terminator,
+                    })
                 }
             }
             _ => self.capture_unknown(terminator),
@@ -420,6 +442,119 @@ fn parse_osc_5522(payload: &[u8], terminator: Terminator) -> OscCommand {
             terminator,
         },
     }
+}
+
+fn parse_osc_9_4(rest: &[u8]) -> Option<OscCommand> {
+    let mut parts = rest.split(|&b| b == b';');
+    let state_bytes = parts.next()?;
+    let state = match state_bytes {
+        b"0" => ProgressState::Remove,
+        b"1" => ProgressState::Set,
+        b"2" => ProgressState::Error,
+        b"3" => ProgressState::Indeterminate,
+        b"4" => ProgressState::Pause,
+        _ => return None,
+    };
+    let progress = match state {
+        ProgressState::Remove | ProgressState::Indeterminate => None,
+        ProgressState::Set | ProgressState::Error | ProgressState::Pause => {
+            if let Some(p_bytes) = parts.next() {
+                if p_bytes.is_empty() {
+                    None
+                } else {
+                    let v = parse_u32_ascii(p_bytes)?;
+                    Some(v.min(100) as u8)
+                }
+            } else {
+                None
+            }
+        }
+    };
+    Some(OscCommand::ProgressReport { state, progress })
+}
+
+/// Standard base64 decoder (RFC 4648, tolerates missing trailing `=` padding).
+pub fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let trimmed = input
+        .strip_suffix(b"==")
+        .or_else(|| input.strip_suffix(b"="))
+        .unwrap_or(input);
+    if trimmed.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((trimmed.len() / 4) * 3 + 2);
+    let mut i = 0;
+    while i + 4 <= trimmed.len() {
+        let a = val(trimmed[i])?;
+        let b = val(trimmed[i + 1])?;
+        let c = val(trimmed[i + 2])?;
+        let d = val(trimmed[i + 3])?;
+        out.push((a << 2) | (b >> 4));
+        out.push((b << 4) | (c >> 2));
+        out.push((c << 6) | d);
+        i += 4;
+    }
+    match trimmed.len() - i {
+        0 => {}
+        2 => {
+            let a = val(trimmed[i])?;
+            let b = val(trimmed[i + 1])?;
+            out.push((a << 2) | (b >> 4));
+        }
+        3 => {
+            let a = val(trimmed[i])?;
+            let b = val(trimmed[i + 1])?;
+            let c = val(trimmed[i + 2])?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+/// Standard base64 encoder (RFC 4648 with `=` padding).
+pub fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i + 3 <= input.len() {
+        let n =
+            (u32::from(input[i]) << 16) | (u32::from(input[i + 1]) << 8) | u32::from(input[i + 2]);
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        out.push(TABLE[(n & 63) as usize] as char);
+        i += 3;
+    }
+    match input.len() - i {
+        1 => {
+            let n = u32::from(input[i]) << 16;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        2 => {
+            let n = (u32::from(input[i]) << 16) | (u32::from(input[i + 1]) << 8);
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
 }
 
 fn parse_osc_777(payload: &[u8]) -> Option<OscCommand> {

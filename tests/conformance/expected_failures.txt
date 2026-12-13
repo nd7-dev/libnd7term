@@ -179,10 +179,4 @@ c_abi::terminal::set_clipboard_write_callback
 c_abi::terminal::set_clipboard_write_max_bytes
 c_abi::terminal::set_color_sets_dirty_flag
 c_abi::terminal::set_default_cursor_style_and_blink
-c_abi::terminal::set_desktop_notification_callback
-c_abi::terminal::set_glyph_protocol_disables_apc_handling_and_clears_glossary
-c_abi::terminal::set_program_status_callback
-c_abi::terminal::set_progress_report_callback
-c_abi::terminal::set_semantic_prompt_callback
-c_abi::terminal::set_unknown_sequence_callback
 c_abi::terminal::vt_write_until_result_contract

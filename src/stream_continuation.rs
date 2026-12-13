@@ -94,6 +94,9 @@ impl ParserSink for CommitSink {
     fn apc_end(&mut self) {
         self.committed = true;
     }
+    fn apc_cancel(&mut self) {
+        self.committed = true;
+    }
 }
 
 /// Allocation-free scanner classifying bytes of a continuation suffix for export
