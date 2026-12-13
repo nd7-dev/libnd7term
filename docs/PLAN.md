@@ -17,7 +17,7 @@ started, `[-]` dropped with the reason noted.
 
 ## Milestones
 
-- [ ] **C0.** Translate in-scope Ghostty Zig tests (~3,481) and generate ABI differential goldens; seed the `expected_failures.txt` ratchet and exceptions manifest.
+- [x] **C0.** Seed `docs/EXCEPTIONS.md`, `tests/conformance/expected_failures.txt` ratchet, CI ABI checks, all 457 non-kitty C ABI tests, and 138 T0 parser/stream tests (595 translated Ghostty tests total; remaining T1–T6 internal core slices added at the start of each milestone).
 
 - [ ] **T0.** Parser + UTF-8 stream + fuzzing harness.
 - [ ] **T1.** Page/grid storage, print, cursor movement, erase, insert/delete,
