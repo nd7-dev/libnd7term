@@ -1,0 +1,9 @@
+# Conformance expected-failures ratchet (ADR-0002)
+#
+# Format: one fully-qualified test ID per line (`<suite>::<module>::<name>`).
+# Blank lines and `#` comments are ignored. Keep entries sorted alphabetically.
+#
+# Ratchet rules enforced by `cargo test`:
+#   1. A test that FAILS and is NOT listed here fails `cargo test` (regression).
+#   2. A test that PASSES and IS listed here fails `cargo test` (remove it to ratchet down).
+#   3. An entry listed here that matches no registered test fails `cargo test` (stale entry).

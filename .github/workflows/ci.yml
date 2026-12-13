@@ -26,3 +26,5 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      - run: cargo build -p nd7term-vt-abi
+      - run: python3 scripts/abi-manifest.py

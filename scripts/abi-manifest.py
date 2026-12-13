@@ -16,10 +16,14 @@ def main() -> int:
     system = platform.system()
     if system == "Darwin":
         lib_path = root / "target" / profile / "libnd7term_vt_abi.dylib"
-        golden_path = root / "third_party/ghostty/src/terminal/c/abi/aarch64-macos.json"
+        manifest_name = "aarch64-macos.json"
     else:
         lib_path = root / "target" / profile / "libnd7term_vt_abi.so"
-        golden_path = root / "third_party/ghostty/src/terminal/c/abi/x86_64-linux-gnu.json"
+        manifest_name = "x86_64-linux-gnu.json"
+
+    ghostty_golden = root / "third_party/ghostty/src/terminal/c/abi" / manifest_name
+    committed_golden = root / "crates/nd7term-vt-abi/src/manifest" / manifest_name
+    golden_path = ghostty_golden if ghostty_golden.exists() else committed_golden
 
     if not lib_path.exists():
         print(f"error: library not found: {lib_path}", file=sys.stderr)
