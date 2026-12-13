@@ -59,9 +59,17 @@ impl Terminal {
     }
 
     /// Resolve a screen-absolute coordinate to `(&Page, page_local_y)` for grid refs.
+    #[inline]
     pub fn resolve_screen_page(&self, screen_y: usize) -> Option<(&Page, u16)> {
         let (pidx, ly) = self.locate_screen_row(screen_y)?;
         Some((self.pages[pidx].as_ref(), ly))
+    }
+
+    /// Resolve a screen-absolute coordinate to `(&mut Page, page_local_y)`.
+    #[inline]
+    pub(crate) fn resolve_screen_page_mut(&mut self, screen_y: usize) -> Option<(&mut Page, u16)> {
+        let (pidx, ly) = self.locate_screen_row(screen_y)?;
+        Some((self.pages[pidx].as_mut(), ly))
     }
 
     /// Resolve an active-area row `0..self.rows` to `(&Page, page_local_y)`.
@@ -201,9 +209,10 @@ impl Terminal {
     #[inline]
     pub fn row_id_at(&self, screen_y: usize) -> Option<[u64; 2]> {
         let (page, ly) = self.resolve_screen_page(screen_y)?;
-        let row = page.row(ly)?;
-        let cols = usize::from(page.cols()).max(1);
-        let slot = (row.cell_start() / cols) as u64;
+        if ly >= page.rows_len() {
+            return None;
+        }
+        let slot = page.row_slot(ly) as u64;
         Some([page.serial(), slot + 1])
     }
 

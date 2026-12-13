@@ -98,6 +98,7 @@ pub struct RenderRow {
     pub selection: Option<(u16, u16)>,
     pub dirty: bool,
     has_graphemes: bool,
+    had_styled: bool,
 }
 
 impl RenderRow {
@@ -155,6 +156,8 @@ pub struct RenderState {
     overscan_request: RenderOverscan,
     overscan: RenderOverscan,
     row_data: Vec<RenderRow>,
+    /// Tracks dirty rows for O(1) `clean()`: `-1` = none, `>= 0` = single row index, `-2` = many.
+    dirty_single_row: i32,
 }
 
 impl Default for RenderState {
@@ -181,6 +184,7 @@ impl RenderState {
             overscan_request: RenderOverscan::default(),
             overscan: RenderOverscan::default(),
             row_data: Vec::new(),
+            dirty_single_row: -1,
         }
     }
 
@@ -236,6 +240,7 @@ impl RenderState {
 
     #[inline]
     pub fn row_data_mut(&mut self) -> &mut [RenderRow] {
+        self.dirty_single_row = -2;
         &mut self.row_data
     }
 
@@ -244,11 +249,34 @@ impl RenderState {
         -i32::from(self.overscan.above)
     }
 
+    #[inline]
+    fn record_dirty_row(&mut self, idx: usize) {
+        let idx_i32 = idx as i32;
+        if self.dirty_single_row == -1 || self.dirty_single_row == idx_i32 {
+            self.dirty_single_row = idx_i32;
+        } else {
+            self.dirty_single_row = -2;
+        }
+    }
+
     /// Clear global and per-row dirty flags after rendering a frame.
+    #[inline]
     pub fn clean(&mut self) {
         self.dirty = RenderDirty::False;
-        for r in &mut self.row_data {
-            r.dirty = false;
+        match self.dirty_single_row {
+            -1 => {}
+            idx if idx >= 0 => {
+                if let Some(r) = self.row_data.get_mut(idx as usize) {
+                    r.dirty = false;
+                }
+                self.dirty_single_row = -1;
+            }
+            _ => {
+                for r in &mut self.row_data {
+                    r.dirty = false;
+                }
+                self.dirty_single_row = -1;
+            }
         }
     }
 
@@ -389,6 +417,7 @@ impl RenderState {
                 selection: None,
                 dirty: true,
                 has_graphemes: false,
+                had_styled: false,
             });
         }
 
@@ -403,6 +432,29 @@ impl RenderState {
             && self.last_selection == active_sel
         {
             let words_len = term.dirty_active_words().len();
+            if words_len == 1 {
+                let mut w = term.dirty_active_words()[0];
+                term.clear_dirty_active();
+                while w != 0 {
+                    let i = w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    if i >= captured_len {
+                        break;
+                    }
+                    let sy = start_sy + i;
+                    let row_sel = active_sel.and_then(|s| s.row_bounds(cols, sy));
+                    let dst = &mut self.row_data[i];
+                    if Self::capture_row_into(term, sy, cols_usize, row_sel, dst, true) {
+                        any_row_dirty = true;
+                        self.record_dirty_row(i);
+                    }
+                }
+                if (any_row_dirty || cursor_changed) && self.dirty == RenderDirty::False {
+                    self.dirty = RenderDirty::Partial;
+                }
+                self.cursor = new_cursor;
+                return;
+            }
             let mut dirty_indices = [0u16; 64];
             let mut dirty_count = 0usize;
             let mut overflow = false;
@@ -436,6 +488,7 @@ impl RenderState {
                     let dst = &mut self.row_data[i];
                     if Self::capture_row_into(term, sy, cols_usize, row_sel, dst, true) {
                         any_row_dirty = true;
+                        self.record_dirty_row(i);
                     }
                 }
                 if (any_row_dirty || cursor_changed) && self.dirty == RenderDirty::False {
@@ -454,6 +507,7 @@ impl RenderState {
             let dst = &mut self.row_data[i];
             if Self::capture_row_into(term, sy, cols_usize, row_sel, dst, full_redraw) {
                 any_row_dirty = true;
+                self.record_dirty_row(i);
             }
         }
 
@@ -484,12 +538,9 @@ impl RenderState {
         dst: &mut RenderRow,
         force: bool,
     ) -> bool {
-        let (id, mut raw_row, term_row_dirty) = if let Some((page, ly)) =
-            term.resolve_screen_page(sy)
-        {
+        let (id, mut raw_row) = if let Some((page, ly)) = term.resolve_screen_page_mut(sy) {
             let prow = page.row(ly).unwrap_or_default();
-            let pcols = usize::from(page.cols()).max(1);
-            let slot = (prow.cell_start() / pcols) as u64;
+            let slot = page.row_slot(ly) as u64;
             let rid = [page.serial(), slot + 1];
             let dirty_bit = prow.dirty();
             let mut clean_prow = prow;
@@ -503,24 +554,41 @@ impl RenderState {
             {
                 return dst.dirty;
             }
+            if dirty_bit && let Some(rm) = page.row_mut(ly) {
+                rm.set_dirty(false);
+            }
 
             let src_cells = page.row_cells(ly);
-            dst.raws.clear();
-            dst.raws.extend_from_slice(src_cells);
-
-            dst.styles.clear();
-            if clean_prow.styled() {
-                dst.styles.reserve(cols_usize);
-                for &cell in src_cells {
-                    let sid = cell.style_id();
-                    dst.styles.push(if sid != 0 {
-                        page.style(sid)
-                    } else {
-                        Style::default()
-                    });
-                }
+            if dst.raws.len() == src_cells.len() {
+                dst.raws.copy_from_slice(src_cells);
             } else {
+                dst.raws.clear();
+                dst.raws.extend_from_slice(src_cells);
+            }
+
+            if clean_prow.styled() {
+                if dst.styles.len() != cols_usize {
+                    dst.styles.resize(cols_usize, Style::default());
+                }
+                let mut last_sid = 0u16;
+                let mut last_style = Style::default();
+                for (dst_s, &cell) in dst.styles.iter_mut().zip(src_cells.iter()) {
+                    let sid = cell.style_id();
+                    if sid != last_sid {
+                        last_sid = sid;
+                        last_style = if sid != 0 {
+                            page.style(sid)
+                        } else {
+                            Style::default()
+                        };
+                    }
+                    *dst_s = last_style;
+                }
+                dst.had_styled = true;
+            } else if dst.had_styled || dst.styles.len() != cols_usize {
+                dst.styles.clear();
                 dst.styles.resize(cols_usize, Style::default());
+                dst.had_styled = false;
             }
 
             if dst.graphemes.len() != cols_usize {
@@ -548,13 +616,16 @@ impl RenderState {
                 dst.has_graphemes = false;
             }
 
-            (rid, clean_prow, dirty_bit)
+            (rid, clean_prow)
         } else {
             let rid = [1, (sy as u64) + 1];
             dst.raws.clear();
             dst.raws.resize(cols_usize, PackedCell::EMPTY);
-            dst.styles.clear();
-            dst.styles.resize(cols_usize, Style::default());
+            if dst.had_styled || dst.styles.len() != cols_usize {
+                dst.styles.clear();
+                dst.styles.resize(cols_usize, Style::default());
+                dst.had_styled = false;
+            }
             dst.graphemes.resize_with(cols_usize, Vec::new);
             if dst.has_graphemes {
                 for gbuf in &mut dst.graphemes {
@@ -564,14 +635,10 @@ impl RenderState {
                 }
                 dst.has_graphemes = false;
             }
-            (rid, PackedRow::default(), false)
+            (rid, PackedRow::default())
         };
 
         raw_row.set_dirty(false);
-        if term_row_dirty {
-            term.clear_screen_row_dirty(sy);
-        }
-
         dst.id = id;
         dst.raw = raw_row;
         dst.selection = row_sel;

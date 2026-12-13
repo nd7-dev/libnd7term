@@ -130,7 +130,8 @@ pub struct Terminal {
     colors: TerminalColors,
     colors_dirty: bool,
     dirty_rows: Vec<u64>,
-    stream: ActionStream,
+    /// Boxed so `feed` swaps an 8-byte pointer instead of copying the 4 KiB `Parser::osc_buf`.
+    stream: Option<Box<ActionStream>>,
 }
 
 impl Terminal {
@@ -217,7 +218,7 @@ impl Terminal {
             colors: TerminalColors::default(),
             colors_dirty: false,
             dirty_rows: vec![0; dirty_words],
-            stream: ActionStream::new(),
+            stream: Some(Box::new(ActionStream::new())),
         }
     }
 
@@ -699,7 +700,9 @@ impl Terminal {
     /// Configure unknown OSC/APC capture byte cap (`0` disables capture).
     pub fn set_unknown_max_bytes(&mut self, max_bytes: usize) {
         self.unknown_max_bytes = max_bytes;
-        self.stream.set_osc_unknown_max_bytes(max_bytes);
+        if let Some(stream) = self.stream.as_deref_mut() {
+            stream.set_osc_unknown_max_bytes(max_bytes);
+        }
     }
 
     #[inline]
@@ -1266,7 +1269,7 @@ impl Terminal {
 
     #[inline]
     pub fn is_vt_ground(&self) -> bool {
-        self.stream.is_ground()
+        self.stream.as_deref().is_none_or(ActionStream::is_ground)
     }
 
     /// Take and clear the active-row dirty bitset.
@@ -1315,30 +1318,37 @@ impl Terminal {
         }
     }
 
+    #[inline]
+    fn take_stream(&mut self) -> Box<ActionStream> {
+        self.stream
+            .take()
+            .unwrap_or_else(|| Box::new(ActionStream::new()))
+    }
+
     /// Feed raw VT bytes into the terminal.
     pub fn feed(&mut self, bytes: &[u8]) {
-        // Temporarily swap out `self.stream` to satisfy the borrow checker with zero allocation.
-        let mut stream = core::mem::take(&mut self.stream);
+        // Temporarily swap out the boxed stream pointer (8 bytes, zero allocation).
+        let mut stream = self.take_stream();
         stream.feed(bytes, self);
-        self.stream = stream;
+        self.stream = Some(stream);
     }
 
     /// Feed raw VT bytes into the terminal while routing queries and notifications to `effects`.
     pub fn feed_with_effects(&mut self, bytes: &[u8], effects: &mut dyn Effects) {
-        let mut stream = core::mem::take(&mut self.stream);
+        let mut stream = self.take_stream();
         let mut dispatch = EffectDispatch {
             term: self,
             effects,
         };
         stream.feed(bytes, &mut dispatch);
-        self.stream = stream;
+        self.stream = Some(stream);
     }
 
     /// Feed raw VT bytes until one of the requested `boundaries` is reached.
     pub fn feed_until(&mut self, bytes: &[u8], boundaries: BoundarySet) -> Option<Stop> {
-        let mut stream = core::mem::take(&mut self.stream);
+        let mut stream = self.take_stream();
         let stop = stream.feed_until(bytes, boundaries, self);
-        self.stream = stream;
+        self.stream = Some(stream);
         stop
     }
 
@@ -1349,31 +1359,37 @@ impl Terminal {
         boundaries: BoundarySet,
         effects: &mut dyn Effects,
     ) -> Option<Stop> {
-        let mut stream = core::mem::take(&mut self.stream);
+        let mut stream = self.take_stream();
         let mut dispatch = EffectDispatch {
             term: self,
             effects,
         };
         let stop = stream.feed_until(bytes, boundaries, &mut dispatch);
-        self.stream = stream;
+        self.stream = Some(stream);
         stop
     }
 
     /// Configure the terminal stream's continuation byte cap (`0` disables tracking).
     /// Setting a new cap starts fresh tracking from the next feed.
     pub fn set_continuation_max_bytes(&mut self, max_bytes: usize) {
-        self.stream.enable_continuation(max_bytes);
+        if let Some(stream) = self.stream.as_deref_mut() {
+            stream.enable_continuation(max_bytes);
+        }
     }
 
     /// Return the configured continuation byte cap (`0` when disabled).
     #[inline]
     pub fn continuation_max_bytes(&self) -> usize {
-        self.stream.continuation_max_bytes()
+        self.stream
+            .as_deref()
+            .map_or(0, ActionStream::continuation_max_bytes)
     }
 
     /// Return normalized continuation bytes, or `None` if tracking is disabled or broken.
     pub fn continuation_bytes(&self) -> Option<Vec<u8>> {
-        self.stream.continuation_bytes()
+        self.stream
+            .as_deref()
+            .and_then(ActionStream::continuation_bytes)
     }
 
     #[inline]

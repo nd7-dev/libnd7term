@@ -795,7 +795,7 @@ impl Page {
     }
 
     #[inline]
-    fn row_slot(&self, y: u16) -> usize {
+    pub(crate) fn row_slot(&self, y: u16) -> usize {
         usize::from(self.dropped_front) + usize::from(y)
     }
 
