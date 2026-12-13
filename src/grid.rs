@@ -157,6 +157,11 @@ impl PackedCell {
             _ => CellWide::Narrow,
         }
     }
+
+    #[inline]
+    pub fn set_wide(&mut self, wide: CellWide) {
+        self.0 = (self.0 & !(0x3u64 << 42)) | (((wide as u8) as u64) << 42);
+    }
 }
 
 /// Packed 64-bit row metadata matching `GhosttyRow`'s exact bit layout:
@@ -205,6 +210,11 @@ impl PackedRow {
         } else {
             self.0 &= !Self::WRAP_BIT;
         }
+    }
+
+    #[inline]
+    pub const fn wrap_continuation(self) -> bool {
+        (self.0 & Self::WRAP_CONT_BIT) != 0
     }
 
     #[inline]
@@ -664,6 +674,64 @@ impl Terminal {
         }
     }
 
+    /// Clear the soft-wrap flag on a screen-absolute row `screen_y` (and clear any
+    /// `SpacerHead` at its right edge to `Narrow`, matching Ghostty `rowClearWrap`).
+    fn row_clear_wrap_screen(&mut self, screen_y: usize) {
+        let Some((pidx, ly)) = self.locate_screen_row(screen_y) else {
+            return;
+        };
+        let row = self.pages[pidx].row_mut(ly).expect("row");
+        if !row.wrap() {
+            return;
+        }
+        row.set_wrap(false);
+        row.set_dirty(true);
+        let cols = usize::from(self.cols);
+        let cells = self.pages[pidx].row_cells_mut(ly);
+        if cols > 0 && cells[cols - 1].wide() == CellWide::SpacerHead {
+            cells[cols - 1].set_wide(CellWide::Narrow);
+        }
+        let sb = self.scrollback_rows();
+        if screen_y >= sb {
+            self.mark_active_dirty((screen_y - sb) as u16);
+        }
+    }
+
+    /// Clear the soft-wrap flag on `active_y` (and clear any `SpacerHead` at its right edge
+    /// to `Narrow` without altering its style, matching Ghostty `rowClearWrap`).
+    fn row_clear_wrap(&mut self, active_y: u16) {
+        let screen_y = self.scrollback_rows() + usize::from(active_y);
+        self.row_clear_wrap_screen(screen_y);
+    }
+
+    /// Clear `wrap_continuation` on `active_y` (matching Ghostty `rowClearWrapContinuation`).
+    fn row_clear_wrap_continuation(&mut self, active_y: u16) {
+        let (pidx, ly) = self.locate_active_row(active_y);
+        let row = self.pages[pidx].row_mut(ly).expect("row");
+        if !row.wrap_continuation() {
+            return;
+        }
+        row.set_wrap_continuation(false);
+        row.set_dirty(true);
+        self.mark_active_dirty(active_y);
+    }
+
+    /// Clear stale `SpacerHead` at the end of the previous row when overwriting a
+    /// wrapped wide character at columns 0 or 1 (matching Ghostty `Terminal.writeCell`).
+    fn clear_prev_row_spacer_head(&mut self, active_y: u16) {
+        if active_y == 0 {
+            return;
+        }
+        let (pidx, ly) = self.locate_active_row(active_y - 1);
+        let cols = usize::from(self.cols);
+        let cells = self.pages[pidx].row_cells_mut(ly);
+        if cols > 0 && cells[cols - 1].wide() == CellWide::SpacerHead {
+            cells[cols - 1].set_wide(CellWide::Narrow);
+            self.pages[pidx].row_mut(ly).expect("row").set_dirty(true);
+            self.mark_active_dirty(active_y - 1);
+        }
+    }
+
     /// Scroll the active area down by `n` rows (inserting blank lines at the top of active area).
     fn scroll_down(&mut self, n: u16) {
         let count = n.min(self.rows);
@@ -677,7 +745,28 @@ impl Terminal {
             let (sp, sly) = self.locate_active_row(src_y);
             let (dp, dly) = self.locate_active_row(y);
             let src_row = self.pages[sp].row(sly).expect("src row");
-            let src_cells: Vec<PackedCell> = self.pages[sp].row_cells(sly).to_vec();
+            let mut src_cells: Vec<PackedCell> = self.pages[sp].row_cells(sly).to_vec();
+            if sp != dp {
+                let src_styles: Vec<Option<Style>> = src_cells
+                    .iter()
+                    .map(|c| {
+                        let sid = c.style_id();
+                        if sid != 0 {
+                            Some(self.pages[sp].styles.get(sid))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                let dst_page = &mut self.pages[dp];
+                for (cell, st) in src_cells.iter_mut().zip(src_styles) {
+                    if let Some(style) = st {
+                        let new_sid = dst_page.intern_style(style);
+                        let cleared = cell.0 & !(0xFFFFu64 << 26);
+                        cell.0 = cleared | ((new_sid as u64) << 26);
+                    }
+                }
+            }
             let dst_page = &mut self.pages[dp];
             dst_page.row_cells_mut(dly).copy_from_slice(&src_cells);
             let drow = dst_page.row_mut(dly).expect("dst row");
@@ -697,6 +786,18 @@ impl Terminal {
             }
             self.mark_active_dirty(y);
         }
+        // Match Ghostty `Terminal.insertLines` wrap-boundary repair:
+        // - The row above active row 0 (last scrollback row, if any) now precedes a blank row.
+        let sb = self.scrollback_rows();
+        if sb > 0 {
+            self.row_clear_wrap_screen(sb - 1);
+        }
+        // - The first moved row now follows a blank row.
+        if count < self.rows {
+            self.row_clear_wrap_continuation(count);
+        }
+        // - The rows that followed the new bottom row were pushed out of the region.
+        self.row_clear_wrap(self.rows - 1);
     }
 
     /// Move cursor down one line, scrolling if at the bottom row.
@@ -710,21 +811,35 @@ impl Terminal {
         }
     }
 
-    /// Clear any half of a split wide character at `x` in `cells`.
+    /// Clear any half of a split wide character at `x` in `cells` with `blank` (BCE),
+    /// returning `true` if a `Wide` or `SpacerTail` cell near the left edge (`x <= 1`)
+    /// was overwritten with a different width and the previous row's trailing `SpacerHead`
+    /// should be cleared.
     #[inline]
-    fn fixup_wide_overwrite(cells: &mut [PackedCell], x: usize) {
-        match cells[x].wide() {
+    fn fixup_wide_overwrite(
+        cells: &mut [PackedCell],
+        x: usize,
+        new_wide: CellWide,
+        blank: PackedCell,
+    ) -> bool {
+        let old_wide = cells[x].wide();
+        if old_wide == new_wide {
+            return false;
+        }
+        match old_wide {
             CellWide::Wide => {
                 if x + 1 < cells.len() && cells[x + 1].wide() == CellWide::SpacerTail {
-                    cells[x + 1] = PackedCell::EMPTY;
+                    cells[x + 1] = blank;
                 }
+                x <= 1
             }
             CellWide::SpacerTail => {
                 if x > 0 && cells[x - 1].wide() == CellWide::Wide {
-                    cells[x - 1] = PackedCell::EMPTY;
+                    cells[x - 1] = blank;
                 }
+                x <= 1
             }
-            CellWide::Narrow | CellWide::SpacerHead => {}
+            CellWide::Narrow | CellWide::SpacerHead => false,
         }
     }
 
@@ -763,19 +878,24 @@ impl Terminal {
             self.perform_wrap();
         }
 
+        let blank = self.blank_cell();
+
         if width == 2 && self.cursor_x + 1 >= self.cols {
             // Wide char at right margin: place SpacerHead at last column and wrap.
             let (pidx, ly) = self.locate_active_row(self.cursor_y);
             let style_id = self.pages[pidx].intern_style(self.cursor_style);
             let x = usize::from(self.cursor_x);
             let cells = self.pages[pidx].row_cells_mut(ly);
-            Self::fixup_wide_overwrite(cells, x);
+            let clear_prev = Self::fixup_wide_overwrite(cells, x, CellWide::SpacerHead, blank);
             cells[x] = PackedCell::spacer_head(style_id);
             let row = self.pages[pidx].row_mut(ly).expect("row");
-            if style_id != 0 {
+            if style_id != 0 || blank != PackedCell::EMPTY {
                 row.set_styled(true);
             }
             row.set_dirty(true);
+            if clear_prev {
+                self.clear_prev_row_spacer_head(self.cursor_y);
+            }
             self.perform_wrap();
         }
 
@@ -784,15 +904,19 @@ impl Terminal {
         let x = usize::from(self.cursor_x);
         let cells = self.pages[pidx].row_cells_mut(ly);
         if width == 2 {
-            Self::fixup_wide_overwrite(cells, x);
-            Self::fixup_wide_overwrite(cells, x + 1);
+            let clear_prev_0 = Self::fixup_wide_overwrite(cells, x, CellWide::Wide, blank);
+            let clear_prev_1 =
+                Self::fixup_wide_overwrite(cells, x + 1, CellWide::SpacerTail, blank);
             cells[x] = PackedCell::codepoint(cp, style_id, CellWide::Wide);
             cells[x + 1] = PackedCell::spacer_tail(style_id);
             let row = self.pages[pidx].row_mut(ly).expect("row");
-            if style_id != 0 {
+            if style_id != 0 || blank != PackedCell::EMPTY {
                 row.set_styled(true);
             }
             row.set_dirty(true);
+            if clear_prev_0 || clear_prev_1 {
+                self.clear_prev_row_spacer_head(self.cursor_y);
+            }
             self.mark_active_dirty(self.cursor_y);
             if self.cursor_x + 2 >= self.cols {
                 self.cursor_x = self.cols - 1;
@@ -801,13 +925,16 @@ impl Terminal {
                 self.cursor_x += 2;
             }
         } else {
-            Self::fixup_wide_overwrite(cells, x);
+            let clear_prev = Self::fixup_wide_overwrite(cells, x, CellWide::Narrow, blank);
             cells[x] = PackedCell::codepoint(cp, style_id, CellWide::Narrow);
             let row = self.pages[pidx].row_mut(ly).expect("row");
-            if style_id != 0 {
+            if style_id != 0 || blank != PackedCell::EMPTY {
                 row.set_styled(true);
             }
             row.set_dirty(true);
+            if clear_prev {
+                self.clear_prev_row_spacer_head(self.cursor_y);
+            }
             self.mark_active_dirty(self.cursor_y);
             if self.cursor_x + 1 >= self.cols {
                 self.pending_wrap = true;
@@ -817,7 +944,7 @@ impl Terminal {
         }
     }
 
-    fn erase_row_range(&mut self, active_y: u16, start_x: u16, end_x_excl: u16) {
+    fn erase_row_range(&mut self, active_y: u16, start_x: u16, end_x_excl: u16, reset_wrap: bool) {
         let blank = self.blank_cell();
         let (pidx, ly) = self.locate_active_row(active_y);
         let s = usize::from(start_x.min(self.cols));
@@ -828,54 +955,59 @@ impl Terminal {
         let cells = self.pages[pidx].row_cells_mut(ly);
         if s > 0 && cells[s].wide() == CellWide::SpacerTail && cells[s - 1].wide() == CellWide::Wide
         {
-            cells[s - 1] = PackedCell::EMPTY;
+            cells[s - 1] = blank;
         }
         if e < cells.len()
             && cells[e - 1].wide() == CellWide::Wide
             && cells[e].wide() == CellWide::SpacerTail
         {
-            cells[e] = PackedCell::EMPTY;
+            cells[e] = blank;
         }
         cells[s..e].fill(blank);
         let row = self.pages[pidx].row_mut(ly).expect("row");
         if blank != PackedCell::EMPTY {
             row.set_styled(true);
         }
-        if e == usize::from(self.cols) {
+        if reset_wrap {
             row.set_wrap(false);
         }
-        if s == 0 && e == usize::from(self.cols) {
+        if s == 0 && e == usize::from(self.cols) && reset_wrap {
             row.set_wrap_continuation(false);
         }
         row.set_dirty(true);
+        if reset_wrap && active_y + 1 < self.rows {
+            self.row_clear_wrap_continuation(active_y + 1);
+        }
         self.mark_active_dirty(active_y);
     }
 
     fn erase_display(&mut self, mode: u16) {
-        self.pending_wrap = false;
         match mode {
             0 => {
                 // Cursor to end of display.
-                self.erase_row_range(self.cursor_y, self.cursor_x, self.cols);
+                self.pending_wrap = false;
+                self.erase_row_range(self.cursor_y, self.cursor_x, self.cols, true);
                 for y in (self.cursor_y + 1)..self.rows {
-                    self.erase_row_range(y, 0, self.cols);
+                    self.erase_row_range(y, 0, self.cols, true);
                 }
             }
             1 => {
                 // Start of display to cursor inclusive.
+                self.pending_wrap = false;
                 for y in 0..self.cursor_y {
-                    self.erase_row_range(y, 0, self.cols);
+                    self.erase_row_range(y, 0, self.cols, true);
                 }
-                self.erase_row_range(self.cursor_y, 0, self.cursor_x + 1);
+                self.erase_row_range(self.cursor_y, 0, self.cursor_x + 1, false);
             }
             2 => {
                 // Entire active display.
+                self.pending_wrap = false;
                 for y in 0..self.rows {
-                    self.erase_row_range(y, 0, self.cols);
+                    self.erase_row_range(y, 0, self.cols, true);
                 }
             }
             3 => {
-                // Erase scrollback history (keep active rows).
+                // Erase scrollback history (keep active rows; Ghostty preserves pending_wrap).
                 let active_cells: Vec<(PackedRow, Vec<PackedCell>, StyleSet)> = (0..self.rows)
                     .map(|y| {
                         let (pidx, ly) = self.locate_active_row(y);
@@ -918,11 +1050,19 @@ impl Terminal {
     }
 
     fn erase_line(&mut self, mode: u16) {
-        self.pending_wrap = false;
         match mode {
-            0 => self.erase_row_range(self.cursor_y, self.cursor_x, self.cols),
-            1 => self.erase_row_range(self.cursor_y, 0, self.cursor_x + 1),
-            2 => self.erase_row_range(self.cursor_y, 0, self.cols),
+            0 => {
+                self.pending_wrap = false;
+                self.erase_row_range(self.cursor_y, self.cursor_x, self.cols, true);
+            }
+            1 => {
+                self.pending_wrap = false;
+                self.erase_row_range(self.cursor_y, 0, self.cursor_x + 1, false);
+            }
+            2 => {
+                self.pending_wrap = false;
+                self.erase_row_range(self.cursor_y, 0, self.cols, true);
+            }
             _ => {}
         }
     }
@@ -1144,6 +1284,7 @@ impl Handler for Terminal {
                 self.perform_wrap();
             }
 
+            let blank = self.blank_cell();
             let (pidx, ly) = self.locate_active_row(self.cursor_y);
             let style_id = self.pages[pidx].intern_style(self.cursor_style);
             let style_bits = (style_id as u64) << 26;
@@ -1152,16 +1293,23 @@ impl Handler for Terminal {
             let run = avail.min(bytes.len() - offset);
 
             let cells = self.pages[pidx].row_cells_mut(ly);
-            // Fix up wide characters only at run boundaries (and inside if any).
+            let mut clear_prev = false;
+            if start_x <= 1 {
+                let first_w = cells[start_x].wide();
+                if first_w == CellWide::Wide || first_w == CellWide::SpacerTail {
+                    clear_prev = true;
+                }
+            }
+            // Fix up wide characters at run boundaries with BCE blank cells.
             if start_x > 0 && cells[start_x].wide() == CellWide::SpacerTail {
-                cells[start_x - 1] = PackedCell::EMPTY;
+                cells[start_x - 1] = blank;
             }
             let end_x = start_x + run;
             if end_x < cols
                 && cells[end_x - 1].wide() == CellWide::Wide
                 && cells[end_x].wide() == CellWide::SpacerTail
             {
-                cells[end_x] = PackedCell::EMPTY;
+                cells[end_x] = blank;
             }
 
             let dst = &mut cells[start_x..end_x];
@@ -1171,10 +1319,13 @@ impl Handler for Terminal {
             }
 
             let row = self.pages[pidx].row_mut(ly).expect("row");
-            if style_id != 0 {
+            if style_id != 0 || blank != PackedCell::EMPTY {
                 row.set_styled(true);
             }
             row.set_dirty(true);
+            if clear_prev {
+                self.clear_prev_row_spacer_head(self.cursor_y);
+            }
             self.mark_active_dirty(self.cursor_y);
 
             offset += run;
@@ -1195,8 +1346,8 @@ impl Handler for Terminal {
                 self.cursor_x = self.cursor_x.saturating_sub(1);
             }
             0x09 => {
-                // HT (fixed 8-column tabstops in S1 prototype)
-                self.pending_wrap = false;
+                // HT (fixed 8-column tabstops in S1/T0; matches Ghostty horizontalTab
+                // which does not clear pending_wrap).
                 let next_tab = ((self.cursor_x / 8) + 1).saturating_mul(8);
                 self.cursor_x = next_tab.min(self.cols - 1);
             }
@@ -1225,9 +1376,9 @@ impl Handler for Terminal {
                 self.linefeed();
             }
             b'M' => {
-                // RI
-                self.pending_wrap = false;
+                // RI: cursorUp(1) clears pending_wrap; scrollDown(1) preserves it (Ghostty).
                 if self.cursor_y > 0 {
+                    self.pending_wrap = false;
                     self.cursor_y -= 1;
                 } else {
                     self.scroll_down(1);
@@ -1313,7 +1464,7 @@ impl Handler for Terminal {
                 self.pending_wrap = false;
                 let n = param_or(csi.params, 0, 1);
                 let end = self.cursor_x.saturating_add(n).min(self.cols);
-                self.erase_row_range(self.cursor_y, self.cursor_x, end);
+                self.erase_row_range(self.cursor_y, self.cursor_x, end, false);
             }
             b'S' => {
                 // SU
@@ -1429,5 +1580,50 @@ mod tests {
         }
         assert!(t.pages.len() <= 3);
         assert!(t.scrollback_rows() > 0);
+    }
+
+    #[test]
+    fn wide_overwrite_preserves_bce_and_clears_prev_spacer_head() {
+        let mut t = Terminal::new(Config::new(5, 3));
+        // Place a wrapped wide char: SpacerHead at (4,0), Wide at (0,1), SpacerTail at (1,1).
+        t.feed("\x1b[48;2;200;100;50mabcd日".as_bytes());
+        assert_eq!(t.active_cell(4, 0).unwrap().wide(), CellWide::SpacerHead);
+        // Backspace onto SpacerTail at (1,1) and overwrite with 'U' (ASCII fast path).
+        t.feed(b"\x08U");
+        // Companion head at (0,1) must be BCE blank with inline RGB bg (200, 100, 50).
+        let cleared = t.active_cell(0, 1).unwrap();
+        assert_eq!(cleared, PackedCell::bg_rgb(200, 100, 50));
+        // Stale SpacerHead at (4,0) must have been cleared to Narrow, preserving style.
+        assert_eq!(t.active_cell(4, 0).unwrap().wide(), CellWide::Narrow);
+    }
+
+    #[test]
+    fn ht_and_top_ri_preserve_pending_wrap() {
+        let mut t = Terminal::new(Config::new(5, 3));
+        t.feed(b"abcde");
+        assert!(t.pending_wrap());
+        t.feed(b"\t");
+        assert!(t.pending_wrap());
+        t.feed(b"\x1bM");
+        assert!(t.pending_wrap());
+        t.feed(b"\x1b[3J");
+        assert!(t.pending_wrap());
+        // RI when y > 0 moves cursor up and clears pending_wrap.
+        t.feed(b"\x1b[2;5Ha");
+        assert!(t.pending_wrap());
+        t.feed(b"\x1bM");
+        assert!(!t.pending_wrap());
+    }
+
+    #[test]
+    fn scroll_down_clears_bottom_row_wrap() {
+        let mut t = Terminal::new(Config::new(5, 3));
+        // Fill rows 0, 1, 2 with soft wraps.
+        t.feed(b"aaaaabbbbbccccc");
+        // Move to row 0 and RI (scroll_down(1)): row 1 shifts to row 2 (bottom)
+        // and loses its continuation row, so row 2 must have wrap=false.
+        t.feed(b"\x1b[1;1H\x1bM");
+        let (p, ly) = t.resolve_active_page(2).unwrap();
+        assert!(!p.row(ly).unwrap().wrap());
     }
 }
