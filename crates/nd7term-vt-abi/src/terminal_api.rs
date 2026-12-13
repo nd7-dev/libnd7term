@@ -32,8 +32,8 @@ use crate::types::*;
 /// C ABI callback table stored on each `TerminalHandle`.
 #[derive(Clone, Copy)]
 pub(crate) struct CCallbacks {
-    userdata: *mut c_void,
-    write_pty: Option<GhosttyTerminalWritePtyFn>,
+    pub(crate) userdata: *mut c_void,
+    pub(crate) write_pty: Option<GhosttyTerminalWritePtyFn>,
     bell: Option<GhosttyTerminalBellFn>,
     enquiry: Option<GhosttyTerminalEnquiryFn>,
     xtversion: Option<GhosttyTerminalXtversionFn>,
@@ -51,7 +51,7 @@ pub(crate) struct CCallbacks {
     semantic_prompt: Option<GhosttyTerminalSemanticPromptFn>,
     unknown_sequence: Option<GhosttyTerminalUnknownSequenceFn>,
     clipboard_write: Option<GhosttyTerminalClipboardWriteFn>,
-    clipboard_read: Option<GhosttyTerminalClipboardReadFn>,
+    pub(crate) clipboard_read: Option<GhosttyTerminalClipboardReadFn>,
 }
 
 impl Default for CCallbacks {
@@ -469,7 +469,7 @@ struct ClipboardReadReplyCtx {
 /// # Safety
 /// `ptr` must be valid to read `size: usize` at offset 0 and, if `size > size_of::<T>()`,
 /// readable up to `size` bytes.
-unsafe fn sized_input_check<T>(ptr: *const T, base_end: usize) -> bool {
+pub(crate) unsafe fn sized_input_check<T>(ptr: *const T, base_end: usize) -> bool {
     if ptr.is_null() {
         return false;
     }

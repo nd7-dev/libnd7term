@@ -2510,6 +2510,32 @@ impl Terminal {
         self.clipboard_write_max_bytes = max_bytes;
     }
 
+    /// Record a one-time Kitty OSC 5522 read grant for `otp` and encode the
+    /// unsolicited paste event packet sequence (`OK`, targets `DATA`, `DONE`).
+    pub fn record_kitty_paste_event(
+        &mut self,
+        primary: bool,
+        otp: &[u8],
+        available: &[&[u8]],
+    ) -> Vec<u8> {
+        self.kitty_clipboard_grants
+            .grant(otp, KittyGrantDir::Read, true);
+        let cap = available.len().min(crate::paste::KITTY_MAX_LISTING_MIMES);
+        let avail_owned: Vec<Vec<u8>> = available[..cap].iter().map(|m| m.to_vec()).collect();
+        let mut out = Vec::new();
+        encode_kitty_read_success(
+            &mut out,
+            primary,
+            b"",
+            Some(otp),
+            true,
+            &avail_owned,
+            &[],
+            OscTerminator::St,
+        );
+        out
+    }
+
     #[inline]
     pub fn glyph_protocol(&self) -> bool {
         self.glyph_protocol

@@ -8,6 +8,7 @@ use std::alloc::{Layout, alloc, dealloc};
 use std::ffi::{c_char, c_void};
 use std::io::Write;
 use std::ptr;
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::manifest::manifest_cstr;
 use crate::types::*;
@@ -153,11 +154,13 @@ pub unsafe extern "C" fn ghostty_build_info(
             | GHOSTTY_BUILD_INFO_FEATURE_SNAPSHOT
             | GHOSTTY_BUILD_INFO_FEATURE_SELECTION
             | GHOSTTY_BUILD_INFO_FEATURE_SEARCH
-            | GHOSTTY_BUILD_INFO_FEATURE_RENDER_STATE
-            | GHOSTTY_BUILD_INFO_FEATURE_INPUT_ENCODE
+            | GHOSTTY_BUILD_INFO_FEATURE_RENDER_STATE => {
+                *out.cast::<bool>() = false;
+            }
+            GHOSTTY_BUILD_INFO_FEATURE_INPUT_ENCODE
             | GHOSTTY_BUILD_INFO_FEATURE_COLOR
             | GHOSTTY_BUILD_INFO_FEATURE_GLYPH_PROTOCOL => {
-                *out.cast::<bool>() = false;
+                *out.cast::<bool>() = true;
             }
             GHOSTTY_BUILD_INFO_FEATURE_FORMATTER
             | GHOSTTY_BUILD_INFO_FEATURE_GRID_INTROSPECTION => {
@@ -442,6 +445,28 @@ pub unsafe extern "C" fn ghostty_row_get_multi(
     GHOSTTY_SUCCESS
 }
 
+static SYS_USERDATA: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+static SYS_RANDOM_SECURE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+
+/// Fill `buf` with cryptographically secure random bytes via the registered
+/// `GHOSTTY_SYS_OPT_RANDOM_SECURE` callback or `/dev/urandom`.
+pub(crate) fn fill_random_secure(buf: &mut [u8]) -> bool {
+    let cb_ptr = SYS_RANDOM_SECURE.load(Ordering::Acquire);
+    if !cb_ptr.is_null() {
+        let ud = SYS_USERDATA.load(Ordering::Acquire);
+        // SAFETY: `cb_ptr` was installed via `ghostty_sys_set(RANDOM_SECURE, ...)`.
+        let cb: GhosttySysRandomSecureFn =
+            unsafe { core::mem::transmute::<*mut c_void, GhosttySysRandomSecureFn>(cb_ptr) };
+        // SAFETY: `buf` is valid for `buf.len()` writable bytes.
+        return unsafe { cb(ud, buf.as_mut_ptr(), buf.len()) };
+    }
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open("/dev/urandom") else {
+        return false;
+    };
+    f.read_exact(buf).is_ok()
+}
+
 /// Configure a process-global system callback.
 ///
 /// # Safety
@@ -449,14 +474,19 @@ pub unsafe extern "C" fn ghostty_row_get_multi(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ghostty_sys_set(
     option: GhosttySysOption,
-    _value: *const c_void,
+    value: *const c_void,
 ) -> GhosttyResult {
     match option {
         GHOSTTY_SYS_OPT_INVALID => GHOSTTY_INVALID_VALUE,
-        GHOSTTY_SYS_OPT_USERDATA
-        | GHOSTTY_SYS_OPT_DECODE_PNG
-        | GHOSTTY_SYS_OPT_LOG
-        | GHOSTTY_SYS_OPT_RANDOM_SECURE => GHOSTTY_SUCCESS,
+        GHOSTTY_SYS_OPT_USERDATA => {
+            SYS_USERDATA.store(value.cast_mut(), Ordering::Release);
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_SYS_OPT_RANDOM_SECURE => {
+            SYS_RANDOM_SECURE.store(value.cast_mut(), Ordering::Release);
+            GHOSTTY_SUCCESS
+        }
+        GHOSTTY_SYS_OPT_DECODE_PNG | GHOSTTY_SYS_OPT_LOG => GHOSTTY_SUCCESS,
         _ => GHOSTTY_UNSUPPORTED,
     }
 }

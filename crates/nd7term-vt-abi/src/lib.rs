@@ -11,6 +11,7 @@
 pub mod color_api;
 pub mod core_api;
 pub mod formatter_api;
+pub mod input_api;
 mod manifest;
 pub mod osc_api;
 pub mod sgr_api;

@@ -11,16 +11,6 @@
 use crate::types::*;
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_focus_encode(
-    _event: GhosttyFocusEvent,
-    _buf: *mut u8,
-    _buf_len: usize,
-    _out_written: *mut usize,
-) -> GhosttyResult {
-    GHOSTTY_UNSUPPORTED
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ghostty_key_encoder_encode(
     _encoder: GhosttyKeyEncoder,
     _event: GhosttyKeyEvent,
@@ -499,26 +489,6 @@ pub unsafe extern "C" fn ghostty_mouse_event_set_position(
     _position: GhosttyMousePosition,
 ) -> GhosttyResult {
     GHOSTTY_UNSUPPORTED
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_paste_encode(
-    _data: *mut core::ffi::c_char,
-    _data_len: usize,
-    _bracketed: bool,
-    _buf: *mut u8,
-    _buf_len: usize,
-    _out_written: *mut usize,
-) -> GhosttyResult {
-    GHOSTTY_UNSUPPORTED
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_paste_is_safe(
-    _data: *const core::ffi::c_char,
-    _len: usize,
-) -> bool {
-    false
 }
 
 #[unsafe(no_mangle)]
@@ -1033,15 +1003,6 @@ pub unsafe extern "C" fn ghostty_snapshot_encode_buf(
     _buf: *mut u8,
     _buf_len: usize,
     _out_written: *mut usize,
-) -> GhosttyResult {
-    GHOSTTY_UNSUPPORTED
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ghostty_terminal_paste(
-    _terminal: GhosttyTerminal,
-    _paste: *const GhosttyPaste,
-    _out_pasted: *mut bool,
 ) -> GhosttyResult {
     GHOSTTY_UNSUPPORTED
 }
