@@ -359,9 +359,21 @@ impl Tracker {
         self.bytes.extend_from_slice(fragment);
     }
 
-    fn mark_broken(&mut self) {
+    /// Mark the tracker broken and discard any buffered partial suffix.
+    #[inline]
+    pub fn mark_broken(&mut self) {
         self.broken = true;
         self.bytes.clear();
+    }
+
+    /// Update the configured byte limit at runtime.
+    /// If the current buffered suffix exceeds `new_max`, it is discarded and the
+    /// tracker is marked broken until a fresh replay start or ground state.
+    pub fn set_max_bytes(&mut self, new_max: usize) {
+        self.max_bytes = new_max;
+        if !self.broken && self.bytes.len() > new_max {
+            self.mark_broken();
+        }
     }
 
     /// Write the normalized, replay-safe continuation bytes to `writer`.

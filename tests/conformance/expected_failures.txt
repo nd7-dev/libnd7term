@@ -16,7 +16,4 @@ c_abi::snapshot::decoder_retains_every_supported_continuation_class
 c_abi::snapshot::encoding_accepts_an_untracked_ground_terminal
 c_abi::snapshot::full_round_trip_restores_continuation
 c_abi::snapshot::incremental_decoder_exposes_ready_and_page_progress
-c_abi::terminal::compression_activity_and_incremental_scheduling
 c_abi::terminal::continuation_internal_allocation_and_restoration
-c_abi::terminal::continuation_runtime_reconfiguration_recovers_safely
-c_abi::terminal::vt_write_until_result_contract

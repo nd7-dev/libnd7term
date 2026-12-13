@@ -1146,8 +1146,10 @@ pub unsafe extern "C" fn ghostty_terminal_compression_activity(
     if terminal.is_null() || out_activity.is_null() {
         return GHOSTTY_INVALID_VALUE;
     }
+    // SAFETY: Caller guarantees `terminal` is a live `TerminalHandle`.
+    let handle = unsafe { &*terminal.cast::<TerminalHandle>() };
     // SAFETY: Caller guarantees `out_activity` is writable.
-    unsafe { *out_activity = 0 };
+    unsafe { *out_activity = handle.term.compression_activity() };
     GHOSTTY_SUCCESS
 }
 
@@ -2384,13 +2386,15 @@ pub unsafe extern "C" fn ghostty_terminal_vt_write_until(
     if out.is_null() {
         return GHOSTTY_INVALID_VALUE;
     }
+    let base_end = core::mem::offset_of!(GhosttyTerminalWriteStop, byte) + size_of::<u8>();
     // SAFETY: Caller guarantees `out` points to storage with at least `size_of::<usize>()` bytes.
     let out_size = unsafe { (*out).size };
-    if out_size < size_of::<usize>() || out_size > size_of::<GhosttyTerminalWriteStop>() {
+    if out_size < base_end {
         return GHOSTTY_INVALID_VALUE;
     }
+    let write_len = out_size.min(size_of::<GhosttyTerminalWriteStop>());
 
-    // Zero output fields while preserving caller's `size` field.
+    // Zero output fields while preserving caller's `size` field and any trailing bytes.
     let zeroed = GhosttyTerminalWriteStop {
         size: out_size,
         consumed: 0,
@@ -2400,12 +2404,12 @@ pub unsafe extern "C" fn ghostty_terminal_vt_write_until(
         end: GHOSTTY_TERMINAL_STRING_END_ST_ESC,
         byte: 0,
     };
-    // SAFETY: `out` has `out_size` writable bytes (validated <= struct size).
+    // SAFETY: `out` has at least `write_len` writable bytes.
     unsafe {
         ptr::copy_nonoverlapping(
             (&zeroed as *const GhosttyTerminalWriteStop).cast::<u8>(),
             out.cast::<u8>(),
-            out_size,
+            write_len,
         );
     }
 
@@ -2415,6 +2419,9 @@ pub unsafe extern "C" fn ghostty_terminal_vt_write_until(
     let Some(requested) = BoundarySet::from_bits(boundaries) else {
         return GHOSTTY_INVALID_VALUE;
     };
+    if requested.is_empty() {
+        return GHOSTTY_INVALID_VALUE;
+    }
 
     // SAFETY: Caller guarantees `terminal` is a live `TerminalHandle`.
     let handle = unsafe { &mut *terminal.cast::<TerminalHandle>() };
@@ -2441,12 +2448,12 @@ pub unsafe extern "C" fn ghostty_terminal_vt_write_until(
     let Some(stop) = stop_opt else {
         let mut res = zeroed;
         res.consumed = len;
-        // SAFETY: `out` has `out_size` writable bytes.
+        // SAFETY: `out` has at least `write_len` writable bytes.
         unsafe {
             ptr::copy_nonoverlapping(
                 (&res as *const GhosttyTerminalWriteStop).cast::<u8>(),
                 out.cast::<u8>(),
-                out_size,
+                write_len,
             );
         }
         return GHOSTTY_NO_VALUE;
@@ -2484,12 +2491,12 @@ pub unsafe extern "C" fn ghostty_terminal_vt_write_until(
         res.byte = en.byte;
     }
 
-    // SAFETY: `out` has `out_size` writable bytes.
+    // SAFETY: `out` has at least `write_len` writable bytes.
     unsafe {
         ptr::copy_nonoverlapping(
             (&res as *const GhosttyTerminalWriteStop).cast::<u8>(),
             out.cast::<u8>(),
-            out_size,
+            write_len,
         );
     }
     GHOSTTY_SUCCESS

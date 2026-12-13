@@ -2030,6 +2030,7 @@ pub struct Terminal {
     primary_generation: u64,
     alternate_generation: u64,
     next_page_serial: u64,
+    compression_activity: u64,
     next_pin_id: u64,
     tracked_pins: HashMap<u64, TrackedPinEntry>,
     selection: Option<TrackedSelection>,
@@ -2112,6 +2113,7 @@ impl Terminal {
             primary_generation: 0,
             alternate_generation: 0,
             next_page_serial: 2,
+            compression_activity: 0,
             next_pin_id: 1,
             tracked_pins: HashMap::new(),
             selection: None,
@@ -4337,6 +4339,12 @@ impl Terminal {
         self.semantic_prompt_seen
     }
 
+    /// Monotonic token updated whenever scrollback history changes.
+    #[inline]
+    pub fn compression_activity(&self) -> u64 {
+        self.compression_activity
+    }
+
     #[inline]
     fn alloc_page_serial(&mut self) -> u64 {
         let s = self.next_page_serial;
@@ -4617,6 +4625,7 @@ impl Terminal {
         }
         tail.row_mut(ly).expect("row exists").set_dirty(true);
         self.total_rows += 1;
+        self.compression_activity = self.compression_activity.wrapping_add(1);
 
         self.prune_primary_scrollback();
 

@@ -507,12 +507,23 @@ impl Stream {
         }
     }
 
-    /// Enable bounded continuation tracking (pass `0` to disable).
+    /// Enable or reconfigure bounded continuation tracking (pass `0` to disable).
+    /// Reconfiguring an active tracker preserves its retained suffix (or marks it
+    /// broken if the new cap is smaller than the retained suffix). Enabling while
+    /// mid-sequence marks the new tracker broken until a replay start or ground.
     pub fn enable_continuation(&mut self, max_bytes: usize) {
         if max_bytes == 0 {
             self.continuation = None;
+            return;
+        }
+        if let Some(tracker) = self.continuation.as_mut() {
+            tracker.set_max_bytes(max_bytes);
         } else {
-            self.continuation = Some(Tracker::new(max_bytes));
+            let mut tracker = Tracker::new(max_bytes);
+            if !self.is_ground() {
+                tracker.mark_broken();
+            }
+            self.continuation = Some(tracker);
         }
     }
 
