@@ -660,8 +660,9 @@ impl Stream {
             }
 
             // 3. Ground state fast path: batch printable ASCII runs (0x20..=0x7E).
-            let ascii_run = count_printable_ascii(&input[i..]);
-            if ascii_run > 0 {
+            let b0 = input[i];
+            if (0x20..=0x7E).contains(&b0) {
+                let ascii_run = count_printable_ascii(&input[i..]);
                 handler.print_ascii(&input[i..i + ascii_run]);
                 i += ascii_run;
                 if i >= len {

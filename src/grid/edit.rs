@@ -1806,8 +1806,9 @@ impl Terminal {
         self.mark_active_dirty(self.cursor_y);
     }
 
-    /// Bulk UTF-8 run fast path: hoists page/row resolution, style interning,
-    /// grapheme-cluster break tracking, and extras checks out of the per-codepoint loop.
+    /// Bulk UTF-8 run fast path: hoists page/row resolution, `&mut [PackedCell]` borrow,
+    /// style interning, grapheme-cluster break tracking, and extras checks out of the
+    /// per-codepoint loop.
     pub(super) fn print_utf8_run(&mut self, s: &str) {
         if s.is_empty() {
             return;
@@ -1828,7 +1829,9 @@ impl Terminal {
             return;
         }
 
+        const WIDE_MASK: u64 = 0x3 << 42;
         let cols = self.cols;
+        let cols_usize = usize::from(cols);
         let blank = self.blank_cell();
         let grapheme_cluster = self.modes.get(Mode::GraphemeCluster);
         let prot_bits = if self.cursor_protected {
@@ -1838,151 +1841,167 @@ impl Terminal {
         } | ((u64::from(self.cursor_semantic_content & 0x3))
             << PackedCell::SEMANTIC_SHIFT);
 
-        let mut row_loaded = false;
-        let mut pidx = 0usize;
-        let mut ly = 0u16;
-        let mut style_id = 0u16;
-        let mut narrow_bits = 0u64;
-        let mut wide_bits = 0u64;
-        let mut spacer_tail = PackedCell::EMPTY;
-        let mut row_has_extras = false;
-        let mut row_dirty = false;
-        let mut clear_prev_row = false;
-
+        let mut chars = s.chars();
+        let mut pending_ch: Option<char> = None;
         let mut prev_known = false;
         let mut prev_has_grapheme = false;
         let mut prev_gb = GraphemeBreak::Other;
 
-        for ch in s.chars() {
-            let cp = ch as u32;
-            if (0x80..=0x9F).contains(&cp) {
+        while let Some(first) = pending_ch.take().or_else(|| chars.next()) {
+            let first_cp = first as u32;
+            if (0x80..=0x9F).contains(&first_cp) {
                 continue;
             }
-            let (width, cur_gb) = if (0x20..=0x7E).contains(&cp) {
+
+            // Handle any character that needs slow-path helpers before entering the row loop.
+            let (first_w, first_gb) = if first_cp < 0x80 {
                 (1u8, GraphemeBreak::Other)
             } else {
-                let props = unicode_properties(cp);
+                let props = unicode_properties(first_cp);
                 (props.width(), props.grapheme_break())
             };
 
-            if cp > 0xFF && grapheme_cluster && self.cursor_x > 0 {
+            if first_cp > 0xFF && grapheme_cluster && self.cursor_x > 0 {
                 let might_cluster = !prev_known
                     || prev_has_grapheme
-                    || (!(prev_gb == GraphemeBreak::Other && cur_gb == GraphemeBreak::Other) && {
-                        let mut st = BreakState::DEFAULT;
-                        !grapheme_break(prev_gb, cur_gb, &mut st)
-                    });
-                if might_cluster {
-                    if row_dirty {
-                        self.finish_written_row(pidx, ly, style_id, blank, clear_prev_row);
-                        row_dirty = false;
-                        clear_prev_row = false;
-                    }
-                    row_loaded = false;
-                    if self.try_cluster_grapheme(cp) {
-                        prev_known = true;
-                        prev_has_grapheme = true;
-                        prev_gb = cur_gb;
-                        continue;
-                    }
+                    || (!(prev_gb == GraphemeBreak::Other && first_gb == GraphemeBreak::Other)
+                        && {
+                            let mut st = BreakState::DEFAULT;
+                            !grapheme_break(prev_gb, first_gb, &mut st)
+                        });
+                if might_cluster && self.try_cluster_grapheme(first_cp) {
+                    prev_known = true;
+                    prev_has_grapheme = true;
+                    prev_gb = first_gb;
+                    continue;
                 }
             }
 
-            if width == 0 {
-                if row_dirty {
-                    self.finish_written_row(pidx, ly, style_id, blank, clear_prev_row);
-                    row_dirty = false;
-                    clear_prev_row = false;
-                }
-                row_loaded = false;
-                self.attach_zero_width(cp);
+            if first_w == 0 {
+                self.attach_zero_width(first_cp);
                 prev_known = false;
                 continue;
             }
 
-            self.previous_char = Some(ch);
-
             if self.pending_wrap {
-                if row_dirty {
-                    self.finish_written_row(pidx, ly, style_id, blank, clear_prev_row);
-                    row_dirty = false;
-                    clear_prev_row = false;
-                }
                 self.perform_wrap();
-                row_loaded = false;
             }
-
-            if width == 2 && self.cursor_x == cols - 1 {
-                if row_dirty {
-                    self.finish_written_row(pidx, ly, style_id, blank, clear_prev_row);
-                    clear_prev_row = false;
-                }
+            if first_w == 2 && self.cursor_x == cols - 1 {
                 self.place_wide_wrap_spacer(cols, blank);
-                row_loaded = false;
             }
 
-            if !row_loaded {
-                let loc = self.locate_active_row(self.cursor_y);
-                pidx = loc.0;
-                ly = loc.1;
-                style_id = self.pages[pidx].intern_style(self.cursor_style);
-                narrow_bits = ((style_id as u64) << 26) | prot_bits;
-                wide_bits = narrow_bits | (((CellWide::Wide as u8) as u64) << 42);
-                spacer_tail = PackedCell::spacer_tail(style_id)
-                    .with_protected(self.cursor_protected)
-                    .with_semantic_content(self.cursor_semantic_content);
-                let rf = self.row_at(pidx, ly);
-                row_has_extras = rf.grapheme() || rf.hyperlink();
-                row_loaded = true;
+            // Load current row once and hold `&mut [PackedCell]` across all chars that fit.
+            let (pidx, ly) = self.locate_active_row(self.cursor_y);
+            let style_id = self.pages[pidx].intern_style(self.cursor_style);
+            let narrow_bits = ((style_id as u64) << 26) | prot_bits;
+            let wide_bits = narrow_bits | (((CellWide::Wide as u8) as u64) << 42);
+            let spacer_tail = PackedCell::spacer_tail(style_id)
+                .with_protected(self.cursor_protected)
+                .with_semantic_content(self.cursor_semantic_content);
+            let rf = self.row_at(pidx, ly);
+            let row_has_extras = rf.grapheme() || rf.hyperlink();
+
+            if row_has_extras {
+                // Rare path: row has existing graphemes or hyperlinks — delegate single char.
+                self.print_char(first);
+                prev_known = false;
+                continue;
             }
 
-            let x = usize::from(self.cursor_x);
-            if width == 2 {
-                if row_has_extras {
-                    self.pages[pidx].clear_cell_extras(self.cursor_x, ly);
-                    self.pages[pidx].clear_cell_extras(self.cursor_x + 1, ly);
-                }
-                let cells = self.pages[pidx].row_cells_mut(ly);
-                if cells[x].wide() != CellWide::Narrow || cells[x + 1].wide() != CellWide::Narrow {
-                    let cp0 = Self::fixup_wide_overwrite(cells, x, CellWide::Wide, blank);
-                    let cp1 = Self::fixup_wide_overwrite(cells, x + 1, CellWide::SpacerTail, blank);
-                    if cp0 || cp1 {
+            let cells = self.pages[pidx].row_cells_mut(ly);
+            let mut x = usize::from(self.cursor_x);
+            let mut pwrap = false;
+            let mut clear_prev_row = false;
+
+            // Write `first` and keep consuming `chars` into `cells` without re-indexing `self`.
+            let mut cur_ch = first;
+            let mut cur_cp = first_cp;
+            let mut cur_w = first_w;
+            let mut cur_gb = first_gb;
+
+            loop {
+                if cur_w == 2 {
+                    if ((cells[x].0 | cells[x + 1].0) & WIDE_MASK) != 0 {
+                        let cp0 = Self::fixup_wide_overwrite(cells, x, CellWide::Wide, blank);
+                        let cp1 =
+                            Self::fixup_wide_overwrite(cells, x + 1, CellWide::SpacerTail, blank);
+                        if cp0 || cp1 {
+                            clear_prev_row = true;
+                        }
+                    }
+                    cells[x] = PackedCell(((cur_cp as u64) << 2) | wide_bits);
+                    cells[x + 1] = spacer_tail;
+                    prev_known = true;
+                    prev_has_grapheme = false;
+                    prev_gb = cur_gb;
+                    x += 2;
+                    if x >= cols_usize {
+                        x = cols_usize - 1;
+                        pwrap = true;
+                        break;
+                    }
+                } else {
+                    if (cells[x].0 & WIDE_MASK) != 0
+                        && Self::fixup_wide_overwrite(cells, x, CellWide::Narrow, blank)
+                    {
                         clear_prev_row = true;
                     }
+                    cells[x] = PackedCell(((cur_cp as u64) << 2) | narrow_bits);
+                    prev_known = true;
+                    prev_has_grapheme = false;
+                    prev_gb = cur_gb;
+                    x += 1;
+                    if x >= cols_usize {
+                        x = cols_usize - 1;
+                        pwrap = true;
+                        break;
+                    }
                 }
-                cells[x] = PackedCell(((cp as u64) << 2) | wide_bits);
-                cells[x + 1] = spacer_tail;
-                if self.cursor_x + 2 >= cols {
-                    self.cursor_x = cols - 1;
-                    self.pending_wrap = true;
+
+                // Fetch next non-C1 char.
+                let next_ch = loop {
+                    let Some(c) = chars.next() else {
+                        break None;
+                    };
+                    if !(0x80..=0x9F).contains(&(c as u32)) {
+                        break Some(c);
+                    }
+                };
+                let Some(nch) = next_ch else {
+                    break;
+                };
+                let ncp = nch as u32;
+                let (nw, ngb) = if ncp < 0x80 {
+                    (1u8, GraphemeBreak::Other)
                 } else {
-                    self.cursor_x += 2;
-                }
-            } else {
-                if row_has_extras {
-                    self.pages[pidx].clear_cell_extras(self.cursor_x, ly);
-                }
-                let cells = self.pages[pidx].row_cells_mut(ly);
-                if cells[x].wide() != CellWide::Narrow
-                    && Self::fixup_wide_overwrite(cells, x, CellWide::Narrow, blank)
+                    let props = unicode_properties(ncp);
+                    (props.width(), props.grapheme_break())
+                };
+
+                // Exit tight row loop on zero-width, potential grapheme cluster, or wide wrap.
+                if nw == 0
+                    || (nw == 2 && x + 2 > cols_usize)
+                    || (ncp > 0xFF
+                        && grapheme_cluster
+                        && !(prev_gb == GraphemeBreak::Other && ngb == GraphemeBreak::Other)
+                        && {
+                            let mut st = BreakState::DEFAULT;
+                            !grapheme_break(prev_gb, ngb, &mut st)
+                        })
                 {
-                    clear_prev_row = true;
+                    pending_ch = Some(nch);
+                    break;
                 }
-                cells[x] = PackedCell(((cp as u64) << 2) | narrow_bits);
-                if self.cursor_x + 1 >= cols {
-                    self.pending_wrap = true;
-                } else {
-                    self.cursor_x += 1;
-                }
+
+                cur_ch = nch;
+                cur_cp = ncp;
+                cur_w = nw;
+                cur_gb = ngb;
             }
 
-            row_dirty = true;
-            prev_known = true;
-            prev_has_grapheme = false;
-            prev_gb = cur_gb;
-        }
-
-        if row_dirty {
+            self.cursor_x = x as u16;
+            self.pending_wrap = pwrap;
+            self.previous_char = Some(cur_ch);
             self.finish_written_row(pidx, ly, style_id, blank, clear_prev_row);
         }
     }
