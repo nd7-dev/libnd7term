@@ -6,6 +6,11 @@
 
 Design phase. Spike **S1** is next; no terminal implementation exists yet beyond the empty crate scaffold.
 
+## Workspace layout
+
+- Root crate **`nd7term`**: pure, `#![forbid(unsafe_code)]` Rust VT terminal core consumed by `nd7d` and `nd7-render`.
+- **`crates/nd7term-vt-abi`**: thin FFI shim exporting the `libghostty-vt` 1.1.0 C ABI on top of `nd7term` for drop-in compatibility and offline differential testing (see [ADR-0003](docs/DECISIONS.md)).
+
 ## Where it fits
 
 - Consumed by **`nd7d`** (in `nd7-core`) for server-side terminal state, `block.capture`, and `0x04` VT replay snapshots when clients attach.

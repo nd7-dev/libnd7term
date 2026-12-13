@@ -5,19 +5,19 @@ started, `[-]` dropped with the reason noted.
 
 ## Spike
 
-- [ ] **S1 — `libnd7term` design spike.**
-  - Pin a Ghostty commit and record it.
-  - Read Ghostty's `src/terminal/` and `src/input/` at that commit and write a
-    design note covering page layout, parser, stream, reflow, and snapshot
-    serialization — verifying or correcting [DESIGN.md](DESIGN.md) §3.
-  - Prototype the parser and grid in Rust.
-  - Measure throughput against `vte` and `alacritty_terminal` (bench-only
-    dev-dependencies).
-  - Set up the offline differential test harness against Ghostty.
-  - Deliverable: `docs/spikes/<date>-S1-design.md` plus prototype code.
-    Time-box: proposed in the S1 plan before starting.
+- [~] **S1 — `libnd7term` design and `libghostty-vt` ABI spike.**
+  - Pin Ghostty `vt-1.1.0` (`58deb5fb`) and build the offline `libghostty-vt` oracle (full and `-kitty_graphics`).
+  - Inventory the `libghostty-vt` 1.1.0 C ABI (211 symbols, 217 types, feature gates, and Ghostty Zig test counts).
+  - Read Ghostty's `src/terminal/`, `src/input/`, and `src/unicode/` and write a design note verifying and updating [DESIGN.md](DESIGN.md) §3.
+  - Convert the repo into a Cargo workspace and add the `crates/nd7term-vt-abi` shim skeleton with layout and symbol checks.
+  - Prototype the parser, UTF-8 stream, and page-based grid in `nd7term` and wire them into the shim.
+  - Set up the offline ABI differential test harness and fuzzer against `libghostty-vt`.
+  - Measure throughput against `vte`, `alacritty_terminal`, and `libghostty-vt`.
+  - Deliverable: `docs/spikes/2026-12-12-S1-design.md` plus workspace prototype and offline harness. Time-box: 5 working days (2026-12-14 to 2026-12-18).
 
 ## Milestones
+
+- [ ] **C0.** Translate in-scope Ghostty Zig tests (~3,481) and generate ABI differential goldens; seed the `expected_failures.txt` ratchet and exceptions manifest.
 
 - [ ] **T0.** Parser + UTF-8 stream + fuzzing harness.
 - [ ] **T1.** Page/grid storage, print, cursor movement, erase, insert/delete,

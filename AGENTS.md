@@ -9,7 +9,7 @@ Instructions for coding agents working in `libnd7term`.
 ## 2. Library rules
 
 - **Pure computation only:** no filesystem or network I/O, no threads, no wall-clock access, and no global mutable state inside the library.
-- **`#![forbid(unsafe_code)]`** across the crate. An optional, audited SIMD fast path may only be introduced behind a Cargo feature flag after a decision is recorded in `docs/DECISIONS.md`.
+- **`#![forbid(unsafe_code)]`** across the core `nd7term` crate. `unsafe` is permitted only inside `crates/nd7term-vt-abi` for C FFI exports, under `#![deny(unsafe_op_in_unsafe_fn)]` and `#![warn(clippy::undocumented_unsafe_blocks)]`, with a `// SAFETY:` comment on every `unsafe` block ([ADR-0003](docs/DECISIONS.md)). An optional, audited SIMD fast path in `nd7term` may only be introduced behind a Cargo feature flag after a decision is recorded in `docs/DECISIONS.md`.
 - **Bounded memory:** never allow untrusted terminal input to trigger unbounded allocations. Enforce hard caps on OSC/DCS lengths, grapheme cluster sizes, and scrollback bytes.
 - **Embedder decides policy:** policy-bearing escape sequences are parsed and surfaced as typed events, never acted on by the library. This includes OSC 52, OSC 8, OSC 9/777, OSC 7, OSC 133, OSC 0/2, OSC 7501, and OSC 7577.
 - **Safe query defaults:** OSC 52 read requests are never answered automatically, and window title reporting (`CSI 21 t`) is off.
@@ -17,7 +17,7 @@ Instructions for coding agents working in `libnd7term`.
 ## 3. Build purity
 
 - **No Zig, no `libghostty`, and no C toolchain** in the build or runtime dependency graph.
-- Ghostty may be invoked only in an offline differential test harness that is never part of `cargo build`, `cargo test`, or CI.
+- Ghostty (`libghostty-vt`) and a C compiler may be invoked only in the offline differential test harness that is never part of `cargo build`, `cargo test`, or CI.
 
 ## 4. Attribution
 
