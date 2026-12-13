@@ -1351,9 +1351,13 @@ impl Terminal {
         };
         let mapped_cp = map_codepoint(cp, charset);
         let x = usize::from(self.cursor_x);
+        let rf = self.row_at(pidx, ly);
+        let row_has_extras = rf.grapheme() || rf.hyperlink();
         let clear_prev = if width == 2 {
-            self.pages[pidx].clear_cell_extras(self.cursor_x, ly);
-            self.pages[pidx].clear_cell_extras(self.cursor_x + 1, ly);
+            if row_has_extras {
+                self.pages[pidx].clear_cell_extras(self.cursor_x, ly);
+                self.pages[pidx].clear_cell_extras(self.cursor_x + 1, ly);
+            }
             let cells = self.pages[pidx].row_cells_mut(ly);
             let clear_0 = Self::fixup_wide_overwrite(cells, x, CellWide::Wide, blank);
             let clear_1 = Self::fixup_wide_overwrite(cells, x + 1, CellWide::SpacerTail, blank);
@@ -1369,7 +1373,9 @@ impl Terminal {
             }
             clear_0 || clear_1
         } else {
-            self.pages[pidx].clear_cell_extras(self.cursor_x, ly);
+            if row_has_extras {
+                self.pages[pidx].clear_cell_extras(self.cursor_x, ly);
+            }
             let cells = self.pages[pidx].row_cells_mut(ly);
             let clear = Self::fixup_wide_overwrite(cells, x, CellWide::Narrow, blank);
             cells[x] = PackedCell::codepoint(mapped_cp, style_id, CellWide::Narrow)
@@ -1780,6 +1786,207 @@ impl Terminal {
         }
         out
     }
+    #[inline]
+    fn finish_written_row(
+        &mut self,
+        pidx: usize,
+        ly: u16,
+        style_id: u16,
+        blank: PackedCell,
+        clear_prev_row: bool,
+    ) {
+        let row = self.row_mut_at(pidx, ly);
+        if style_id != 0 || blank != PackedCell::EMPTY {
+            row.set_styled(true);
+        }
+        row.set_dirty(true);
+        if clear_prev_row {
+            self.clear_prev_row_spacer_head(self.cursor_y);
+        }
+        self.mark_active_dirty(self.cursor_y);
+    }
+
+    /// Bulk UTF-8 run fast path: hoists page/row resolution, style interning,
+    /// grapheme-cluster break tracking, and extras checks out of the per-codepoint loop.
+    pub(super) fn print_utf8_run(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        if self.modes.get(Mode::Insert)
+            || !self.modes.get(Mode::Wraparound)
+            || self.scrolling_region.has_left_right(self.cols)
+            || !self.charset.is_ascii_identity()
+            || self.cols <= 1
+            || self.active_hyperlink.is_some()
+        {
+            for ch in s.chars() {
+                let code = ch as u32;
+                if !(0x80..=0x9F).contains(&code) {
+                    self.print_char(ch);
+                }
+            }
+            return;
+        }
+
+        let cols = self.cols;
+        let blank = self.blank_cell();
+        let grapheme_cluster = self.modes.get(Mode::GraphemeCluster);
+        let prot_bits = if self.cursor_protected {
+            PackedCell::PROTECTED_BIT
+        } else {
+            0
+        } | ((u64::from(self.cursor_semantic_content & 0x3))
+            << PackedCell::SEMANTIC_SHIFT);
+
+        let mut row_loaded = false;
+        let mut pidx = 0usize;
+        let mut ly = 0u16;
+        let mut style_id = 0u16;
+        let mut narrow_bits = 0u64;
+        let mut wide_bits = 0u64;
+        let mut spacer_tail = PackedCell::EMPTY;
+        let mut row_has_extras = false;
+        let mut row_dirty = false;
+        let mut clear_prev_row = false;
+
+        let mut prev_known = false;
+        let mut prev_has_grapheme = false;
+        let mut prev_gb = GraphemeBreak::Other;
+
+        for ch in s.chars() {
+            let cp = ch as u32;
+            if (0x80..=0x9F).contains(&cp) {
+                continue;
+            }
+            let (width, cur_gb) = if (0x20..=0x7E).contains(&cp) {
+                (1u8, GraphemeBreak::Other)
+            } else {
+                let props = unicode_properties(cp);
+                (props.width(), props.grapheme_break())
+            };
+
+            if cp > 0xFF && grapheme_cluster && self.cursor_x > 0 {
+                let might_cluster = !prev_known
+                    || prev_has_grapheme
+                    || (!(prev_gb == GraphemeBreak::Other && cur_gb == GraphemeBreak::Other) && {
+                        let mut st = BreakState::DEFAULT;
+                        !grapheme_break(prev_gb, cur_gb, &mut st)
+                    });
+                if might_cluster {
+                    if row_dirty {
+                        self.finish_written_row(pidx, ly, style_id, blank, clear_prev_row);
+                        row_dirty = false;
+                        clear_prev_row = false;
+                    }
+                    row_loaded = false;
+                    if self.try_cluster_grapheme(cp) {
+                        prev_known = true;
+                        prev_has_grapheme = true;
+                        prev_gb = cur_gb;
+                        continue;
+                    }
+                }
+            }
+
+            if width == 0 {
+                if row_dirty {
+                    self.finish_written_row(pidx, ly, style_id, blank, clear_prev_row);
+                    row_dirty = false;
+                    clear_prev_row = false;
+                }
+                row_loaded = false;
+                self.attach_zero_width(cp);
+                prev_known = false;
+                continue;
+            }
+
+            self.previous_char = Some(ch);
+
+            if self.pending_wrap {
+                if row_dirty {
+                    self.finish_written_row(pidx, ly, style_id, blank, clear_prev_row);
+                    row_dirty = false;
+                    clear_prev_row = false;
+                }
+                self.perform_wrap();
+                row_loaded = false;
+            }
+
+            if width == 2 && self.cursor_x == cols - 1 {
+                if row_dirty {
+                    self.finish_written_row(pidx, ly, style_id, blank, clear_prev_row);
+                    clear_prev_row = false;
+                }
+                self.place_wide_wrap_spacer(cols, blank);
+                row_loaded = false;
+            }
+
+            if !row_loaded {
+                let loc = self.locate_active_row(self.cursor_y);
+                pidx = loc.0;
+                ly = loc.1;
+                style_id = self.pages[pidx].intern_style(self.cursor_style);
+                narrow_bits = ((style_id as u64) << 26) | prot_bits;
+                wide_bits = narrow_bits | (((CellWide::Wide as u8) as u64) << 42);
+                spacer_tail = PackedCell::spacer_tail(style_id)
+                    .with_protected(self.cursor_protected)
+                    .with_semantic_content(self.cursor_semantic_content);
+                let rf = self.row_at(pidx, ly);
+                row_has_extras = rf.grapheme() || rf.hyperlink();
+                row_loaded = true;
+            }
+
+            let x = usize::from(self.cursor_x);
+            if width == 2 {
+                if row_has_extras {
+                    self.pages[pidx].clear_cell_extras(self.cursor_x, ly);
+                    self.pages[pidx].clear_cell_extras(self.cursor_x + 1, ly);
+                }
+                let cells = self.pages[pidx].row_cells_mut(ly);
+                if cells[x].wide() != CellWide::Narrow || cells[x + 1].wide() != CellWide::Narrow {
+                    let cp0 = Self::fixup_wide_overwrite(cells, x, CellWide::Wide, blank);
+                    let cp1 = Self::fixup_wide_overwrite(cells, x + 1, CellWide::SpacerTail, blank);
+                    if cp0 || cp1 {
+                        clear_prev_row = true;
+                    }
+                }
+                cells[x] = PackedCell(((cp as u64) << 2) | wide_bits);
+                cells[x + 1] = spacer_tail;
+                if self.cursor_x + 2 >= cols {
+                    self.cursor_x = cols - 1;
+                    self.pending_wrap = true;
+                } else {
+                    self.cursor_x += 2;
+                }
+            } else {
+                if row_has_extras {
+                    self.pages[pidx].clear_cell_extras(self.cursor_x, ly);
+                }
+                let cells = self.pages[pidx].row_cells_mut(ly);
+                if cells[x].wide() != CellWide::Narrow
+                    && Self::fixup_wide_overwrite(cells, x, CellWide::Narrow, blank)
+                {
+                    clear_prev_row = true;
+                }
+                cells[x] = PackedCell(((cp as u64) << 2) | narrow_bits);
+                if self.cursor_x + 1 >= cols {
+                    self.pending_wrap = true;
+                } else {
+                    self.cursor_x += 1;
+                }
+            }
+
+            row_dirty = true;
+            prev_known = true;
+            prev_has_grapheme = false;
+            prev_gb = cur_gb;
+        }
+
+        if row_dirty {
+            self.finish_written_row(pidx, ly, style_id, blank, clear_prev_row);
+        }
+    }
+
     pub(super) fn print_ascii_run(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;

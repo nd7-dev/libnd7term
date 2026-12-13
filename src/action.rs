@@ -502,6 +502,7 @@ impl<'a> SetAttributes<'a> {
 pub enum Action<'a> {
     Print(char),
     PrintAscii(&'a [u8]),
+    PrintUtf8(&'a str),
     PrintRepeat(usize),
     Bell,
     Backspace,
@@ -768,6 +769,11 @@ impl<H: ActionHandler> Handler for ActionAdapter<'_, H> {
     #[inline]
     fn print_ascii(&mut self, bytes: &[u8]) {
         self.handler.handle(Action::PrintAscii(bytes));
+    }
+
+    #[inline]
+    fn print_utf8(&mut self, s: &str) {
+        self.handler.handle(Action::PrintUtf8(s));
     }
 
     #[inline]

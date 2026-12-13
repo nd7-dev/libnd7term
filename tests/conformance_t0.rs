@@ -2411,6 +2411,13 @@ mod stream_tests {
                             let _ = writeln!(self.journal, "print {}", b as char);
                         }
                     }
+                    Action::PrintUtf8(s) => {
+                        for ch in s.chars() {
+                            if !(0x80..=0x9F).contains(&(ch as u32)) {
+                                let _ = writeln!(self.journal, "print {ch}");
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }

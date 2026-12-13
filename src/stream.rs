@@ -108,6 +108,19 @@ pub trait Handler {
         }
     }
 
+    /// Print a validated UTF-8 run containing no C0 controls (`< 0x20`) or DEL (`0x7F`).
+    /// May contain UTF-8-encoded C1 controls (`U+0080..=U+009F`), which must be ignored.
+    /// Implementations may override this for bulk multi-byte row writes.
+    #[inline]
+    fn print_utf8(&mut self, s: &str) {
+        for ch in s.chars() {
+            let code = ch as u32;
+            if !(0x80..=0x9F).contains(&code) {
+                self.print(ch);
+            }
+        }
+    }
+
     /// Execute a C0 control byte (`0x00..=0x1F`).
     fn execute(&mut self, byte: u8);
 
@@ -675,24 +688,14 @@ impl Stream {
                 let slice = &input[i..i + run];
                 match core::str::from_utf8(slice) {
                     Ok(s) => {
-                        for ch in s.chars() {
-                            let code = ch as u32;
-                            if !(0x80..=0x9F).contains(&code) {
-                                handler.print(ch);
-                            }
-                        }
+                        handler.print_utf8(s);
                         i += run;
                     }
                     Err(err) => {
                         let valid = err.valid_up_to();
                         if valid > 0 {
                             if let Ok(s) = core::str::from_utf8(&slice[..valid]) {
-                                for ch in s.chars() {
-                                    let code = ch as u32;
-                                    if !(0x80..=0x9F).contains(&code) {
-                                        handler.print(ch);
-                                    }
-                                }
+                                handler.print_utf8(s);
                             }
                             i += valid;
                         } else {

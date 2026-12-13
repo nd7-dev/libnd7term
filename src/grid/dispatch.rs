@@ -748,6 +748,7 @@ impl ActionHandler for EffectDispatch<'_> {
         match action {
             Action::Print(ch) => self.term.print_char(ch),
             Action::PrintAscii(bytes) => self.term.print_ascii_run(bytes),
+            Action::PrintUtf8(s) => self.term.print_utf8_run(s),
             Action::Bell
             | Action::Enquiry
             | Action::SetMode(_)
@@ -793,6 +794,7 @@ impl ActionHandler for Terminal {
         match action {
             Action::Print(ch) => self.print_char(ch),
             Action::PrintAscii(bytes) => self.print_ascii_run(bytes),
+            Action::PrintUtf8(s) => self.print_utf8_run(s),
             Action::PrintRepeat(n) => self.print_repeat(n),
             Action::Backspace => self.cursor_left(1),
             Action::HorizontalTab(n) => {
