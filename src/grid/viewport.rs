@@ -42,6 +42,16 @@ impl Terminal {
             .expect("active row always exists")
     }
 
+    #[inline]
+    pub(super) fn row_at(&self, pidx: usize, ly: u16) -> PackedRow {
+        self.pages[pidx].row_at(ly)
+    }
+
+    #[inline]
+    pub(super) fn row_mut_at(&mut self, pidx: usize, ly: u16) -> &mut PackedRow {
+        self.pages[pidx].row_mut_at(ly)
+    }
+
     /// Resolve a screen-absolute coordinate to `(&Page, page_local_y)` for grid refs.
     pub fn resolve_screen_page(&self, screen_y: usize) -> Option<(&Page, u16)> {
         let (pidx, ly) = self.locate_screen_row(screen_y)?;

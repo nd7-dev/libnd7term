@@ -618,6 +618,16 @@ impl Page {
     }
 
     #[inline]
+    pub(super) fn row_at(&self, y: u16) -> PackedRow {
+        self.rows[usize::from(y)]
+    }
+
+    #[inline]
+    pub(super) fn row_mut_at(&mut self, y: u16) -> &mut PackedRow {
+        &mut self.rows[usize::from(y)]
+    }
+
+    #[inline]
     pub fn cell(&self, x: u16, y: u16) -> Option<PackedCell> {
         if x >= self.cols {
             return None;

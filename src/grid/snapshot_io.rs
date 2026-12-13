@@ -196,7 +196,7 @@ fn extract_rows_from_pages(pages: &VecDeque<Box<Page>>, cols: u16) -> Vec<RowSna
     let mut out = Vec::new();
     for page in pages {
         for ly in 0..page.rows_len() {
-            let row = page.row(ly).expect("row");
+            let row = page.row_at(ly);
             let mut cells = Vec::with_capacity(usize::from(cols));
             for x in 0..cols {
                 let c = page.cell(x, ly).unwrap_or(PackedCell::EMPTY);
@@ -262,7 +262,7 @@ fn populate_page_from_rows(page: &mut Page, rows: Vec<RowSnapshot>) {
             if xu < page.cols() {
                 page.row_cells_mut(ly)[x] = cell;
                 if !item.graphemes.is_empty() {
-                    let row_start = page.row(ly).expect("row").cell_start();
+                    let row_start = page.row_at(ly).cell_start();
                     page.graphemes.insert(row_start + x, item.graphemes);
                     any_grapheme = true;
                 }
@@ -277,7 +277,7 @@ fn populate_page_from_rows(page: &mut Page, rows: Vec<RowSnapshot>) {
                 }
             }
         }
-        let prow = page.row_mut(ly).expect("row");
+        let prow = page.row_mut_at(ly);
         prow.set_wrap(r.wrap);
         prow.set_wrap_continuation(r.wrap_continuation);
         prow.set_semantic_prompt(r.semantic_prompt);

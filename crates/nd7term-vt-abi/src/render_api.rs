@@ -1004,7 +1004,9 @@ unsafe fn write_cell_graphemes_utf8(
     let dst = unsafe { core::slice::from_raw_parts_mut(out.ptr, out.cap) };
     let mut pos = first.encode_utf8(&mut dst[..]).len();
     for &cp in extra {
-        let ch = char::from_u32(cp).expect("validated above");
+        let Some(ch) = char::from_u32(cp) else {
+            return GHOSTTY_INVALID_VALUE;
+        };
         pos += ch.encode_utf8(&mut dst[pos..]).len();
     }
     out.len = pos;

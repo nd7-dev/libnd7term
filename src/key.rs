@@ -1006,8 +1006,8 @@ fn encode_win32(event: &KeyEvent<'_>, opts: &KeyEncoderOptions, out: &mut Vec<u8
         v
     } else if ctrl_break {
         0x03
-    } else if is_nav {
-        nav_vk.unwrap()
+    } else if is_nav && let Some(v) = nav_vk {
+        v
     } else {
         win32_virtual_key(physical, event.unshifted_codepoint)
     };
@@ -1282,7 +1282,7 @@ fn pc_style_function_key(
             if bmods == mod_bits::CTRL {
                 return Some(if backarrow { "\x7f" } else { "\x08" }.to_string());
             }
-            let code = mod_code.unwrap();
+            let code = mod_code?;
             if modify_other_keys {
                 return Some(format!("\x1b[27;{code};127~"));
             }
@@ -1310,7 +1310,7 @@ fn pc_style_function_key(
                     return Some("\x1b\t".to_string());
                 }
             }
-            let code = mod_code.unwrap();
+            let code = mod_code?;
             return Some(format!("\x1b[27;{code};9~"));
         }
         Key::Enter => {
@@ -1320,7 +1320,7 @@ fn pc_style_function_key(
             if !modify_other_keys && bmods == mod_bits::ALT {
                 return Some("\x1b\r".to_string());
             }
-            let code = mod_code.unwrap();
+            let code = mod_code?;
             return Some(format!("\x1b[27;{code};13~"));
         }
         Key::Escape => {
@@ -1330,7 +1330,7 @@ fn pc_style_function_key(
             if !modify_other_keys && bmods == mod_bits::ALT {
                 return Some("\x1b\x1b".to_string());
             }
-            let code = mod_code.unwrap();
+            let code = mod_code?;
             return Some(format!("\x1b[27;{code};27~"));
         }
         _ => {}

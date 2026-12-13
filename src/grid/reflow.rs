@@ -522,7 +522,7 @@ pub(super) fn resize_screen_pages(target: ScreenResizeTarget<'_>, spec: ResizeSp
     let mut rows: Vec<ReflowRow> = Vec::with_capacity(*target.total_rows);
     for page in target.pages.iter() {
         for ly in 0..page.rows_len() {
-            let row = page.row(ly).expect("row");
+            let row = page.row_at(ly);
             let mut cells = Vec::with_capacity(old_c);
             for x in 0..spec.old_cols {
                 let c = page.cell(x, ly).unwrap_or(PackedCell::EMPTY);
@@ -690,7 +690,7 @@ pub(super) fn resize_screen_pages(target: ScreenResizeTarget<'_>, spec: ResizeSp
                 page.set_cell_hyperlink(xu, ly, lid);
             }
         }
-        let prow = page.row_mut(ly).expect("row");
+        let prow = page.row_mut_at(ly);
         prow.set_wrap(r.wrap);
         prow.set_wrap_continuation(r.wrap_continuation);
         prow.set_semantic_prompt(r.semantic_prompt);

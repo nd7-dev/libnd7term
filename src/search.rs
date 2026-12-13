@@ -354,7 +354,9 @@ impl TerminalSearch {
         let found = scan_row_range(term, start_y, end_y, &needle_lower);
         let tracked = track_matches(term, &found);
 
-        let ss = self.active_screen_search_mut().expect("exists");
+        let Some(ss) = self.active_screen_search_mut() else {
+            return SearchStatus::Complete;
+        };
         ss.history_matches.extend(tracked);
         ss.history_remaining = start_y;
         ss.status()

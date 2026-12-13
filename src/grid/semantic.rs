@@ -186,10 +186,7 @@ impl Terminal {
             _ => ROW_SEMANTIC_PROMPT,
         };
         let (pidx, ly) = self.locate_active_row(self.cursor_y);
-        self.pages[pidx]
-            .row_mut(ly)
-            .expect("row")
-            .set_semantic_prompt(row_marker);
+        self.row_mut_at(pidx, ly).set_semantic_prompt(row_marker);
     }
 
     fn parse_semantic_prompt_kind(opts: &[u8]) -> u8 {
@@ -550,7 +547,7 @@ impl Terminal {
                 self.cursor_semantic_clear_eol = false;
                 if self.cursor_x == 0 {
                     let (pidx, ly) = self.locate_active_row(self.cursor_y);
-                    let row = self.pages[pidx].row_mut(ly).expect("row");
+                    let row = self.row_mut_at(pidx, ly);
                     if row.semantic_prompt() != ROW_SEMANTIC_NONE {
                         row.set_semantic_prompt(ROW_SEMANTIC_NONE);
                     }

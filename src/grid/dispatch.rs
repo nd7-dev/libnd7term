@@ -482,12 +482,10 @@ impl Terminal {
                     self.handle_kitty_clipboard_commit(terminator, effects);
                     return;
                 }
-                let res = self
-                    .kitty_clipboard_write
-                    .as_mut()
-                    .unwrap()
-                    .data(&meta.mime, payload);
-                if let Err(err) = res {
+                let Some(state) = self.kitty_clipboard_write.as_mut() else {
+                    return;
+                };
+                if let Err(err) = state.data(&meta.mime, payload) {
                     let status = match err {
                         KittyWriteError::TooLarge => KittyClipboardStatus::Efbig,
                         KittyWriteError::Invalid => KittyClipboardStatus::Einval,
@@ -507,12 +505,10 @@ impl Terminal {
                     );
                     return;
                 }
-                let res = self
-                    .kitty_clipboard_write
-                    .as_mut()
-                    .unwrap()
-                    .alias(&meta.mime, payload);
-                if res.is_err() {
+                let Some(state) = self.kitty_clipboard_write.as_mut() else {
+                    return;
+                };
+                if state.alias(&meta.mime, payload).is_err() {
                     self.kitty_clipboard_finish_write(
                         KittyClipboardStatus::Einval,
                         terminator,

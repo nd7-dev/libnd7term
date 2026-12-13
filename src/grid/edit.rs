@@ -45,9 +45,9 @@ impl Terminal {
         let ly = tail.push_blank_row();
         if blank != PackedCell::EMPTY {
             tail.row_cells_mut(ly).fill(blank);
-            tail.row_mut(ly).expect("row exists").set_styled(true);
+            tail.row_mut_at(ly).set_styled(true);
         }
-        tail.row_mut(ly).expect("row exists").set_dirty(true);
+        tail.row_mut_at(ly).set_dirty(true);
         self.total_rows += 1;
         self.compression_activity = self.compression_activity.wrapping_add(1);
 
@@ -65,7 +65,7 @@ impl Terminal {
         let Some((pidx, ly)) = self.locate_screen_row(screen_y) else {
             return;
         };
-        let row = self.pages[pidx].row_mut(ly).expect("row");
+        let row = self.row_mut_at(pidx, ly);
         if !row.wrap() {
             return;
         }
@@ -92,7 +92,7 @@ impl Terminal {
     /// Clear `wrap_continuation` on `active_y` (matching Ghostty `rowClearWrapContinuation`).
     pub(super) fn row_clear_wrap_continuation(&mut self, active_y: u16) {
         let (pidx, ly) = self.locate_active_row(active_y);
-        let row = self.pages[pidx].row_mut(ly).expect("row");
+        let row = self.row_mut_at(pidx, ly);
         if !row.wrap_continuation() {
             return;
         }
@@ -112,7 +112,7 @@ impl Terminal {
         let cells = self.pages[pidx].row_cells_mut(ly);
         if cols > 0 && cells[cols - 1].wide() == CellWide::SpacerHead {
             cells[cols - 1].set_wide(CellWide::Narrow);
-            self.pages[pidx].row_mut(ly).expect("row").set_dirty(true);
+            self.row_mut_at(pidx, ly).set_dirty(true);
             self.mark_active_dirty(active_y - 1);
         }
     }
@@ -132,7 +132,7 @@ impl Terminal {
         let l = usize::from(left);
         let r_excl = usize::from(right) + 1;
 
-        let src_row = self.pages[sp].row(sly).expect("src row");
+        let src_row = self.row_at(sp, sly);
         let mut src_cells: Vec<PackedCell> = self.pages[sp].row_cells(sly)[l..r_excl].to_vec();
         let src_extras: Vec<(Option<Vec<u32>>, Option<HyperlinkEntry>)> =
             if src_row.grapheme() || src_row.hyperlink() {
@@ -185,12 +185,12 @@ impl Terminal {
             }
         }
         if full_width {
-            let drow = dst_page.row_mut(dly).expect("dst row");
+            let drow = dst_page.row_mut_at(dly);
             let start = drow.cell_start() as u64;
             drow.0 = start | (src_row.0 & !0xFFFF_FFFF) | PackedRow::DIRTY_BIT;
         } else {
             dst_page.update_row_extra_flags(dly);
-            let drow = dst_page.row_mut(dly).expect("dst row");
+            let drow = dst_page.row_mut_at(dly);
             if src_row.styled() {
                 drow.set_styled(true);
             }
@@ -215,14 +215,14 @@ impl Terminal {
         dst_page.clear_row_extras(dly, left, right + 1);
         dst_page.row_cells_mut(dly)[l..r_excl].fill(blank);
         if full_width {
-            let drow = dst_page.row_mut(dly).expect("dst row");
+            let drow = dst_page.row_mut_at(dly);
             drow.clear_flags_keep_cells();
             if blank != PackedCell::EMPTY {
                 drow.set_styled(true);
             }
         } else {
             dst_page.update_row_extra_flags(dly);
-            let drow = dst_page.row_mut(dly).expect("dst row");
+            let drow = dst_page.row_mut_at(dly);
             if blank != PackedCell::EMPTY {
                 drow.set_styled(true);
             }
@@ -433,7 +433,7 @@ impl Terminal {
     pub(super) fn cursor_reset_wrap(&mut self) {
         self.pending_wrap = false;
         let (pidx, ly) = self.locate_active_row(self.cursor_y);
-        let row = self.pages[pidx].row_mut(ly).expect("row");
+        let row = self.row_mut_at(pidx, ly);
         if !row.wrap() {
             return;
         }
@@ -451,7 +451,7 @@ impl Terminal {
             self.pages[pidx].clear_cell_extras(last_col, ly);
             self.pages[pidx].row_cells_mut(ly)[usize::from(last_col)] = blank;
             if blank != PackedCell::EMPTY {
-                self.pages[pidx].row_mut(ly).expect("row").set_styled(true);
+                self.row_mut_at(pidx, ly).set_styled(true);
             }
         }
         self.mark_active_dirty(self.cursor_y);
@@ -463,7 +463,7 @@ impl Terminal {
         let blank = self.blank_cell();
         let (pidx, ly) = self.locate_active_row(active_y);
         if x == self.cols {
-            let row = self.pages[pidx].row(ly).expect("row");
+            let row = self.row_at(pidx, ly);
             if !row.wrap() {
                 return;
             }
@@ -472,13 +472,13 @@ impl Terminal {
                 self.pages[pidx].clear_cell_extras(self.cols - 1, ly);
                 self.pages[pidx].row_cells_mut(ly)[last] = blank;
                 if blank != PackedCell::EMPTY {
-                    self.pages[pidx].row_mut(ly).expect("row").set_styled(true);
+                    self.row_mut_at(pidx, ly).set_styled(true);
                 }
             }
             return;
         }
 
-        if x <= 1 && self.pages[pidx].row(ly).expect("row").wrap_continuation() {
+        if x <= 1 && self.row_at(pidx, ly).wrap_continuation() {
             let first_wide = self.pages[pidx].row_cells(ly)[0].wide() == CellWide::Wide;
             if first_wide && active_y > 0 {
                 let (pp, ply) = self.locate_active_row(active_y - 1);
@@ -486,7 +486,7 @@ impl Terminal {
                 if self.pages[pp].row_cells(ply)[last].wide() == CellWide::SpacerHead {
                     self.pages[pp].clear_cell_extras(self.cols - 1, ply);
                     self.pages[pp].row_cells_mut(ply)[last] = blank;
-                    let prow = self.pages[pp].row_mut(ply).expect("prev row");
+                    let prow = self.row_mut_at(pp, ply);
                     if blank != PackedCell::EMPTY {
                         prow.set_styled(true);
                     }
@@ -508,7 +508,7 @@ impl Terminal {
             cells[xi - 1] = blank;
             cells[xi] = blank;
             if blank != PackedCell::EMPTY {
-                self.pages[pidx].row_mut(ly).expect("row").set_styled(true);
+                self.row_mut_at(pidx, ly).set_styled(true);
             }
         }
     }
@@ -574,7 +574,7 @@ impl Terminal {
         self.pages[pidx].clear_row_extras(ly, cx, cx + adjusted as u16);
         self.pages[pidx].row_cells_mut(ly)[usize::from(cx)..usize::from(cx) + adjusted].fill(blank);
         self.pages[pidx].update_row_extra_flags(ly);
-        let row = self.pages[pidx].row_mut(ly).expect("row");
+        let row = self.row_mut_at(pidx, ly);
         if blank != PackedCell::EMPTY {
             row.set_styled(true);
         }
@@ -614,10 +614,10 @@ impl Terminal {
             .fill(blank);
         self.pages[pidx].update_row_extra_flags(ly);
         if blank != PackedCell::EMPTY {
-            self.pages[pidx].row_mut(ly).expect("row").set_styled(true);
+            self.row_mut_at(pidx, ly).set_styled(true);
         }
         self.cursor_reset_wrap();
-        self.pages[pidx].row_mut(ly).expect("row").set_dirty(true);
+        self.row_mut_at(pidx, ly).set_dirty(true);
         self.mark_active_dirty(self.cursor_y);
     }
 
@@ -745,7 +745,7 @@ impl Terminal {
             let e_cell = PackedCell::codepoint(b'E' as u32, style_id, CellWide::Narrow);
             self.pages[pidx].clear_row_extras(ly, 0, self.cols);
             self.pages[pidx].row_cells_mut(ly).fill(e_cell);
-            let row = self.pages[pidx].row_mut(ly).expect("row");
+            let row = self.row_mut_at(pidx, ly);
             row.clear_flags_keep_cells();
             if style_id != 0 {
                 row.set_styled(true);
@@ -892,9 +892,7 @@ impl Terminal {
                 self.cursor_semantic_clear_eol = false;
             } else {
                 let (pidx, ly) = self.locate_active_row(self.cursor_y);
-                self.pages[pidx]
-                    .row_mut(ly)
-                    .expect("row")
+                self.row_mut_at(pidx, ly)
                     .set_semantic_prompt(ROW_SEMANTIC_PROMPT_CONTINUATION);
             }
         }
@@ -1034,7 +1032,7 @@ impl Terminal {
 
             if wrap_mode != WrapMode::ReverseExtended {
                 let (pp, ply) = self.locate_active_row(self.cursor_y - 1);
-                if !self.pages[pp].row(ply).expect("prev row").wrap() {
+                if !self.row_at(pp, ply).wrap() {
                     break;
                 }
             }
@@ -1082,17 +1080,14 @@ impl Terminal {
         let mark_wrap = self.cursor_x == self.cols - 1;
         if mark_wrap {
             let (pidx, ly) = self.locate_active_row(self.cursor_y);
-            self.pages[pidx].row_mut(ly).expect("row").set_wrap(true);
+            self.row_mut_at(pidx, ly).set_wrap(true);
             self.mark_active_dirty(self.cursor_y);
         }
         self.index();
         self.cursor_x = self.scrolling_region.left;
         if mark_wrap {
             let (npidx, nly) = self.locate_active_row(self.cursor_y);
-            self.pages[npidx]
-                .row_mut(nly)
-                .expect("next row")
-                .set_wrap_continuation(true);
+            self.row_mut_at(npidx, nly).set_wrap_continuation(true);
         }
         self.pending_wrap = false;
     }
@@ -1185,7 +1180,7 @@ impl Terminal {
                             GraphemeWidthEffect::NoChange => {}
                         }
                         if self.pages[pidx].append_grapheme(target_x, ly, cp) {
-                            self.pages[pidx].row_mut(ly).expect("row").set_dirty(true);
+                            self.row_mut_at(pidx, ly).set_dirty(true);
                             self.mark_active_dirty(self.cursor_y);
                         }
                         return;
@@ -1228,7 +1223,7 @@ impl Terminal {
                 }
             }
             if self.pages[pidx].append_grapheme(target_x, ly, cp) {
-                self.pages[pidx].row_mut(ly).expect("row").set_dirty(true);
+                self.row_mut_at(pidx, ly).set_dirty(true);
                 self.mark_active_dirty(self.cursor_y);
             }
             return;
@@ -1270,7 +1265,7 @@ impl Terminal {
                 cells[x] = PackedCell::codepoint(0, style_id, CellWide::Narrow)
                     .with_protected(self.cursor_protected)
                     .with_semantic_content(self.cursor_semantic_content);
-                let row = self.pages[pidx].row_mut(ly).expect("row");
+                let row = self.row_mut_at(pidx, ly);
                 if style_id != 0 || blank != PackedCell::EMPTY {
                     row.set_styled(true);
                 }
@@ -1308,7 +1303,7 @@ impl Terminal {
                     PackedCell::codepoint(0, style_id, CellWide::Narrow)
                         .with_protected(self.cursor_protected)
                 };
-                let row = self.pages[pidx].row_mut(ly).expect("row");
+                let row = self.row_mut_at(pidx, ly);
                 if style_id != 0 || blank != PackedCell::EMPTY {
                     row.set_styled(true);
                 }
@@ -1346,7 +1341,7 @@ impl Terminal {
                 self.pages[pidx].set_cell_hyperlink(self.cursor_x, ly, link_id);
                 self.pages[pidx].set_cell_hyperlink(self.cursor_x + 1, ly, link_id);
             }
-            let row = self.pages[pidx].row_mut(ly).expect("row");
+            let row = self.row_mut_at(pidx, ly);
             if style_id != 0 || blank != PackedCell::EMPTY {
                 row.set_styled(true);
             }
@@ -1371,7 +1366,7 @@ impl Terminal {
             if link_id != 0 {
                 self.pages[pidx].set_cell_hyperlink(self.cursor_x, ly, link_id);
             }
-            let row = self.pages[pidx].row_mut(ly).expect("row");
+            let row = self.row_mut_at(pidx, ly);
             if style_id != 0 || blank != PackedCell::EMPTY {
                 row.set_styled(true);
             }
@@ -1445,7 +1440,7 @@ impl Terminal {
             cells[s..e].fill(blank);
             self.pages[pidx].update_row_extra_flags(ly);
         }
-        let row = self.pages[pidx].row_mut(ly).expect("row");
+        let row = self.row_mut_at(pidx, ly);
         if blank != PackedCell::EMPTY {
             row.set_styled(true);
         }
@@ -1523,7 +1518,7 @@ impl Terminal {
                     .map(|y| {
                         let (pidx, ly) = self.locate_active_row(y);
                         let p = &self.pages[pidx];
-                        let row = p.row(ly).expect("row");
+                        let row = p.row_at(ly);
                         let mut graphemes = Vec::new();
                         let mut hyperlinks = Vec::new();
                         if row.grapheme() || row.hyperlink() {
@@ -1578,7 +1573,7 @@ impl Terminal {
                         let link_id = fresh.intern_hyperlink(entry.id.as_deref(), &entry.uri);
                         fresh.set_cell_hyperlink(x, ly, link_id);
                     }
-                    let drow = fresh.row_mut(ly).expect("row");
+                    let drow = fresh.row_mut_at(ly);
                     let start = drow.cell_start() as u64;
                     drow.0 = start | (old_row.0 & !0xFFFF_FFFF) | PackedRow::DIRTY_BIT;
                 }
@@ -1700,7 +1695,7 @@ impl Terminal {
         let mut lines: Vec<(String, bool, bool)> = Vec::with_capacity(self.total_rows);
         for page in &self.pages {
             for ly in 0..page.rows_len() {
-                let row = page.row(ly).expect("row");
+                let row = page.row_at(ly);
                 let cells = page.row_cells(ly);
                 let mut s = String::new();
                 let mut has_text = false;
@@ -1811,7 +1806,7 @@ impl Terminal {
             let run = avail.min(bytes.len() - offset);
             let end_x = start_x + run;
 
-            let row_flags = self.pages[pidx].row(ly).expect("row");
+            let row_flags = self.row_at(pidx, ly);
             if row_flags.grapheme() || row_flags.hyperlink() {
                 let clear_start = if start_x > 0
                     && self.pages[pidx].row_cells(ly)[start_x].wide() == CellWide::SpacerTail
@@ -1861,7 +1856,7 @@ impl Terminal {
                 }
             }
 
-            let row = self.pages[pidx].row_mut(ly).expect("row");
+            let row = self.row_mut_at(pidx, ly);
             if style_id != 0 || blank != PackedCell::EMPTY {
                 row.set_styled(true);
             }
