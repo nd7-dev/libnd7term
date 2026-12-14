@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "suite": "throughput",
+  "size": "80x24",
+  "max_regression_pct": 5.0,
+  "unit": "MiB/s",
+  "higher_is_better": true,
+  "recorded_at": "2026-12-14T13:47:16+00:00",
+  "git_commit": "5ba8ec9",
+  "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+  "platform": "Darwin-arm64",
+  "metrics": {
+    "terminal_80x24/nd7term/ascii": 4199.8,
+    "terminal_80x24/nd7term-2027/ascii": 4280.0,
+    "terminal_80x24/nd7term/sgr": 384.5,
+    "terminal_80x24/nd7term-2027/sgr": 386.6,
+    "terminal_80x24/nd7term/cjk": 1448.0,
+    "terminal_80x24/nd7term-2027/cjk": 1388.0,
+    "terminal_80x24/nd7term/cursor": 671.5,
+    "terminal_80x24/nd7term-2027/cursor": 664.4,
+    "terminal_80x24/nd7term/source": 485.0,
+    "terminal_80x24/nd7term-2027/source": 487.3,
+    "terminal_80x24/nd7term/arabic": 1555.5,
+    "terminal_80x24/nd7term-2027/arabic": 1558.2,
+    "terminal_80x24/nd7term/arabic-harakat": 1404.0,
+    "terminal_80x24/nd7term-2027/arabic-harakat": 1403.3,
+    "terminal_80x24/nd7term/mixed": 398.4,
+    "terminal_80x24/nd7term-2027/mixed": 316.6
+  }
+}
