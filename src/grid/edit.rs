@@ -2843,8 +2843,9 @@ impl Terminal {
                             if graphemes.has_slots() {
                                 let (slots_row, data, limit) =
                                     graphemes.row_append_parts(row_start, cols);
+                                let row_cols = cells.len().min(slots_row.len());
                                 let mut marks_added = 0usize;
-                                while x < cols && line_pos < safe_end {
+                                while x < row_cols && line_pos < safe_end {
                                     let lead = bytes[line_pos];
                                     if lead.wrapping_sub(0xC2) <= (0xDF - 0xC2) {
                                         let b1 = bytes[line_pos + 1];
@@ -2856,9 +2857,29 @@ impl Terminal {
                                         if ((NARROW_2BYTE_MASK[hi] >> lo) & 1) != 0 {
                                             let cp = ((hi as u32) << 6) | lo;
                                             line_last_cp = cp;
-                                            last_cell_raw = (cp as u64) << 2;
-                                            cells[x] = PackedCell(last_cell_raw);
+                                            let base_raw = (cp as u64) << 2;
                                             line_pos += 2;
+                                            if line_pos < safe_end {
+                                                let m0 = bytes[line_pos];
+                                                let m1 = bytes[line_pos + 1];
+                                                if (m0 == 0xD9)
+                                                    & (m1.wrapping_sub(0x8B) <= (0x9F - 0x8B))
+                                                {
+                                                    slots_row[x] = 0x05C0 + u32::from(m1);
+                                                    cells[x] = PackedCell(base_raw | 1);
+                                                    last_cell_raw = base_raw;
+                                                    row_has_grapheme = true;
+                                                    prev_has_grapheme = true;
+                                                    prev_gb =
+                                                        GraphemeBreak::IndicConjunctBreakExtend;
+                                                    prev_narrow_other = true;
+                                                    line_pos += 2;
+                                                    x += 1;
+                                                    continue;
+                                                }
+                                            }
+                                            last_cell_raw = base_raw;
+                                            cells[x] = PackedCell(base_raw);
                                             x += 1;
                                             prev_has_grapheme = false;
                                             prev_gb = GraphemeBreak::Other;
