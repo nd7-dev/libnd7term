@@ -8,8 +8,8 @@ use crate::action::{Charset, Margin, Mode, ProtectedMode, SetAttributes};
 use crate::charsets::{CharsetState, map_codepoint};
 use crate::sgr::{Attribute as SgrAttribute, Rgb as SgrRgb};
 use crate::unicode::{
-    BreakState, GraphemeBreak, GraphemeWidthEffect, codepoint_width, grapheme_break,
-    grapheme_width_effect, properties as unicode_properties,
+    BreakState, GraphemeBreak, GraphemeWidthEffect, NARROW_2BYTE_MASK, codepoint_width,
+    grapheme_break, grapheme_width_effect, properties as unicode_properties,
 };
 
 use super::Terminal;
@@ -2016,11 +2016,14 @@ impl Terminal {
         Some((cp, pos + 4))
     }
 
-    /// Classify `(width, grapheme_break)` with fast range checks for uniform ASCII and
-    /// CJK/Hiragana/Katakana blocks (verified 100% uniform against `unicode_table.rs`).
+    /// Classify `(width, grapheme_break)` with fast range checks for uniform ASCII,
+    /// 2-byte narrow scripts, and CJK/Hiragana/Katakana blocks (verified 100% uniform
+    /// against `unicode_table.rs`).
     #[inline(always)]
     fn fast_width_and_gb(cp: u32) -> (u8, GraphemeBreak) {
-        if cp < 0x80 {
+        if cp < 0x80
+            || (cp < 0x800 && ((NARROW_2BYTE_MASK[(cp >> 6) as usize] >> (cp & 63)) & 1) != 0)
+        {
             (1, GraphemeBreak::Other)
         } else if cp <= 0x9FFF
             && ((0x3400..=0x9FFF).contains(&cp)
@@ -2363,6 +2366,111 @@ impl Terminal {
                             }
                         }
                     }
+                } else if prev_gb != GraphemeBreak::Prepend && pos < bytes.len() {
+                    // Tight bulk loop for uniform narrow 2-byte UTF-8 (`0xC2..=0xDF`, covering
+                    // Arabic, Hebrew, Latin, Greek, Cyrillic, etc.) interspersed with printable
+                    // ASCII (`0x20..=0x7E`). Every accepted codepoint has width=1 and
+                    // GraphemeBreak=Other, so it always breaks after any non-Prepend char.
+                    let b0 = bytes[pos];
+                    if b0.wrapping_sub(0xC2) <= (0xDF - 0xC2) || (0x20..0x7F).contains(&b0) {
+                        let blen = bytes.len();
+                        if x >= prev_dirty {
+                            let dst = &mut cells[x..cols_len];
+                            let mut written = 0usize;
+                            while written < dst.len() && pos < blen {
+                                let lead = bytes[pos];
+                                if lead.wrapping_sub(0xC2) <= (0xDF - 0xC2) {
+                                    if pos + 1 >= blen {
+                                        break;
+                                    }
+                                    let b1 = bytes[pos + 1];
+                                    if (b1 & 0xC0) != 0x80 {
+                                        break;
+                                    }
+                                    let hi = usize::from(lead & 0x1F);
+                                    let lo = u32::from(b1 & 0x3F);
+                                    if ((NARROW_2BYTE_MASK[hi] >> lo) & 1) == 0 {
+                                        break;
+                                    }
+                                    let cp = ((hi as u32) << 6) | lo;
+                                    cur_cp = cp;
+                                    dst[written] = PackedCell(((cp as u64) << 2) | narrow_bits);
+                                    pos += 2;
+                                    written += 1;
+                                } else if (0x20..0x7F).contains(&lead) {
+                                    let cp = u32::from(lead);
+                                    cur_cp = cp;
+                                    dst[written] = PackedCell(((cp as u64) << 2) | narrow_bits);
+                                    pos += 1;
+                                    written += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if written > 0 {
+                                x += written;
+                                prev_gb = GraphemeBreak::Other;
+                                if x > dirty_end {
+                                    dirty_end = x;
+                                }
+                                if x >= cols_len {
+                                    x = cols_len - 1;
+                                    pwrap = true;
+                                    break;
+                                }
+                            }
+                        } else {
+                            let mut written = 0usize;
+                            while x < row_limit && pos < blen {
+                                let lead = bytes[pos];
+                                let cp = if lead.wrapping_sub(0xC2) <= (0xDF - 0xC2) {
+                                    if pos + 1 >= blen {
+                                        break;
+                                    }
+                                    let b1 = bytes[pos + 1];
+                                    if (b1 & 0xC0) != 0x80 {
+                                        break;
+                                    }
+                                    let hi = usize::from(lead & 0x1F);
+                                    let lo = u32::from(b1 & 0x3F);
+                                    if ((NARROW_2BYTE_MASK[hi] >> lo) & 1) == 0 {
+                                        break;
+                                    }
+                                    pos += 2;
+                                    ((hi as u32) << 6) | lo
+                                } else if (0x20..0x7F).contains(&lead) {
+                                    pos += 1;
+                                    u32::from(lead)
+                                } else {
+                                    break;
+                                };
+                                if x < prev_dirty && (cells[x].0 & WIDE_MASK) != 0 {
+                                    if Self::fixup_wide_overwrite(cells, x, CellWide::Narrow, blank)
+                                    {
+                                        clear_prev_row = true;
+                                    }
+                                    dirty_end = cols_len;
+                                }
+                                cur_cp = cp;
+                                cells[x] = PackedCell(((cp as u64) << 2) | narrow_bits);
+                                x += 1;
+                                written += 1;
+                            }
+                            if written > 0 {
+                                prev_gb = GraphemeBreak::Other;
+                                if x > dirty_end {
+                                    dirty_end = x;
+                                }
+                                if x >= row_limit {
+                                    if x >= cols_len {
+                                        x = cols_len - 1;
+                                        pwrap = true;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // Decode next non-C1 codepoint directly from `bytes[pos..]`.
@@ -2524,6 +2632,50 @@ impl Terminal {
                             if consumed > 0 {
                                 line_pos += consumed * 3;
                                 x += consumed * 2;
+                                prev_gb = GraphemeBreak::Other;
+                                if x >= cols {
+                                    break;
+                                }
+                            }
+                        }
+                    } else if prev_gb != GraphemeBreak::Prepend && line_pos < bytes.len() {
+                        let b0 = bytes[line_pos];
+                        if b0.wrapping_sub(0xC2) <= (0xDF - 0xC2) || (0x20..0x7F).contains(&b0) {
+                            let blen = bytes.len();
+                            let dst = &mut cells[x..cols];
+                            let mut written = 0usize;
+                            while written < dst.len() && line_pos < blen {
+                                let lead = bytes[line_pos];
+                                if lead.wrapping_sub(0xC2) <= (0xDF - 0xC2) {
+                                    if line_pos + 1 >= blen {
+                                        break;
+                                    }
+                                    let b1 = bytes[line_pos + 1];
+                                    if (b1 & 0xC0) != 0x80 {
+                                        break;
+                                    }
+                                    let hi = usize::from(lead & 0x1F);
+                                    let lo = u32::from(b1 & 0x3F);
+                                    if ((NARROW_2BYTE_MASK[hi] >> lo) & 1) == 0 {
+                                        break;
+                                    }
+                                    let cp = ((hi as u32) << 6) | lo;
+                                    line_last_cp = cp;
+                                    dst[written] = PackedCell((cp as u64) << 2);
+                                    line_pos += 2;
+                                    written += 1;
+                                } else if (0x20..0x7F).contains(&lead) {
+                                    let cp = u32::from(lead);
+                                    line_last_cp = cp;
+                                    dst[written] = PackedCell((cp as u64) << 2);
+                                    line_pos += 1;
+                                    written += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if written > 0 {
+                                x += written;
                                 prev_gb = GraphemeBreak::Other;
                                 if x >= cols {
                                     break;
