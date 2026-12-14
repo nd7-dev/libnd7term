@@ -2851,32 +2851,42 @@ impl Terminal {
                                         {
                                             let cp = ((hi as u32) << 6) | lo;
                                             let target_x = x - 1;
-                                            let off = data.len();
                                             if !prev_has_grapheme {
-                                                if off >= limit {
-                                                    break;
-                                                }
-                                                data.push(cp);
-                                                slots_row[target_x] =
-                                                    super::page::GraphemePool::pack_handle(off, 1);
+                                                // Inline single-codepoint suffix: zero slab touch.
+                                                slots_row[target_x] = cp;
                                                 cells[target_x] = PackedCell(last_cell_raw | 1);
-                                                marks_added += 1;
                                                 row_has_grapheme = true;
                                                 prev_has_grapheme = true;
                                                 prev_gb = GraphemeBreak::IndicConjunctBreakExtend;
                                             } else {
                                                 let h = slots_row[target_x];
-                                                let (slot_off, len) =
-                                                    super::page::GraphemePool::unpack_handle(h);
-                                                if len < super::page::MAX_GRAPHEME_SUFFIX_LEN {
-                                                    if slot_off + len != off {
+                                                let off = data.len();
+                                                if (h & super::page::GraphemePool::SLAB_BIT) == 0 {
+                                                    if off >= limit {
                                                         break;
                                                     }
+                                                    data.push(h);
                                                     data.push(cp);
-                                                    slots_row[target_x] = h + 1;
-                                                    marks_added += 1;
+                                                    slots_row[target_x] =
+                                                        super::page::GraphemePool::pack_slab(
+                                                            off, 2,
+                                                        );
+                                                    marks_added += 2;
                                                     prev_gb =
                                                         GraphemeBreak::IndicConjunctBreakExtend;
+                                                } else {
+                                                    let (slot_off, len) =
+                                                        super::page::GraphemePool::unpack_slab(h);
+                                                    if len < super::page::MAX_GRAPHEME_SUFFIX_LEN {
+                                                        if slot_off + len != off {
+                                                            break;
+                                                        }
+                                                        data.push(cp);
+                                                        slots_row[target_x] = h + 1;
+                                                        marks_added += 1;
+                                                        prev_gb =
+                                                            GraphemeBreak::IndicConjunctBreakExtend;
+                                                    }
                                                 }
                                             }
                                             line_pos += 2;

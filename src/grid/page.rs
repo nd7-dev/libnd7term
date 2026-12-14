@@ -590,10 +590,15 @@ pub struct HyperlinkEntry {
 /// Per-page flat grapheme suffix store.
 ///
 /// Plain pages allocate no memory (`slots` and `data` stay empty). Once a page receives its
-/// first grapheme suffix, `slots` is allocated parallel to `Page.cells` and stores a packed
-/// `(offset << 7) | len` handle (`len` in `1..=64`, `0` = empty) pointing into the contiguous
-/// `data` slab. Because `PackedCell::has_grapheme()` is the source of truth, recycling a page
-/// via `Page::reset_for_reuse` only clears `data` (O(1), zero deallocations, no `slots` memset).
+/// first grapheme suffix, `slots` is allocated parallel to `Page.cells`. Each slot holds:
+/// - `0`: empty
+/// - bit 31 clear (`0x0000_0001..=0x7FFF_FFFF`): inline single-codepoint suffix (`&[cp]`
+///   returned directly via `core::slice::from_ref`, never touching `data`)
+/// - bit 31 set: slab handle `SLAB_BIT | (offset << 7) | len` (`len` in `1..=64`) indexing
+///   into the contiguous `data` slab.
+///
+/// Because `PackedCell::has_grapheme()` is the source of truth, recycling a page via
+/// `Page::reset_for_reuse` only clears `data` (O(1), zero deallocations, no `slots` memset).
 #[derive(Debug, Default)]
 pub(super) struct GraphemePool {
     total_cells: usize,
@@ -604,9 +609,10 @@ pub(super) struct GraphemePool {
 }
 
 impl GraphemePool {
+    pub(super) const SLAB_BIT: u32 = 1 << 31;
     const LEN_BITS: u32 = 7;
     const LEN_MASK: u32 = (1 << Self::LEN_BITS) - 1;
-    const MAX_OFFSET: usize = (1 << (32 - Self::LEN_BITS)) - 1;
+    const MAX_OFFSET: usize = (1 << (31 - Self::LEN_BITS)) - 1;
 
     #[inline]
     pub(super) fn with_total_cells(total_cells: usize) -> Self {
@@ -620,26 +626,21 @@ impl GraphemePool {
     }
 
     #[inline(always)]
-    const fn pack(offset: usize, len: usize) -> u32 {
-        ((offset as u32) << Self::LEN_BITS) | (len as u32)
+    const fn is_inline_cp(cp: u32) -> bool {
+        cp != 0 && (cp & Self::SLAB_BIT) == 0
     }
 
     #[inline(always)]
-    const fn unpack(handle: u32) -> (usize, usize) {
+    pub(super) const fn pack_slab(offset: usize, len: usize) -> u32 {
+        Self::SLAB_BIT | ((offset as u32) << Self::LEN_BITS) | (len as u32)
+    }
+
+    #[inline(always)]
+    pub(super) const fn unpack_slab(handle: u32) -> (usize, usize) {
         (
-            (handle >> Self::LEN_BITS) as usize,
+            ((handle & !Self::SLAB_BIT) >> Self::LEN_BITS) as usize,
             (handle & Self::LEN_MASK) as usize,
         )
-    }
-
-    #[inline(always)]
-    pub(super) fn pack_handle(offset: usize, len: usize) -> u32 {
-        Self::pack(offset, len)
-    }
-
-    #[inline(always)]
-    pub(super) fn unpack_handle(handle: u32) -> (usize, usize) {
-        Self::unpack(handle)
     }
 
     #[inline(always)]
@@ -696,14 +697,14 @@ impl GraphemePool {
                 let idx = start + col;
                 if cells[idx].has_grapheme() {
                     let h = self.slots[idx];
-                    if h != 0 {
-                        let (off, len) = Self::unpack(h);
+                    if (h & Self::SLAB_BIT) != 0 {
+                        let (off, len) = Self::unpack_slab(h);
                         let end = off.saturating_add(len);
                         if end <= self.data.len() {
                             let new_off = new_data.len();
                             if new_off <= Self::MAX_OFFSET {
                                 new_data.extend_from_slice(&self.data[off..end]);
-                                self.slots[idx] = Self::pack(new_off, len);
+                                self.slots[idx] = Self::pack_slab(new_off, len);
                             }
                         }
                     }
@@ -738,11 +739,15 @@ impl GraphemePool {
 
     #[inline(always)]
     pub(super) fn get(&self, idx: usize) -> Option<&[u32]> {
-        let h = *self.slots.get(idx)?;
+        let slot = self.slots.get(idx)?;
+        let h = *slot;
         if h == 0 {
             return None;
         }
-        let (off, len) = Self::unpack(h);
+        if (h & Self::SLAB_BIT) == 0 {
+            return Some(core::slice::from_ref(slot));
+        }
+        let (off, len) = Self::unpack_slab(h);
         self.data.get(off..off + len)
     }
 
@@ -752,9 +757,12 @@ impl GraphemePool {
             let h = *slot;
             if h != 0 {
                 *slot = 0;
-                self.live_u32s = self.live_u32s.saturating_sub((h & Self::LEN_MASK) as usize);
-                if self.data.len() >= 4096 && self.data.len() > self.live_u32s.saturating_mul(4) {
-                    self.compact_limit = self.data.len();
+                if (h & Self::SLAB_BIT) != 0 {
+                    self.live_u32s = self.live_u32s.saturating_sub((h & Self::LEN_MASK) as usize);
+                    if self.data.len() >= 4096 && self.data.len() > self.live_u32s.saturating_mul(4)
+                    {
+                        self.compact_limit = self.data.len();
+                    }
                 }
             }
         }
@@ -783,30 +791,50 @@ impl GraphemePool {
             self.init_slots(cells.len());
         }
         if !had_grapheme {
+            if Self::is_inline_cp(cp) {
+                self.slots[idx] = cp;
+                return true;
+            }
             self.maybe_compact(1, rows, cells, cols);
             let off = self.data.len();
             if off > Self::MAX_OFFSET {
                 return false;
             }
             self.data.push(cp);
-            self.slots[idx] = Self::pack(off, 1);
+            self.slots[idx] = Self::pack_slab(off, 1);
             self.live_u32s += 1;
             return true;
         }
 
         let h = self.slots[idx];
         if h == 0 {
+            if Self::is_inline_cp(cp) {
+                self.slots[idx] = cp;
+                return true;
+            }
             self.maybe_compact(1, rows, cells, cols);
             let off = self.data.len();
             if off > Self::MAX_OFFSET {
                 return false;
             }
             self.data.push(cp);
-            self.slots[idx] = Self::pack(off, 1);
+            self.slots[idx] = Self::pack_slab(off, 1);
             self.live_u32s += 1;
             return true;
         }
-        let (off, len) = Self::unpack(h);
+        if (h & Self::SLAB_BIT) == 0 {
+            self.maybe_compact(2, rows, cells, cols);
+            let off = self.data.len();
+            if off > Self::MAX_OFFSET {
+                return false;
+            }
+            self.data.push(h);
+            self.data.push(cp);
+            self.slots[idx] = Self::pack_slab(off, 2);
+            self.live_u32s += 2;
+            return true;
+        }
+        let (off, len) = Self::unpack_slab(h);
         if len >= MAX_GRAPHEME_SUFFIX_LEN {
             return false;
         }
@@ -829,16 +857,16 @@ impl GraphemePool {
         cells: &[PackedCell],
         cols: usize,
     ) -> bool {
-        let (_, old_len) = Self::unpack(self.slots[idx]);
+        let (_, old_len) = Self::unpack_slab(self.slots[idx]);
         self.maybe_compact(old_len + 1, rows, cells, cols);
-        let (off, len) = Self::unpack(self.slots[idx]);
+        let (off, len) = Self::unpack_slab(self.slots[idx]);
         let new_off = self.data.len();
         if new_off > Self::MAX_OFFSET {
             return false;
         }
         self.data.extend_from_within(off..off + len);
         self.data.push(cp);
-        self.slots[idx] = Self::pack(new_off, len + 1);
+        self.slots[idx] = Self::pack_slab(new_off, len + 1);
         self.live_u32s += 1;
         true
     }
@@ -856,13 +884,17 @@ impl GraphemePool {
         if self.slots.is_empty() {
             self.init_slots(self.total_cells);
         }
-        let off = self.data.len();
         if !had_grapheme {
+            if Self::is_inline_cp(cp) {
+                self.slots[idx] = cp;
+                return Some(true);
+            }
+            let off = self.data.len();
             if off >= self.compact_limit || off >= Self::MAX_OFFSET {
                 return None;
             }
             self.data.push(cp);
-            self.slots[idx] = Self::pack(off, 1);
+            self.slots[idx] = Self::pack_slab(off, 1);
             self.live_u32s += 1;
             return Some(true);
         }
@@ -871,7 +903,18 @@ impl GraphemePool {
         if h == 0 {
             return None;
         }
-        let (slot_off, len) = Self::unpack(h);
+        let off = self.data.len();
+        if (h & Self::SLAB_BIT) == 0 {
+            if off >= self.compact_limit || off >= Self::MAX_OFFSET {
+                return None;
+            }
+            self.data.push(h);
+            self.data.push(cp);
+            self.slots[idx] = Self::pack_slab(off, 2);
+            self.live_u32s += 2;
+            return Some(true);
+        }
+        let (slot_off, len) = Self::unpack_slab(h);
         if len >= MAX_GRAPHEME_SUFFIX_LEN {
             return Some(false);
         }
@@ -903,13 +946,17 @@ impl GraphemePool {
             self.init_slots(cells.len());
         }
         let capped = &suffix[..suffix.len().min(MAX_GRAPHEME_SUFFIX_LEN)];
+        if capped.len() == 1 && Self::is_inline_cp(capped[0]) {
+            self.slots[idx] = capped[0];
+            return;
+        }
         self.maybe_compact(capped.len(), rows, cells, cols);
         let off = self.data.len();
         if off > Self::MAX_OFFSET {
             return;
         }
         self.data.extend_from_slice(capped);
-        self.slots[idx] = Self::pack(off, capped.len());
+        self.slots[idx] = Self::pack_slab(off, capped.len());
         self.live_u32s += capped.len();
     }
 }
