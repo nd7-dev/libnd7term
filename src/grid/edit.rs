@@ -8,8 +8,8 @@ use crate::action::{Charset, Margin, Mode, ProtectedMode, SetAttributes};
 use crate::charsets::{CharsetState, map_codepoint};
 use crate::sgr::{Attribute as SgrAttribute, Rgb as SgrRgb};
 use crate::unicode::{
-    BreakState, GraphemeBreak, GraphemeWidthEffect, NARROW_2BYTE_MASK, codepoint_width,
-    grapheme_break, grapheme_width_effect, properties as unicode_properties,
+    BreakState, GraphemeBreak, GraphemeWidthEffect, MARK_2BYTE_MASK, NARROW_2BYTE_MASK,
+    codepoint_width, grapheme_break, grapheme_width_effect, properties as unicode_properties,
 };
 
 use super::Terminal;
@@ -2111,16 +2111,14 @@ impl Terminal {
 
             if first_cp > 0xFF && grapheme_cluster && self.cursor_x > 0 {
                 let might_cluster = !prev_known
-                    || prev_has_grapheme
-                    || (!(prev_gb == GraphemeBreak::Other && first_gb == GraphemeBreak::Other)
-                        && {
+                    || (!Self::fast_always_breaks(prev_gb, first_gb) && {
+                        prev_has_grapheme || {
                             let mut st = BreakState::DEFAULT;
                             !grapheme_break(prev_gb, first_gb, &mut st)
-                        });
+                        }
+                    });
                 if might_cluster && self.try_cluster_grapheme(first_cp) {
-                    prev_known = true;
-                    prev_has_grapheme = true;
-                    prev_gb = first_gb;
+                    prev_known = false;
                     continue;
                 }
             }
@@ -2179,19 +2177,21 @@ impl Terminal {
                 continue;
             }
 
-            let (cells, slot_dirty) = self.pages[pidx].row_cells_mut_with_dirty(ly);
+            let (row_start, cells, slot_dirty, graphemes) = self.pages[pidx].row_write_ctx_mut(ly);
             let prev_dirty = usize::from(*slot_dirty);
             let mut dirty_end = prev_dirty;
             let cols_len = cells.len();
             let mut x = x0;
             let mut pwrap = false;
             let mut clear_prev_row = false;
+            let mut row_has_grapheme = false;
 
             let mut cur_cp = first_cp;
             let mut cur_w = first_w;
             let mut cur_gb = first_gb;
 
             loop {
+                let mut prev_narrow_other = false;
                 if cur_w == 2 {
                     if let Some(pair) = cells.get_mut(x..x + 2) {
                         if x < prev_dirty && ((pair[0].0 | pair[1].0) & WIDE_MASK) != 0 {
@@ -2238,6 +2238,7 @@ impl Terminal {
                     prev_known = true;
                     prev_has_grapheme = false;
                     prev_gb = cur_gb;
+                    prev_narrow_other = cur_gb == GraphemeBreak::Other;
                     x += 1;
                     if x > dirty_end {
                         dirty_end = x;
@@ -2368,16 +2369,99 @@ impl Terminal {
                     }
                 } else if prev_gb != GraphemeBreak::Prepend && pos < bytes.len() {
                     // Tight bulk loop for uniform narrow 2-byte UTF-8 (`0xC2..=0xDF`, covering
-                    // Arabic, Hebrew, Latin, Greek, Cyrillic, etc.) interspersed with printable
-                    // ASCII (`0x20..=0x7E`). Every accepted codepoint has width=1 and
-                    // GraphemeBreak=Other, so it always breaks after any non-Prepend char.
+                    // Arabic, Hebrew, Latin, Greek, Cyrillic, etc.), 2-byte zero-width combining
+                    // marks (`MARK_2BYTE_MASK`: harakat, niqqud, Latin accents), and printable
+                    // ASCII (`0x20..=0x7E`).
                     let b0 = bytes[pos];
                     if b0.wrapping_sub(0xC2) <= (0xDF - 0xC2) || (0x20..0x7F).contains(&b0) {
                         let blen = bytes.len();
                         if x >= prev_dirty {
-                            let dst = &mut cells[x..cols_len];
-                            let mut written = 0usize;
-                            while written < dst.len() && pos < blen {
+                            while x < cols_len && pos < blen {
+                                // Pure narrow inner loop: zero grapheme state touched on plain runs.
+                                let dst = &mut cells[x..cols_len];
+                                let mut written = 0usize;
+                                while written < dst.len() && pos < blen {
+                                    let lead = bytes[pos];
+                                    if lead.wrapping_sub(0xC2) <= (0xDF - 0xC2) {
+                                        if pos + 1 >= blen {
+                                            break;
+                                        }
+                                        let b1 = bytes[pos + 1];
+                                        if (b1 & 0xC0) != 0x80 {
+                                            break;
+                                        }
+                                        let hi = usize::from(lead & 0x1F);
+                                        let lo = u32::from(b1 & 0x3F);
+                                        if ((NARROW_2BYTE_MASK[hi] >> lo) & 1) == 0 {
+                                            break;
+                                        }
+                                        let cp = ((hi as u32) << 6) | lo;
+                                        cur_cp = cp;
+                                        dst[written] = PackedCell(((cp as u64) << 2) | narrow_bits);
+                                        pos += 2;
+                                        written += 1;
+                                    } else if (0x20..0x7F).contains(&lead) {
+                                        let cp = u32::from(lead);
+                                        cur_cp = cp;
+                                        dst[written] = PackedCell(((cp as u64) << 2) | narrow_bits);
+                                        pos += 1;
+                                        written += 1;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                if written > 0 {
+                                    x += written;
+                                    prev_has_grapheme = false;
+                                    prev_gb = GraphemeBreak::Other;
+                                    prev_narrow_other = true;
+                                    if x >= cols_len {
+                                        break;
+                                    }
+                                }
+                                if !prev_narrow_other || pos + 1 >= blen {
+                                    break;
+                                }
+                                let lead = bytes[pos];
+                                if lead.wrapping_sub(0xC2) > (0xDF - 0xC2) {
+                                    break;
+                                }
+                                let b1 = bytes[pos + 1];
+                                if (b1 & 0xC0) != 0x80 {
+                                    break;
+                                }
+                                let hi = usize::from(lead & 0x1F);
+                                let lo = u32::from(b1 & 0x3F);
+                                if ((MARK_2BYTE_MASK[hi] >> lo) & 1) == 0 {
+                                    break;
+                                }
+                                let cp = ((hi as u32) << 6) | lo;
+                                let target_x = x - 1;
+                                let Some(appended) = graphemes.try_append_inline(
+                                    row_start + target_x,
+                                    prev_has_grapheme,
+                                    cp,
+                                ) else {
+                                    break;
+                                };
+                                if appended {
+                                    cells[target_x].0 |= 1;
+                                    row_has_grapheme = true;
+                                    prev_has_grapheme = true;
+                                    prev_gb = GraphemeBreak::IndicConjunctBreakExtend;
+                                }
+                                pos += 2;
+                            }
+                            if x > dirty_end {
+                                dirty_end = x;
+                            }
+                            if x >= cols_len {
+                                x = cols_len - 1;
+                                pwrap = true;
+                                break;
+                            }
+                        } else {
+                            while x < row_limit && pos < blen {
                                 let lead = bytes[pos];
                                 if lead.wrapping_sub(0xC2) <= (0xDF - 0xC2) {
                                     if pos + 1 >= blen {
@@ -2389,85 +2473,81 @@ impl Terminal {
                                     }
                                     let hi = usize::from(lead & 0x1F);
                                     let lo = u32::from(b1 & 0x3F);
-                                    if ((NARROW_2BYTE_MASK[hi] >> lo) & 1) == 0 {
+                                    if ((NARROW_2BYTE_MASK[hi] >> lo) & 1) != 0 {
+                                        let cp = ((hi as u32) << 6) | lo;
+                                        if x < prev_dirty && (cells[x].0 & WIDE_MASK) != 0 {
+                                            if Self::fixup_wide_overwrite(
+                                                cells,
+                                                x,
+                                                CellWide::Narrow,
+                                                blank,
+                                            ) {
+                                                clear_prev_row = true;
+                                            }
+                                            dirty_end = cols_len;
+                                        }
+                                        cur_cp = cp;
+                                        cells[x] = PackedCell(((cp as u64) << 2) | narrow_bits);
+                                        pos += 2;
+                                        x += 1;
+                                        prev_has_grapheme = false;
+                                        prev_gb = GraphemeBreak::Other;
+                                        prev_narrow_other = true;
+                                    } else if prev_narrow_other
+                                        && ((MARK_2BYTE_MASK[hi] >> lo) & 1) != 0
+                                    {
+                                        let cp = ((hi as u32) << 6) | lo;
+                                        let target_x = x - 1;
+                                        let Some(appended) = graphemes.try_append_inline(
+                                            row_start + target_x,
+                                            prev_has_grapheme,
+                                            cp,
+                                        ) else {
+                                            break;
+                                        };
+                                        if appended {
+                                            cells[target_x].set_grapheme(true);
+                                            row_has_grapheme = true;
+                                            prev_has_grapheme = true;
+                                            prev_gb = GraphemeBreak::IndicConjunctBreakExtend;
+                                        }
+                                        pos += 2;
+                                    } else {
                                         break;
                                     }
-                                    let cp = ((hi as u32) << 6) | lo;
-                                    cur_cp = cp;
-                                    dst[written] = PackedCell(((cp as u64) << 2) | narrow_bits);
-                                    pos += 2;
-                                    written += 1;
                                 } else if (0x20..0x7F).contains(&lead) {
                                     let cp = u32::from(lead);
+                                    if x < prev_dirty && (cells[x].0 & WIDE_MASK) != 0 {
+                                        if Self::fixup_wide_overwrite(
+                                            cells,
+                                            x,
+                                            CellWide::Narrow,
+                                            blank,
+                                        ) {
+                                            clear_prev_row = true;
+                                        }
+                                        dirty_end = cols_len;
+                                    }
                                     cur_cp = cp;
-                                    dst[written] = PackedCell(((cp as u64) << 2) | narrow_bits);
+                                    cells[x] = PackedCell(((cp as u64) << 2) | narrow_bits);
                                     pos += 1;
-                                    written += 1;
+                                    x += 1;
+                                    prev_has_grapheme = false;
+                                    prev_gb = GraphemeBreak::Other;
+                                    prev_narrow_other = true;
                                 } else {
                                     break;
                                 }
                             }
-                            if written > 0 {
-                                x += written;
-                                prev_gb = GraphemeBreak::Other;
-                                if x > dirty_end {
-                                    dirty_end = x;
-                                }
+                            if x > dirty_end {
+                                dirty_end = x;
+                            }
+                            if x >= row_limit {
                                 if x >= cols_len {
                                     x = cols_len - 1;
                                     pwrap = true;
-                                    break;
                                 }
-                            }
-                        } else {
-                            let mut written = 0usize;
-                            while x < row_limit && pos < blen {
-                                let lead = bytes[pos];
-                                let cp = if lead.wrapping_sub(0xC2) <= (0xDF - 0xC2) {
-                                    if pos + 1 >= blen {
-                                        break;
-                                    }
-                                    let b1 = bytes[pos + 1];
-                                    if (b1 & 0xC0) != 0x80 {
-                                        break;
-                                    }
-                                    let hi = usize::from(lead & 0x1F);
-                                    let lo = u32::from(b1 & 0x3F);
-                                    if ((NARROW_2BYTE_MASK[hi] >> lo) & 1) == 0 {
-                                        break;
-                                    }
-                                    pos += 2;
-                                    ((hi as u32) << 6) | lo
-                                } else if (0x20..0x7F).contains(&lead) {
-                                    pos += 1;
-                                    u32::from(lead)
-                                } else {
-                                    break;
-                                };
-                                if x < prev_dirty && (cells[x].0 & WIDE_MASK) != 0 {
-                                    if Self::fixup_wide_overwrite(cells, x, CellWide::Narrow, blank)
-                                    {
-                                        clear_prev_row = true;
-                                    }
-                                    dirty_end = cols_len;
-                                }
-                                cur_cp = cp;
-                                cells[x] = PackedCell(((cp as u64) << 2) | narrow_bits);
-                                x += 1;
-                                written += 1;
-                            }
-                            if written > 0 {
-                                prev_gb = GraphemeBreak::Other;
-                                if x > dirty_end {
-                                    dirty_end = x;
-                                }
-                                if x >= row_limit {
-                                    if x >= cols_len {
-                                        x = cols_len - 1;
-                                        pwrap = true;
-                                    }
-                                    break;
-                                }
+                                break;
                             }
                         }
                     }
@@ -2511,6 +2591,9 @@ impl Terminal {
             self.cursor_x = x as u16;
             self.pending_wrap = pwrap;
             self.previous_char = char::from_u32(cur_cp);
+            if row_has_grapheme {
+                self.row_mut_at(pidx, ly).set_grapheme(true);
+            }
             self.finish_written_row(pidx, ly, style_id, blank, clear_prev_row);
         }
 
@@ -2587,10 +2670,14 @@ impl Terminal {
                 && bytes[pos + 1] == b'\n'
                 && bytes[pos + 2] >= 0x80
             {
-                let (cells, slot_dirty) = tail.push_row_for_overwrite();
+                let (row_start, cells, slot_dirty, graphemes, row_ref) =
+                    tail.push_row_for_overwrite_with_graphemes();
                 let prev_dirty = usize::from(*slot_dirty);
                 let mut x = 0usize;
                 let mut prev_gb = GraphemeBreak::Other;
+                let mut prev_has_grapheme = false;
+                let mut prev_narrow_other = false;
+                let mut row_has_grapheme = false;
                 let mut line_pos = pos + 2;
                 let mut line_last_cp = 0u32;
                 let mut hit_special = false;
@@ -2633,6 +2720,8 @@ impl Terminal {
                                 line_pos += consumed * 3;
                                 x += consumed * 2;
                                 prev_gb = GraphemeBreak::Other;
+                                prev_has_grapheme = false;
+                                prev_narrow_other = false;
                                 if x >= cols {
                                     break;
                                 }
@@ -2642,9 +2731,7 @@ impl Terminal {
                         let b0 = bytes[line_pos];
                         if b0.wrapping_sub(0xC2) <= (0xDF - 0xC2) || (0x20..0x7F).contains(&b0) {
                             let blen = bytes.len();
-                            let dst = &mut cells[x..cols];
-                            let mut written = 0usize;
-                            while written < dst.len() && line_pos < blen {
+                            while x < cols && line_pos < blen {
                                 let lead = bytes[line_pos];
                                 if lead.wrapping_sub(0xC2) <= (0xDF - 0xC2) {
                                     if line_pos + 1 >= blen {
@@ -2656,30 +2743,52 @@ impl Terminal {
                                     }
                                     let hi = usize::from(lead & 0x1F);
                                     let lo = u32::from(b1 & 0x3F);
-                                    if ((NARROW_2BYTE_MASK[hi] >> lo) & 1) == 0 {
+                                    if ((NARROW_2BYTE_MASK[hi] >> lo) & 1) != 0 {
+                                        let cp = ((hi as u32) << 6) | lo;
+                                        line_last_cp = cp;
+                                        cells[x] = PackedCell((cp as u64) << 2);
+                                        line_pos += 2;
+                                        x += 1;
+                                        prev_has_grapheme = false;
+                                        prev_gb = GraphemeBreak::Other;
+                                        prev_narrow_other = true;
+                                    } else if prev_narrow_other
+                                        && ((MARK_2BYTE_MASK[hi] >> lo) & 1) != 0
+                                    {
+                                        let cp = ((hi as u32) << 6) | lo;
+                                        let target_x = x - 1;
+                                        let Some(appended) = graphemes.try_append_inline(
+                                            row_start + target_x,
+                                            prev_has_grapheme,
+                                            cp,
+                                        ) else {
+                                            break;
+                                        };
+                                        if appended {
+                                            cells[target_x].set_grapheme(true);
+                                            row_has_grapheme = true;
+                                            prev_has_grapheme = true;
+                                            prev_gb = GraphemeBreak::IndicConjunctBreakExtend;
+                                        }
+                                        line_pos += 2;
+                                    } else {
                                         break;
                                     }
-                                    let cp = ((hi as u32) << 6) | lo;
-                                    line_last_cp = cp;
-                                    dst[written] = PackedCell((cp as u64) << 2);
-                                    line_pos += 2;
-                                    written += 1;
                                 } else if (0x20..0x7F).contains(&lead) {
                                     let cp = u32::from(lead);
                                     line_last_cp = cp;
-                                    dst[written] = PackedCell((cp as u64) << 2);
+                                    cells[x] = PackedCell((cp as u64) << 2);
                                     line_pos += 1;
-                                    written += 1;
+                                    x += 1;
+                                    prev_has_grapheme = false;
+                                    prev_gb = GraphemeBreak::Other;
+                                    prev_narrow_other = true;
                                 } else {
                                     break;
                                 }
                             }
-                            if written > 0 {
-                                x += written;
-                                prev_gb = GraphemeBreak::Other;
-                                if x >= cols {
-                                    break;
-                                }
+                            if x >= cols {
+                                break;
                             }
                         }
                     }
@@ -2698,10 +2807,10 @@ impl Terminal {
                             && grapheme_cluster
                             && x > 0
                             && !Self::fast_always_breaks(prev_gb, ngb)
-                            && {
+                            && (prev_has_grapheme || {
                                 let mut st = BreakState::DEFAULT;
                                 !grapheme_break(prev_gb, ngb, &mut st)
-                            })
+                            }))
                     {
                         hit_special = true;
                         break;
@@ -2712,16 +2821,22 @@ impl Terminal {
                         cells[x] = PackedCell(((ncp as u64) << 2) | wide_bits);
                         cells[x + 1] = spacer_tail;
                         x += 2;
+                        prev_narrow_other = false;
                     } else {
                         cells[x] = PackedCell((ncp as u64) << 2);
                         x += 1;
+                        prev_narrow_other = ngb == GraphemeBreak::Other;
                     }
+                    prev_has_grapheme = false;
                     prev_gb = ngb;
                     if x >= cols {
                         break;
                     }
                 }
 
+                if row_has_grapheme {
+                    row_ref.set_grapheme(true);
+                }
                 if prev_dirty > x {
                     cells[x..prev_dirty].fill(PackedCell::EMPTY);
                 }

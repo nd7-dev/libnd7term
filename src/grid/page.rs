@@ -596,6 +596,7 @@ pub struct HyperlinkEntry {
 /// via `Page::reset_for_reuse` only clears `data` (O(1), zero deallocations, no `slots` memset).
 #[derive(Debug, Default)]
 pub(super) struct GraphemePool {
+    total_cells: usize,
     slots: Vec<u32>,
     data: Vec<u32>,
     live_u32s: usize,
@@ -606,6 +607,17 @@ impl GraphemePool {
     const LEN_BITS: u32 = 7;
     const LEN_MASK: u32 = (1 << Self::LEN_BITS) - 1;
     const MAX_OFFSET: usize = (1 << (32 - Self::LEN_BITS)) - 1;
+
+    #[inline]
+    pub(super) fn with_total_cells(total_cells: usize) -> Self {
+        Self {
+            total_cells,
+            slots: Vec::new(),
+            data: Vec::new(),
+            live_u32s: 0,
+            compact_limit: total_cells.saturating_mul(2).max(4096),
+        }
+    }
 
     #[inline(always)]
     const fn pack(offset: usize, len: usize) -> u32 {
@@ -704,6 +716,9 @@ impl GraphemePool {
             if h != 0 {
                 *slot = 0;
                 self.live_u32s = self.live_u32s.saturating_sub((h & Self::LEN_MASK) as usize);
+                if self.data.len() >= 4096 && self.data.len() > self.live_u32s.saturating_mul(4) {
+                    self.compact_limit = self.data.len();
+                }
             }
         }
     }
@@ -791,6 +806,47 @@ impl GraphemePool {
         true
     }
 
+    /// Fast inline append for bulk row writers holding split borrows of `Page`.
+    /// Returns `Some(true)` if appended, `Some(false)` if capped at `MAX_GRAPHEME_SUFFIX_LEN`,
+    /// or `None` if compaction or non-tail reallocation is required.
+    #[inline]
+    pub(super) fn try_append_inline(
+        &mut self,
+        idx: usize,
+        had_grapheme: bool,
+        cp: u32,
+    ) -> Option<bool> {
+        if self.slots.is_empty() {
+            self.init_slots(self.total_cells);
+        }
+        let off = self.data.len();
+        if !had_grapheme {
+            if off >= self.compact_limit || off >= Self::MAX_OFFSET {
+                return None;
+            }
+            self.data.push(cp);
+            self.slots[idx] = Self::pack(off, 1);
+            self.live_u32s += 1;
+            return Some(true);
+        }
+
+        let h = self.slots[idx];
+        if h == 0 {
+            return None;
+        }
+        let (slot_off, len) = Self::unpack(h);
+        if len >= MAX_GRAPHEME_SUFFIX_LEN {
+            return Some(false);
+        }
+        if slot_off + len == off {
+            self.data.push(cp);
+            self.slots[idx] = h + 1;
+            self.live_u32s += 1;
+            return Some(true);
+        }
+        None
+    }
+
     pub(super) fn set(
         &mut self,
         idx: usize,
@@ -870,7 +926,7 @@ impl Page {
             rows: Vec::with_capacity(usize::from(rows_cap)),
             cells: vec![PackedCell::EMPTY; total_cells],
             styles: StyleSet::new(),
-            graphemes: GraphemePool::default(),
+            graphemes: GraphemePool::with_total_cells(total_cells),
             hyperlinks: Vec::new(),
             hyperlink_index: HashMap::new(),
             cell_hyperlinks: HashMap::new(),
@@ -1001,19 +1057,30 @@ impl Page {
     }
 
     /// Push a new dirty row slot without pre-zeroing `0..prev_dirty`, returning the row's
-    /// cell slice and its `slot_dirty_cols` entry. Callers must zero `written..prev_dirty`
-    /// and update `*slot_dirty = written` before returning.
+    /// flat start index, cell slice, `slot_dirty_cols` entry, grapheme pool, and row header.
     #[inline]
-    pub(super) fn push_row_for_overwrite(&mut self) -> (&mut [PackedCell], &mut u16) {
+    pub(super) fn push_row_for_overwrite_with_graphemes(
+        &mut self,
+    ) -> (
+        usize,
+        &mut [PackedCell],
+        &mut u16,
+        &mut GraphemePool,
+        &mut PackedRow,
+    ) {
         let slot = usize::from(self.next_cell_row);
         self.next_cell_row += 1;
         let start = slot * usize::from(self.cols);
         let mut row = PackedRow::new(start as u32);
         row.set_dirty(true);
         self.rows.push(row);
+        let row_ref = self.rows.last_mut().expect("row just pushed");
         (
+            start,
             &mut self.cells[start..start + usize::from(self.cols)],
             &mut self.slot_dirty_cols[slot],
+            &mut self.graphemes,
+            row_ref,
         )
     }
 
@@ -1133,6 +1200,23 @@ impl Page {
         (
             &mut self.cells[start..start + usize::from(self.cols)],
             &mut self.slot_dirty_cols[slot],
+        )
+    }
+
+    /// Split mutable borrow for bulk UTF-8 row writers that attach combining marks inline.
+    #[inline(always)]
+    pub(super) fn row_write_ctx_mut(
+        &mut self,
+        y: u16,
+    ) -> (usize, &mut [PackedCell], &mut u16, &mut GraphemePool) {
+        let slot = self.row_slot(y);
+        let row = self.rows[usize::from(y)];
+        let start = row.cell_start();
+        (
+            start,
+            &mut self.cells[start..start + usize::from(self.cols)],
+            &mut self.slot_dirty_cols[slot],
+            &mut self.graphemes,
         )
     }
 

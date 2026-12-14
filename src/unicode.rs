@@ -182,6 +182,46 @@ pub(crate) const NARROW_2BYTE_MASK: [u64; 32] = [
     0xDFF0_07FF_FFFF_FFFF,
 ];
 
+/// Bitset over 2-byte UTF-8 codepoints (`U+0000..=U+07FF`, indexed by `cp >> 6` = `b0 & 0x1F`
+/// and bit `cp & 63` = `b1 & 0x3F`) where every set bit is guaranteed to have
+/// `cp > 0xFF`, `width == 0`, `width_zero_in_grapheme == true`, and
+/// `GraphemeBreak::IndicConjunctBreakExtend` (covering combining diacritics, Hebrew niqqud,
+/// and Arabic harakat; verified exhaustively against `unicode_table.rs` by unit test).
+pub(crate) const MARK_2BYTE_MASK: [u64; 32] = [
+    0x0000_0000_0000_0000,
+    0x0000_0000_0000_0000,
+    0x0000_0000_0000_0000,
+    0x0000_0000_0000_0000,
+    0x0000_0000_0000_0000,
+    0x0000_0000_0000_0000,
+    0x0000_0000_0000_0000,
+    0x0000_0000_0000_0000,
+    0x0000_0000_0000_0000,
+    0x0000_0000_0000_0000,
+    0x0000_0000_0000_0000,
+    0x0000_0000_0000_0000,
+    0xFFFF_FFFF_FFFF_FFFF,
+    0x0000_FFFF_FFFF_FFFF,
+    0x0000_0000_0000_0000,
+    0x0000_0000_0000_0000,
+    0x0000_0000_0000_0000,
+    0x0000_0000_0000_0000,
+    0x0000_0000_0000_03F8,
+    0x0000_0000_0000_0000,
+    0x0000_0000_0000_0000,
+    0x0000_0000_0000_0000,
+    0xBFFF_FFFF_FFFE_0000,
+    0x0000_0000_0000_03B6,
+    0x0000_0000_07FF_0000,
+    0x0001_0000_FFFF_F800,
+    0x0000_0000_0000_0000,
+    0x0000_3D9F_9FC0_0000,
+    0xFFFF_0000_0002_0000,
+    0x0000_0000_0000_07FF,
+    0x0001_FFC0_0000_0000,
+    0x200F_F800_0000_0000,
+];
+
 /// Look up Ghostty's Unicode properties for `cp` in O(1) via the 3-stage table.
 #[inline(always)]
 pub fn properties(cp: u32) -> Properties {
@@ -736,10 +776,20 @@ mod tests {
     fn narrow_2byte_mask_matches_unicode_table_exhaustively() {
         for cp in 0u32..0x0800 {
             let p = properties(cp);
-            let expected =
+            let expected_narrow =
                 cp >= 0xA0 && p.width() == 1 && p.grapheme_break() == GraphemeBreak::Other;
-            let actual = ((NARROW_2BYTE_MASK[(cp >> 6) as usize] >> (cp & 63)) & 1) != 0;
-            assert_eq!(actual, expected, "mismatch at U+{cp:04X}");
+            let actual_narrow = ((NARROW_2BYTE_MASK[(cp >> 6) as usize] >> (cp & 63)) & 1) != 0;
+            assert_eq!(
+                actual_narrow, expected_narrow,
+                "narrow mismatch at U+{cp:04X}"
+            );
+
+            let expected_mark = cp > 0xFF
+                && p.width() == 0
+                && p.width_zero_in_grapheme()
+                && p.grapheme_break() == GraphemeBreak::IndicConjunctBreakExtend;
+            let actual_mark = ((MARK_2BYTE_MASK[(cp >> 6) as usize] >> (cp & 63)) & 1) != 0;
+            assert_eq!(actual_mark, expected_mark, "mark mismatch at U+{cp:04X}");
         }
     }
 }
