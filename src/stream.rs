@@ -383,6 +383,7 @@ fn count_non_control(bytes: &[u8]) -> usize {
 }
 
 /// Fast-path parser for common Ground-state CSI sequences (`\x1b[ <digits/';'> <final>`).
+/// Parses 1..=3 parameters directly in registers before spilling to a stack array for 4..=8.
 /// Returns total bytes consumed (including `\x1b[`), or `0` to fall back to `Parser::advance`.
 #[inline]
 fn try_fast_csi(input: &[u8], handler: &mut impl Handler) -> usize {
@@ -390,7 +391,7 @@ fn try_fast_csi(input: &[u8], handler: &mut impl Handler) -> usize {
     if len < 3 || input[1] != b'[' {
         return 0;
     }
-    // Ultra-common SGR reset shortcuts (`\x1b[m` and `\x1b[0m`) without touching `params`.
+    // Ultra-common SGR reset shortcuts (`\x1b[m` and `\x1b[0m`).
     let b2 = input[2];
     if b2 == b'm' {
         handler.csi_sgr_semi(&[]);
@@ -402,12 +403,131 @@ fn try_fast_csi(input: &[u8], handler: &mut impl Handler) -> usize {
         return 4;
     }
 
-    const FAST_PARAMS: usize = 8;
-    let mut params = [0u16; FAST_PARAMS];
-    let mut nparams = 0usize;
-    let mut acc = 0u32;
-    let mut has_digits = false;
+    // Param 0 in register.
     let mut j = 2usize;
+    let mut p0 = 0u32;
+    let mut has_d0 = false;
+    while j < len {
+        let d = input[j].wrapping_sub(b'0');
+        if d <= 9 {
+            if p0 <= u32::from(u16::MAX) {
+                p0 = p0 * 10 + u32::from(d);
+            }
+            has_d0 = true;
+            j += 1;
+        } else {
+            break;
+        }
+    }
+    if j >= len {
+        return 0;
+    }
+    let c0 = input[j];
+    let v0 = p0.min(u32::from(u16::MAX)) as u16;
+    if (0x40..=0x7E).contains(&c0) {
+        if c0 == b'm' {
+            if has_d0 {
+                handler.csi_sgr_semi(&[v0]);
+            } else {
+                handler.csi_sgr_semi(&[]);
+            }
+        } else {
+            let p = [v0];
+            handler.csi_dispatch(Csi {
+                intermediates: &[],
+                params: if has_d0 { &p[..] } else { &[] },
+                params_sep: 0,
+                final_byte: c0,
+            });
+        }
+        return j + 1;
+    }
+    if c0 != b';' {
+        return 0;
+    }
+    j += 1;
+
+    // Param 1 in register (covers `\x1b[r;cH` and 2-param SGR).
+    let mut p1 = 0u32;
+    while j < len {
+        let d = input[j].wrapping_sub(b'0');
+        if d <= 9 {
+            if p1 <= u32::from(u16::MAX) {
+                p1 = p1 * 10 + u32::from(d);
+            }
+            j += 1;
+        } else {
+            break;
+        }
+    }
+    if j >= len {
+        return 0;
+    }
+    let c1 = input[j];
+    let v1 = p1.min(u32::from(u16::MAX)) as u16;
+    if (0x40..=0x7E).contains(&c1) {
+        if c1 == b'H' {
+            handler.csi_cup(v0, v1);
+        } else if c1 == b'm' {
+            handler.csi_sgr_semi(&[v0, v1]);
+        } else {
+            let p = [v0, v1];
+            handler.csi_dispatch(Csi {
+                intermediates: &[],
+                params: &p,
+                params_sep: 0,
+                final_byte: c1,
+            });
+        }
+        return j + 1;
+    }
+    if c1 != b';' {
+        return 0;
+    }
+    j += 1;
+
+    // Param 2 in register (covers `\x1b[bold;fg;bg m` and `\x1b[38;5;N m`).
+    let mut p2 = 0u32;
+    while j < len {
+        let d = input[j].wrapping_sub(b'0');
+        if d <= 9 {
+            if p2 <= u32::from(u16::MAX) {
+                p2 = p2 * 10 + u32::from(d);
+            }
+            j += 1;
+        } else {
+            break;
+        }
+    }
+    if j >= len {
+        return 0;
+    }
+    let c2 = input[j];
+    let v2 = p2.min(u32::from(u16::MAX)) as u16;
+    if (0x40..=0x7E).contains(&c2) {
+        if c2 == b'm' {
+            handler.csi_sgr_semi(&[v0, v1, v2]);
+        } else {
+            let p = [v0, v1, v2];
+            handler.csi_dispatch(Csi {
+                intermediates: &[],
+                params: &p,
+                params_sep: 0,
+                final_byte: c2,
+            });
+        }
+        return j + 1;
+    }
+    if c2 != b';' {
+        return 0;
+    }
+    j += 1;
+
+    // 4..=8 params (e.g. `\x1b[38;2;r;g;b m`).
+    const FAST_PARAMS: usize = 8;
+    let mut params = [v0, v1, v2, 0, 0, 0, 0, 0];
+    let mut nparams = 3usize;
+    let mut acc = 0u32;
     while j < len {
         let c = input[j];
         let d = c.wrapping_sub(b'0');
@@ -415,7 +535,6 @@ fn try_fast_csi(input: &[u8], handler: &mut impl Handler) -> usize {
             if acc <= u32::from(u16::MAX) {
                 acc = acc * 10 + u32::from(d);
             }
-            has_digits = true;
             j += 1;
         } else if c == b';' {
             if nparams + 1 >= FAST_PARAMS {
@@ -424,17 +543,12 @@ fn try_fast_csi(input: &[u8], handler: &mut impl Handler) -> usize {
             params[nparams] = acc.min(u32::from(u16::MAX)) as u16;
             nparams += 1;
             acc = 0;
-            has_digits = false;
             j += 1;
         } else if (0x40..=0x7E).contains(&c) {
-            if has_digits || nparams > 0 {
-                params[nparams] = acc.min(u32::from(u16::MAX)) as u16;
-                nparams += 1;
-            }
+            params[nparams] = acc.min(u32::from(u16::MAX)) as u16;
+            nparams += 1;
             if c == b'm' {
                 handler.csi_sgr_semi(&params[..nparams]);
-            } else if c == b'H' && nparams == 2 {
-                handler.csi_cup(params[0], params[1]);
             } else {
                 handler.csi_dispatch(Csi {
                     intermediates: &[],

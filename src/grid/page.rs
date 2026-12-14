@@ -57,7 +57,7 @@ pub mod style_flags {
 }
 
 /// Complete cell style matching `GhosttyStyle`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, Eq, Default)]
 pub struct Style {
     pub fg: StyleColor,
     pub bg: StyleColor,
@@ -65,8 +65,26 @@ pub struct Style {
     pub flags: u16,
 }
 
-impl Style {
+impl PartialEq for Style {
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        let (a0, b0) = self.packed_keys();
+        let (a1, b1) = other.packed_keys();
+        a0 == a1 && b0 == b1
+    }
+}
+
+impl core::hash::Hash for Style {
     #[inline]
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        let (a, b) = self.packed_keys();
+        a.hash(state);
+        b.hash(state);
+    }
+}
+
+impl Style {
+    #[inline(always)]
     pub fn is_default(&self) -> bool {
         self.fg == StyleColor::None
             && self.bg == StyleColor::None
@@ -85,7 +103,7 @@ impl Style {
         ((self.flags & style_flags::UNDERLINE_MASK) >> style_flags::UNDERLINE_SHIFT) as u8
     }
 
-    #[inline]
+    #[inline(always)]
     const fn color_key(c: StyleColor) -> u32 {
         match c {
             StyleColor::None => 0,
@@ -97,11 +115,22 @@ impl Style {
     }
 
     #[inline(always)]
-    const fn fast_hash(self) -> usize {
+    const fn packed_keys(self) -> (u64, u64) {
         let a = (Self::color_key(self.fg) as u64) | ((Self::color_key(self.bg) as u64) << 32);
         let b = (Self::color_key(self.underline_color) as u64) | ((self.flags as u64) << 32);
+        (a, b)
+    }
+
+    #[inline(always)]
+    const fn hash_keys(a: u64, b: u64) -> usize {
         let h = (a ^ b.wrapping_mul(0x9e37_79b9_7f4a_7c15)).wrapping_mul(0x517c_c1b7_2722_0a95);
         (h >> 40) as usize
+    }
+
+    #[inline(always)]
+    const fn fast_hash(self) -> usize {
+        let (a, b) = self.packed_keys();
+        Self::hash_keys(a, b)
     }
 }
 
@@ -486,14 +515,15 @@ impl StyleSet {
 
     #[inline(always)]
     pub fn intern(&mut self, style: Style) -> u16 {
-        if style.is_default() {
+        let (a, b) = style.packed_keys();
+        if a == 0 && (b & 0x0000_07FF_FFFF_FFFF) == 0 {
             return 0;
         }
-        let hash = style.fast_hash();
+        let hash = Style::hash_keys(a, b);
         let blen = self.buckets.len();
         if blen > 0 {
             let id = self.buckets[hash & (blen - 1)];
-            if id != 0 && self.styles[usize::from(id)] == style {
+            if id != 0 && self.styles[usize::from(id)].packed_keys() == (a, b) {
                 return id;
             }
         }
@@ -811,12 +841,12 @@ impl Page {
         self.rows.get_mut(usize::from(y))
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn row_at(&self, y: u16) -> PackedRow {
         self.rows[usize::from(y)]
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn row_mut_at(&mut self, y: u16) -> &mut PackedRow {
         &mut self.rows[usize::from(y)]
     }
@@ -838,7 +868,7 @@ impl Page {
         &self.cells[start..start + usize::from(self.cols)]
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn row_slot(&self, y: u16) -> usize {
         usize::from(self.dropped_front) + usize::from(y)
     }
@@ -862,7 +892,7 @@ impl Page {
     /// Mutable access to row `y`'s cells together with its `slot_dirty_cols` upper bound,
     /// allowing bulk writers to skip wide-char overwrite checks beyond `prev_dirty` and record
     /// the exact dirty column extent.
-    #[inline]
+    #[inline(always)]
     pub(super) fn row_cells_mut_with_dirty(&mut self, y: u16) -> (&mut [PackedCell], &mut u16) {
         let slot = self.row_slot(y);
         let row = self.rows[usize::from(y)];
