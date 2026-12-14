@@ -2597,10 +2597,8 @@ impl Terminal {
             self.finish_written_row(pidx, ly, style_id, blank, clear_prev_row);
         }
 
-        if pos + 2 < bytes.len()
-            && bytes[pos] == b'\r'
-            && bytes[pos + 1] == b'\n'
-            && bytes[pos + 2] >= 0x80
+        let tail_sep = Self::match_utf8_tail_sep(bytes, pos);
+        if tail_sep > 0
             && self.cursor_y + 1 == self.rows
             && self.scrolling_region.top == 0
             && self.scrolling_region.bottom + 1 == self.rows
@@ -2620,19 +2618,56 @@ impl Terminal {
         pos
     }
 
-    /// Batch consecutive `\r\n`-separated UTF-8 lines directly into the tail page,
-    /// avoiding per-line `Stream::feed` / `scroll_up_one` / `bzero` round-trips.
+    /// Helper for `\x1b[0m\r\n` and `\x1b[m\r\n` separators in `print_utf8_lines_tail`.
+    #[inline]
+    fn match_utf8_tail_sgr_sep(bytes: &[u8], pos: usize) -> usize {
+        if bytes.get(pos) != Some(&0x1B) || bytes.get(pos + 1) != Some(&b'[') {
+            return 0;
+        }
+        let sep = if pos + 6 < bytes.len()
+            && bytes[pos + 2] == b'0'
+            && bytes[pos + 3] == b'm'
+            && bytes[pos + 4] == b'\r'
+            && bytes[pos + 5] == b'\n'
+        {
+            6
+        } else if pos + 5 < bytes.len()
+            && bytes[pos + 2] == b'm'
+            && bytes[pos + 3] == b'\r'
+            && bytes[pos + 4] == b'\n'
+        {
+            5
+        } else {
+            return 0;
+        };
+        let next = bytes[pos + sep];
+        if next >= 0x20 && next != 0x7F { sep } else { 0 }
+    }
+
+    /// Match a line separator (`\r\n`, `\x1b[0m\r\n`, or `\x1b[m\r\n`) followed by a
+    /// printable ASCII or UTF-8 lead byte, returning the separator byte length or `0`.
+    /// Safe inside `print_utf8_lines_tail` because `cursor_style` is already default.
+    #[inline(always)]
+    fn match_utf8_tail_sep(bytes: &[u8], pos: usize) -> usize {
+        if pos + 2 < bytes.len() && bytes[pos] == b'\r' && bytes[pos + 1] == b'\n' {
+            let next = bytes[pos + 2];
+            if next >= 0x20 && next != 0x7F {
+                return 2;
+            }
+            return 0;
+        }
+        Self::match_utf8_tail_sgr_sep(bytes, pos)
+    }
+
+    /// Batch consecutive `\r\n`- or `\x1b[0m\r\n`-separated UTF-8 lines directly into the
+    /// tail page, avoiding per-line `Stream::feed` / `scroll_up_one` / `bzero` round-trips.
     fn print_utf8_lines_tail(&mut self, bytes: &[u8], grapheme_cluster: bool) -> usize {
         let cols = usize::from(self.cols);
         let wide_bits = ((CellWide::Wide as u8) as u64) << 42;
         let spacer_tail = PackedCell::spacer_tail(0);
         let mut pos = 0usize;
 
-        while pos + 2 < bytes.len()
-            && bytes[pos] == b'\r'
-            && bytes[pos + 1] == b'\n'
-            && bytes[pos + 2] >= 0x80
-        {
+        while Self::match_utf8_tail_sep(bytes, pos) > 0 {
             if self.pages.back().is_none_or(|p| !p.has_capacity()) {
                 self.push_new_page_for_scroll();
             }
@@ -2650,7 +2685,7 @@ impl Terminal {
                 };
             let batch_limit = page_budget.min(sb_budget);
             if batch_limit == 0 {
-                pos += 2;
+                pos += Self::match_utf8_tail_sep(bytes, pos);
                 self.cursor_x = 0;
                 self.pending_wrap = false;
                 self.scroll_up_one();
@@ -2664,12 +2699,11 @@ impl Terminal {
             let mut new_pw = false;
             let mut stop_outer = false;
 
-            while rows_pushed < batch_limit
-                && pos + 2 < bytes.len()
-                && bytes[pos] == b'\r'
-                && bytes[pos + 1] == b'\n'
-                && bytes[pos + 2] >= 0x80
-            {
+            while rows_pushed < batch_limit {
+                let sep = Self::match_utf8_tail_sep(bytes, pos);
+                if sep == 0 {
+                    break;
+                }
                 let (row_start, cells, slot_dirty, graphemes, row_ref) =
                     tail.push_row_for_overwrite_with_graphemes();
                 let prev_dirty = usize::from(*slot_dirty);
@@ -2678,7 +2712,7 @@ impl Terminal {
                 let mut prev_has_grapheme = false;
                 let mut prev_narrow_other = false;
                 let mut row_has_grapheme = false;
-                let mut line_pos = pos + 2;
+                let mut line_pos = pos + sep;
                 let mut line_last_cp = 0u32;
                 let mut hit_special = false;
 
@@ -2731,64 +2765,144 @@ impl Terminal {
                         let b0 = bytes[line_pos];
                         if b0.wrapping_sub(0xC2) <= (0xDF - 0xC2) || (0x20..0x7F).contains(&b0) {
                             let blen = bytes.len();
-                            while x < cols && line_pos < blen {
-                                let lead = bytes[line_pos];
-                                if lead.wrapping_sub(0xC2) <= (0xDF - 0xC2) {
-                                    if line_pos + 1 >= blen {
-                                        break;
-                                    }
-                                    let b1 = bytes[line_pos + 1];
-                                    if (b1 & 0xC0) != 0x80 {
-                                        break;
-                                    }
-                                    let hi = usize::from(lead & 0x1F);
-                                    let lo = u32::from(b1 & 0x3F);
-                                    if ((NARROW_2BYTE_MASK[hi] >> lo) & 1) != 0 {
+                            let safe_end = blen.saturating_sub(1);
+                            let mut last_cell_raw = if x > 0 { cells[x - 1].0 } else { 0 };
+                            if !graphemes.has_slots() {
+                                // Plain 2-byte + ASCII fast loop (no grapheme slab allocated yet).
+                                let dst = &mut cells[x..cols];
+                                let mut written = 0usize;
+                                while written < dst.len() && line_pos < safe_end {
+                                    let lead = bytes[line_pos];
+                                    if lead.wrapping_sub(0xC2) <= (0xDF - 0xC2) {
+                                        let b1 = bytes[line_pos + 1];
+                                        if (b1 & 0xC0) != 0x80 {
+                                            break;
+                                        }
+                                        let hi = usize::from(lead & 0x1F);
+                                        let lo = u32::from(b1 & 0x3F);
+                                        if ((NARROW_2BYTE_MASK[hi] >> lo) & 1) == 0 {
+                                            break;
+                                        }
                                         let cp = ((hi as u32) << 6) | lo;
                                         line_last_cp = cp;
-                                        cells[x] = PackedCell((cp as u64) << 2);
+                                        last_cell_raw = (cp as u64) << 2;
+                                        dst[written] = PackedCell(last_cell_raw);
                                         line_pos += 2;
+                                        written += 1;
+                                    } else if (0x20..0x7F).contains(&lead) {
+                                        let cp = u32::from(lead);
+                                        line_last_cp = cp;
+                                        last_cell_raw = (cp as u64) << 2;
+                                        dst[written] = PackedCell(last_cell_raw);
+                                        line_pos += 1;
+                                        written += 1;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                if written > 0 {
+                                    x += written;
+                                    prev_has_grapheme = false;
+                                    prev_gb = GraphemeBreak::Other;
+                                    prev_narrow_other = true;
+                                    if x >= cols {
+                                        break;
+                                    }
+                                }
+                                // If we stopped on a 2-byte mark, initialize slots and fall
+                                // through to the grapheme-enabled loop below.
+                                if prev_narrow_other
+                                    && line_pos < safe_end
+                                    && bytes[line_pos].wrapping_sub(0xC2) <= (0xDF - 0xC2)
+                                    && (bytes[line_pos + 1] & 0xC0) == 0x80
+                                    && ((MARK_2BYTE_MASK[usize::from(bytes[line_pos] & 0x1F)]
+                                        >> u32::from(bytes[line_pos + 1] & 0x3F))
+                                        & 1)
+                                        != 0
+                                {
+                                    let _ = graphemes.row_append_parts(row_start, cols);
+                                }
+                            }
+                            if graphemes.has_slots() {
+                                let (slots_row, data, limit) =
+                                    graphemes.row_append_parts(row_start, cols);
+                                let mut marks_added = 0usize;
+                                while x < cols && line_pos < safe_end {
+                                    let lead = bytes[line_pos];
+                                    if lead.wrapping_sub(0xC2) <= (0xDF - 0xC2) {
+                                        let b1 = bytes[line_pos + 1];
+                                        if (b1 & 0xC0) != 0x80 {
+                                            break;
+                                        }
+                                        let hi = usize::from(lead & 0x1F);
+                                        let lo = u32::from(b1 & 0x3F);
+                                        if ((NARROW_2BYTE_MASK[hi] >> lo) & 1) != 0 {
+                                            let cp = ((hi as u32) << 6) | lo;
+                                            line_last_cp = cp;
+                                            last_cell_raw = (cp as u64) << 2;
+                                            cells[x] = PackedCell(last_cell_raw);
+                                            line_pos += 2;
+                                            x += 1;
+                                            prev_has_grapheme = false;
+                                            prev_gb = GraphemeBreak::Other;
+                                            prev_narrow_other = true;
+                                        } else if prev_narrow_other
+                                            && ((MARK_2BYTE_MASK[hi] >> lo) & 1) != 0
+                                        {
+                                            let cp = ((hi as u32) << 6) | lo;
+                                            let target_x = x - 1;
+                                            let off = data.len();
+                                            if !prev_has_grapheme {
+                                                if off >= limit {
+                                                    break;
+                                                }
+                                                data.push(cp);
+                                                slots_row[target_x] =
+                                                    super::page::GraphemePool::pack_handle(off, 1);
+                                                cells[target_x] = PackedCell(last_cell_raw | 1);
+                                                marks_added += 1;
+                                                row_has_grapheme = true;
+                                                prev_has_grapheme = true;
+                                                prev_gb = GraphemeBreak::IndicConjunctBreakExtend;
+                                            } else {
+                                                let h = slots_row[target_x];
+                                                let (slot_off, len) =
+                                                    super::page::GraphemePool::unpack_handle(h);
+                                                if len < super::page::MAX_GRAPHEME_SUFFIX_LEN {
+                                                    if slot_off + len != off {
+                                                        break;
+                                                    }
+                                                    data.push(cp);
+                                                    slots_row[target_x] = h + 1;
+                                                    marks_added += 1;
+                                                    prev_gb =
+                                                        GraphemeBreak::IndicConjunctBreakExtend;
+                                                }
+                                            }
+                                            line_pos += 2;
+                                        } else {
+                                            break;
+                                        }
+                                    } else if (0x20..0x7F).contains(&lead) {
+                                        let cp = u32::from(lead);
+                                        line_last_cp = cp;
+                                        last_cell_raw = (cp as u64) << 2;
+                                        cells[x] = PackedCell(last_cell_raw);
+                                        line_pos += 1;
                                         x += 1;
                                         prev_has_grapheme = false;
                                         prev_gb = GraphemeBreak::Other;
                                         prev_narrow_other = true;
-                                    } else if prev_narrow_other
-                                        && ((MARK_2BYTE_MASK[hi] >> lo) & 1) != 0
-                                    {
-                                        let cp = ((hi as u32) << 6) | lo;
-                                        let target_x = x - 1;
-                                        let Some(appended) = graphemes.try_append_inline(
-                                            row_start + target_x,
-                                            prev_has_grapheme,
-                                            cp,
-                                        ) else {
-                                            break;
-                                        };
-                                        if appended {
-                                            cells[target_x].set_grapheme(true);
-                                            row_has_grapheme = true;
-                                            prev_has_grapheme = true;
-                                            prev_gb = GraphemeBreak::IndicConjunctBreakExtend;
-                                        }
-                                        line_pos += 2;
                                     } else {
                                         break;
                                     }
-                                } else if (0x20..0x7F).contains(&lead) {
-                                    let cp = u32::from(lead);
-                                    line_last_cp = cp;
-                                    cells[x] = PackedCell((cp as u64) << 2);
-                                    line_pos += 1;
-                                    x += 1;
-                                    prev_has_grapheme = false;
-                                    prev_gb = GraphemeBreak::Other;
-                                    prev_narrow_other = true;
-                                } else {
+                                }
+                                if marks_added > 0 {
+                                    graphemes.add_live(marks_added);
+                                }
+                                if x >= cols {
                                     break;
                                 }
-                            }
-                            if x >= cols {
-                                break;
                             }
                         }
                     }

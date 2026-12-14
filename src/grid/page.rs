@@ -633,6 +633,43 @@ impl GraphemePool {
     }
 
     #[inline(always)]
+    pub(super) fn pack_handle(offset: usize, len: usize) -> u32 {
+        Self::pack(offset, len)
+    }
+
+    #[inline(always)]
+    pub(super) fn unpack_handle(handle: u32) -> (usize, usize) {
+        Self::unpack(handle)
+    }
+
+    #[inline(always)]
+    pub(super) fn has_slots(&self) -> bool {
+        !self.slots.is_empty()
+    }
+
+    #[inline(always)]
+    pub(super) fn row_append_parts(
+        &mut self,
+        row_start: usize,
+        cols: usize,
+    ) -> (&mut [u32], &mut Vec<u32>, usize) {
+        if self.slots.is_empty() {
+            self.init_slots(self.total_cells);
+        }
+        let limit = self.compact_limit.min(Self::MAX_OFFSET);
+        (
+            &mut self.slots[row_start..row_start + cols],
+            &mut self.data,
+            limit,
+        )
+    }
+
+    #[inline(always)]
+    pub(super) fn add_live(&mut self, added: usize) {
+        self.live_u32s += added;
+    }
+
+    #[inline(always)]
     pub(super) fn clear_for_reuse(&mut self) {
         self.data.clear();
         self.live_u32s = 0;
