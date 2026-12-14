@@ -408,7 +408,14 @@ fn format_screen_content(term: &Terminal, opts: &FormatterOptions<'_>, out: &mut
             0
         };
 
-        let slice = &row_cells[usize::from(row_start_x)..usize::from(row_end_x)];
+        let dirty_cols = page.row_dirty_cols(ly);
+        let eff_end_x = row_end_x.min(dirty_cols);
+        if eff_end_x <= row_start_x {
+            blank_rows += 1;
+            continue;
+        }
+        let slice = &row_cells[usize::from(row_start_x)..usize::from(eff_end_x)];
+        let trailing_empty = usize::from(row_end_x - eff_end_x);
 
         // Check whether this row slice has any text (or background in VT).
         let mut has_any_text = false;
@@ -455,8 +462,14 @@ fn format_screen_content(term: &Terminal, opts: &FormatterOptions<'_>, out: &mut
 
         let row_has_hyperlink = row.hyperlink();
         let row_has_grapheme = row.grapheme();
+        let mut last_sid = 0u16;
+        let mut last_resolved_style = Style::default();
 
         for (cell_i, &cell) in slice.iter().enumerate() {
+            if cell.0 == 0 {
+                blank_cells += 1;
+                continue;
+            }
             let x = row_start_x + cell_i as u16;
 
             match cell.wide() {
@@ -465,7 +478,21 @@ fn format_screen_content(term: &Terminal, opts: &FormatterOptions<'_>, out: &mut
             }
 
             let cell_style = if is_styled {
-                resolve_cell_style(page, cell)
+                let tag = cell.content_tag();
+                if tag <= 1 {
+                    let sid = cell.style_id();
+                    if sid != last_sid {
+                        last_sid = sid;
+                        last_resolved_style = if sid != 0 {
+                            page.style(sid)
+                        } else {
+                            Style::default()
+                        };
+                    }
+                    last_resolved_style
+                } else {
+                    resolve_cell_style(page, cell)
+                }
             } else {
                 Style::default()
             };
@@ -560,6 +587,7 @@ fn format_screen_content(term: &Terminal, opts: &FormatterOptions<'_>, out: &mut
                 }
             }
         }
+        blank_cells += trailing_empty;
     }
 
     // Emit trailing newlines for VT when trim == false.
