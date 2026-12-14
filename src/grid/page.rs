@@ -159,7 +159,7 @@ pub struct PackedCell(pub u64);
 impl PackedCell {
     pub const EMPTY: Self = Self(0);
     pub(super) const PROTECTED_BIT: u64 = 1 << 44;
-    const HYPERLINK_BIT: u64 = 1 << 45;
+    pub(super) const HYPERLINK_BIT: u64 = 1 << 45;
     pub(super) const SEMANTIC_SHIFT: u32 = 46;
     const SEMANTIC_MASK: u64 = 0x3 << Self::SEMANTIC_SHIFT;
 

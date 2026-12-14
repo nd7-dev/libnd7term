@@ -164,3 +164,58 @@ fn regression_el2_preserves_wrap_continuation_for_reflow() {
     term.resize(5, 4, None).unwrap();
     assert_eq!(term.format_text(true, true), "0123456789");
 }
+
+#[test]
+fn bulk_writer_keeps_grapheme_suffixes_on_rows_it_shares() {
+    // The UTF-8 run writer shares rows with cells that own a grapheme suffix: text may
+    // follow a combining mark on the same row, and a later run may overwrite the marked
+    // cell. Suffixes must survive the first and be dropped by the second, with and
+    // without Mode 2027 clustering.
+    for mode_2027 in [false, true] {
+        let mut term = Terminal::new(Config::new(20, 3));
+        if mode_2027 {
+            term.feed(b"\x1b[?2027h");
+        }
+
+        term.feed("ae\u{0301}iou".as_bytes());
+        for (x, ch) in "aeiou".chars().enumerate() {
+            let cell = term.active_cell(x as u16, 0).expect("row 0 cell");
+            assert_eq!(cell.cp(), ch as u32, "col {x}, mode 2027 {mode_2027}");
+        }
+        assert_eq!(
+            term.screen_cell_graphemes(0, 1),
+            Some(&[0x0301u32][..]),
+            "mode 2027 {mode_2027}"
+        );
+        assert_eq!(term.screen_cell_graphemes(0, 2), None);
+
+        term.feed(b"\x1b[1;1HXYZ");
+        for (x, ch) in "XYZou".chars().enumerate() {
+            let cell = term.active_cell(x as u16, 0).expect("row 0 cell");
+            assert_eq!(cell.cp(), ch as u32, "col {x}, mode 2027 {mode_2027}");
+        }
+        assert_eq!(
+            term.screen_cell_graphemes(0, 1),
+            None,
+            "mode 2027 {mode_2027}"
+        );
+
+        term.feed("\x1b[2;1H\u{4E2D}\u{0308}ab".as_bytes());
+        assert_eq!(
+            term.screen_cell_graphemes(1, 0),
+            Some(&[0x0308u32][..]),
+            "mode 2027 {mode_2027}"
+        );
+
+        term.feed(b"\x1b[2;1HQR");
+        assert_eq!(
+            term.screen_cell_graphemes(1, 0),
+            None,
+            "mode 2027 {mode_2027}"
+        );
+        for (x, ch) in "QRab".chars().enumerate() {
+            let cell = term.active_cell(x as u16, 1).expect("row 1 cell");
+            assert_eq!(cell.cp(), ch as u32, "col {x}, mode 2027 {mode_2027}");
+        }
+    }
+}

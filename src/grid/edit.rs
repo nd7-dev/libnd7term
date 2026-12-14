@@ -4,7 +4,7 @@
 //! at tag `vt-1.1.0` (commit `58deb5fb92503433c9da25047f9e7932b0ef1a2c`, MIT).
 //! See `THIRD_PARTY_NOTICES`.
 
-use crate::action::{Margin, Mode, ProtectedMode, SetAttributes};
+use crate::action::{Charset, Margin, Mode, ProtectedMode, SetAttributes};
 use crate::charsets::{CharsetState, map_codepoint};
 use crate::sgr::{Attribute as SgrAttribute, Rgb as SgrRgb};
 use crate::unicode::{
@@ -1075,6 +1075,17 @@ impl Terminal {
         }
     }
 
+    /// Non-zero when the cell owns side-table state that `Page::clear_cell_extras` must drop
+    /// before it is overwritten: a grapheme suffix (`content_tag == 1`, i.e. bit 0 set with
+    /// bit 1 clear) or a hyperlink. The bulk writer in `print_utf8_bytes` cannot reach the
+    /// side tables, so it hands such a cell to `print_char` instead. Callers OR the two
+    /// halves of a wide pair and test once.
+    #[inline(always)]
+    const fn cell_extras_bits(cell: PackedCell) -> u64 {
+        let raw = cell.raw();
+        (raw & !(raw >> 1) & 1) | (raw & PackedCell::HYPERLINK_BIT)
+    }
+
     /// Clear any half of a split wide character at `x` in `cells` with `blank` (BCE),
     /// returning `true` if a `Wide` or `SpacerTail` cell near the left edge (`x <= 1`)
     /// was overwritten with a different width and the previous row's trailing `SpacerHead`
@@ -1330,6 +1341,14 @@ impl Terminal {
             return;
         }
 
+        self.print_char_mapped(ch, charset);
+    }
+
+    /// Print `ch` with its charset already taken and the Mode 2027 cluster probe already
+    /// settled, so a codepoint handed over by `print_utf8_bytes` does not run
+    /// `try_cluster_grapheme` a second time.
+    fn print_char_mapped(&mut self, ch: char, charset: Charset) {
+        let cp = ch as u32;
         let width = codepoint_width(cp);
         if width == 0 {
             self.attach_zero_width(cp);
@@ -2127,10 +2146,31 @@ impl Terminal {
             let spacer_tail = PackedCell::spacer_tail(style_id)
                 .with_protected(self.cursor_protected)
                 .with_semantic_content(self.cursor_semantic_content);
+            // First column at or after the cursor holding a cell with side-table extras.
+            // The run may fill every column before it, and must stop there so `print_char`
+            // can drop the extras. Cells from the row's dirty bound on are empty, and the
+            // row flags are a "may have" superset, so most rows are never scanned.
             let rf = self.row_at(pidx, ly);
-            if rf.grapheme() || rf.hyperlink() {
+            let x0 = usize::from(self.cursor_x);
+            let row_limit = if rf.grapheme() || rf.hyperlink() {
+                let page = &self.pages[pidx];
+                let row_cells = page.row_cells(ly);
+                let scan_end = usize::from(page.row_dirty_cols(ly)).min(row_cells.len());
+                if x0 < scan_end {
+                    row_cells[x0..scan_end]
+                        .iter()
+                        .position(|&c| Self::cell_extras_bits(c) != 0)
+                        .map_or(row_cells.len(), |i| x0 + i)
+                } else {
+                    row_cells.len()
+                }
+            } else {
+                usize::from(cols)
+            };
+            if x0 + usize::from(first_w) > row_limit {
                 if let Some(ch) = char::from_u32(first_cp) {
-                    self.print_char(ch);
+                    let charset = self.charset.take_active();
+                    self.print_char_mapped(ch, charset);
                 }
                 prev_known = false;
                 continue;
@@ -2140,7 +2180,7 @@ impl Terminal {
             let prev_dirty = usize::from(*slot_dirty);
             let mut dirty_end = prev_dirty;
             let cols_len = cells.len();
-            let mut x = usize::from(self.cursor_x);
+            let mut x = x0;
             let mut pwrap = false;
             let mut clear_prev_row = false;
 
@@ -2177,9 +2217,11 @@ impl Terminal {
                     if x > dirty_end {
                         dirty_end = x;
                     }
-                    if x >= cols_len {
-                        x = cols_len - 1;
-                        pwrap = true;
+                    if x >= row_limit {
+                        if x >= cols_len {
+                            x = cols_len - 1;
+                            pwrap = true;
+                        }
                         break;
                     }
                 } else {
@@ -2197,9 +2239,11 @@ impl Terminal {
                     if x > dirty_end {
                         dirty_end = x;
                     }
-                    if x >= cols_len {
-                        x = cols_len - 1;
-                        pwrap = true;
+                    if x >= row_limit {
+                        if x >= cols_len {
+                            x = cols_len - 1;
+                            pwrap = true;
+                        }
                         break;
                     }
                 }
@@ -2256,6 +2300,8 @@ impl Terminal {
                                 }
                             }
                         } else {
+                            let max_chars =
+                                ((row_limit.saturating_sub(x)) / 2).min((bytes.len() - pos) / 3);
                             let src = &bytes[pos..pos + max_chars * 3];
                             let mut consumed = 0usize;
                             for chunk in src.chunks_exact(3) {
@@ -2307,9 +2353,11 @@ impl Terminal {
                                 if x > dirty_end {
                                     dirty_end = x;
                                 }
-                                if x >= cols_len {
-                                    x = cols_len - 1;
-                                    pwrap = true;
+                                if x >= row_limit {
+                                    if x >= cols_len {
+                                        x = cols_len - 1;
+                                        pwrap = true;
+                                    }
                                     break;
                                 }
                             }
@@ -2333,7 +2381,7 @@ impl Terminal {
                 let (nw, ngb) = Self::fast_width_and_gb(ncp);
 
                 if nw == 0
-                    || (nw == 2 && x + 2 > cols_len)
+                    || (nw == 2 && x + 2 > row_limit)
                     || (ncp > 0xFF
                         && grapheme_cluster
                         && !Self::fast_always_breaks(prev_gb, ngb)
