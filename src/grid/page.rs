@@ -1141,6 +1141,23 @@ impl Page {
     }
 
     /// Push a new dirty row slot without pre-zeroing `0..prev_dirty`, returning the row's
+    /// cell slice and `slot_dirty_cols` entry. Callers must zero `written..prev_dirty`
+    /// and update `*slot_dirty = written` before returning.
+    #[inline]
+    pub(super) fn push_row_for_overwrite(&mut self) -> (&mut [PackedCell], &mut u16) {
+        let slot = usize::from(self.next_cell_row);
+        self.next_cell_row += 1;
+        let start = slot * usize::from(self.cols);
+        let mut row = PackedRow::new(start as u32);
+        row.set_dirty(true);
+        self.rows.push(row);
+        (
+            &mut self.cells[start..start + usize::from(self.cols)],
+            &mut self.slot_dirty_cols[slot],
+        )
+    }
+
+    /// Push a new dirty row slot without pre-zeroing `0..prev_dirty`, returning the row's
     /// flat start index, cell slice, `slot_dirty_cols` entry, grapheme pool, and row header.
     #[inline]
     pub(super) fn push_row_for_overwrite_with_graphemes(
