@@ -1137,7 +1137,15 @@ impl Terminal {
 
     /// Try to attach `cp` onto the preceding cell under Mode 2027 grapheme clustering.
     /// Returns `true` if `cp` was consumed as part of the preceding grapheme cluster.
+    #[inline]
     fn try_cluster_grapheme(&mut self, cp: u32) -> bool {
+        let cp_gb = Self::fast_width_and_gb(cp).1;
+        self.try_cluster_grapheme_with_gb(cp, cp_gb)
+    }
+
+    /// Try to attach `cp` (with pre-classified `cp_gb`) onto the preceding cell under
+    /// Mode 2027 grapheme clustering.
+    fn try_cluster_grapheme_with_gb(&mut self, cp: u32, cp_gb: GraphemeBreak) -> bool {
         let right_limit = if self.cursor_x <= self.scrolling_region.right {
             self.scrolling_region.right + 1
         } else {
@@ -1157,39 +1165,49 @@ impl Terminal {
         let (pidx, ly) = self.locate_active_row(self.cursor_y);
         let mut target_x = self.cursor_x - left;
         let mut effective_left = left;
-        if let Some(c) = self.pages[pidx].cell(target_x, ly)
-            && c.wide() == CellWide::SpacerTail
-            && target_x > 0
-        {
+        let row_cells = self.pages[pidx].row_cells(ly);
+        let Some(&initial) = row_cells.get(usize::from(target_x)) else {
+            return false;
+        };
+        let prev = if initial.wide() == CellWide::SpacerTail && target_x > 0 {
             target_x -= 1;
             effective_left += 1;
-        }
-        let Some(prev) = self.pages[pidx].cell(target_x, ly) else {
-            return false;
+            row_cells[usize::from(target_x)]
+        } else {
+            initial
         };
         if !prev.has_text() {
             return false;
         }
 
         let mut prev_cp = prev.cp();
-        let mut state = BreakState::DEFAULT;
-        if prev.has_grapheme()
-            && let Some(cps) = self.pages[pidx].cell_graphemes(target_x, ly)
+        // Fast break: no codepoint < U+0600 is Prepend or ZWJ, so a plain cell with
+        // prev_cp < 0x600 always breaks before Other or ExtendedPictographic.
+        if !prev.has_grapheme()
+            && prev_cp < 0x600
+            && matches!(
+                cp_gb,
+                GraphemeBreak::Other | GraphemeBreak::ExtendedPictographic
+            )
         {
-            for &cp2 in cps {
-                let _ = grapheme_break(
-                    unicode_properties(prev_cp).grapheme_break(),
-                    unicode_properties(cp2).grapheme_break(),
-                    &mut state,
-                );
-                prev_cp = cp2;
-            }
+            return false;
         }
-        let brk = grapheme_break(
-            unicode_properties(prev_cp).grapheme_break(),
-            unicode_properties(cp).grapheme_break(),
-            &mut state,
-        );
+
+        let mut prev_gb = Self::fast_width_and_gb(prev_cp).1;
+        let mut state = BreakState::DEFAULT;
+        if prev.has_grapheme() {
+            if let Some(cps) = self.pages[pidx].cell_graphemes(target_x, ly) {
+                for &cp2 in cps {
+                    let gb2 = unicode_properties(cp2).grapheme_break();
+                    let _ = grapheme_break(prev_gb, gb2, &mut state);
+                    prev_cp = cp2;
+                    prev_gb = gb2;
+                }
+            }
+        } else if Self::fast_always_breaks(prev_gb, cp_gb) {
+            return false;
+        }
+        let brk = grapheme_break(prev_gb, cp_gb, &mut state);
         if brk {
             return false;
         }
@@ -2117,7 +2135,7 @@ impl Terminal {
                             !grapheme_break(prev_gb, first_gb, &mut st)
                         }
                     });
-                if might_cluster && self.try_cluster_grapheme(first_cp) {
+                if might_cluster && self.try_cluster_grapheme_with_gb(first_cp, first_gb) {
                     prev_known = false;
                     continue;
                 }
@@ -2597,8 +2615,8 @@ impl Terminal {
             self.finish_written_row(pidx, ly, style_id, blank, clear_prev_row);
         }
 
-        let tail_sep = Self::match_utf8_tail_sep(bytes, pos);
-        if tail_sep > 0
+        if self.cursor_style.is_default()
+            && Self::match_utf8_tail_sep(bytes, pos) > 0
             && self.cursor_y + 1 == self.rows
             && self.scrolling_region.top == 0
             && self.scrolling_region.bottom + 1 == self.rows
@@ -2606,7 +2624,6 @@ impl Terminal {
             && self.scrolling_region.right + 1 == self.cols
             && self.active_screen == ScreenId::Primary
             && self.cached_allowed_sb > 0
-            && self.cursor_style.is_default()
             && !self.cursor_protected
             && self.cursor_semantic_content == CELL_SEMANTIC_OUTPUT
             && !self.modes.get(Mode::Linefeed)
@@ -3223,7 +3240,9 @@ impl Terminal {
             let style_bits = ((style_id as u64) << 26) | prot_bits;
 
             let row_flags = page.row_at(ly);
-            if row_flags.grapheme() || row_flags.hyperlink() {
+            if (row_flags.grapheme() || row_flags.hyperlink())
+                && start_x < usize::from(page.row_dirty_cols(ly))
+            {
                 let clear_start =
                     if start_x > 0 && page.row_cells(ly)[start_x].wide() == CellWide::SpacerTail {
                         start_x - 1
