@@ -257,13 +257,12 @@ fn populate_page_from_rows(page: &mut Page, rows: Vec<RowSnapshot>) {
             if cell.content_tag() >= 2 {
                 any_styled = true;
             }
-            cell.set_grapheme(!item.graphemes.is_empty());
+            cell.set_grapheme(false);
             cell.set_hyperlink(item.hyperlink.is_some());
             if xu < page.cols() {
                 page.row_cells_mut(ly)[x] = cell;
                 if !item.graphemes.is_empty() {
-                    let row_start = page.row_at(ly).cell_start();
-                    page.graphemes.insert(row_start + x, item.graphemes);
+                    page.set_cell_graphemes(xu, ly, &item.graphemes);
                     any_grapheme = true;
                 }
                 if let Some(link) = item.hyperlink {

@@ -587,6 +587,240 @@ pub struct HyperlinkEntry {
     pub uri: Box<[u8]>,
 }
 
+/// Per-page flat grapheme suffix store.
+///
+/// Plain pages allocate no memory (`slots` and `data` stay empty). Once a page receives its
+/// first grapheme suffix, `slots` is allocated parallel to `Page.cells` and stores a packed
+/// `(offset << 7) | len` handle (`len` in `1..=64`, `0` = empty) pointing into the contiguous
+/// `data` slab. Because `PackedCell::has_grapheme()` is the source of truth, recycling a page
+/// via `Page::reset_for_reuse` only clears `data` (O(1), zero deallocations, no `slots` memset).
+#[derive(Debug, Default)]
+pub(super) struct GraphemePool {
+    slots: Vec<u32>,
+    data: Vec<u32>,
+    live_u32s: usize,
+    compact_limit: usize,
+}
+
+impl GraphemePool {
+    const LEN_BITS: u32 = 7;
+    const LEN_MASK: u32 = (1 << Self::LEN_BITS) - 1;
+    const MAX_OFFSET: usize = (1 << (32 - Self::LEN_BITS)) - 1;
+
+    #[inline(always)]
+    const fn pack(offset: usize, len: usize) -> u32 {
+        ((offset as u32) << Self::LEN_BITS) | (len as u32)
+    }
+
+    #[inline(always)]
+    const fn unpack(handle: u32) -> (usize, usize) {
+        (
+            (handle >> Self::LEN_BITS) as usize,
+            (handle & Self::LEN_MASK) as usize,
+        )
+    }
+
+    #[inline(always)]
+    pub(super) fn clear_for_reuse(&mut self) {
+        self.data.clear();
+        self.live_u32s = 0;
+        self.compact_limit = self.slots.len().saturating_mul(2).max(4096);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_slots(&mut self, total_cells: usize) {
+        self.slots.resize(total_cells, 0);
+        self.compact_limit = total_cells.saturating_mul(2).max(4096);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compact(&mut self, rows: &[PackedRow], cells: &[PackedCell], cols: usize) {
+        let mut new_data = Vec::with_capacity(self.live_u32s.max(64));
+        for &row in rows {
+            if !row.grapheme() {
+                continue;
+            }
+            let start = row.cell_start();
+            for col in 0..cols {
+                let idx = start + col;
+                if cells[idx].has_grapheme() {
+                    let h = self.slots[idx];
+                    if h != 0 {
+                        let (off, len) = Self::unpack(h);
+                        let end = off.saturating_add(len);
+                        if end <= self.data.len() {
+                            let new_off = new_data.len();
+                            if new_off <= Self::MAX_OFFSET {
+                                new_data.extend_from_slice(&self.data[off..end]);
+                                self.slots[idx] = Self::pack(new_off, len);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.live_u32s = new_data.len();
+        self.data = new_data;
+        self.compact_limit = self
+            .live_u32s
+            .saturating_mul(2)
+            .max(self.slots.len().saturating_mul(2))
+            .max(4096);
+    }
+
+    #[inline]
+    fn maybe_compact(
+        &mut self,
+        need: usize,
+        rows: &[PackedRow],
+        cells: &[PackedCell],
+        cols: usize,
+    ) {
+        if self.data.len() >= 4096
+            && (self.data.len() > self.live_u32s.saturating_mul(4)
+                || self.data.len() >= self.compact_limit
+                || self.data.len().saturating_add(need) > Self::MAX_OFFSET)
+        {
+            self.compact(rows, cells, cols);
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn get(&self, idx: usize) -> Option<&[u32]> {
+        let h = *self.slots.get(idx)?;
+        if h == 0 {
+            return None;
+        }
+        let (off, len) = Self::unpack(h);
+        self.data.get(off..off + len)
+    }
+
+    #[inline(always)]
+    pub(super) fn remove(&mut self, idx: usize) {
+        if let Some(slot) = self.slots.get_mut(idx) {
+            let h = *slot;
+            if h != 0 {
+                *slot = 0;
+                self.live_u32s = self.live_u32s.saturating_sub((h & Self::LEN_MASK) as usize);
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn move_slot(&mut self, src_idx: usize, dst_idx: usize) {
+        if src_idx < self.slots.len() && dst_idx < self.slots.len() {
+            let h = self.slots[src_idx];
+            self.slots[src_idx] = 0;
+            self.slots[dst_idx] = h;
+        }
+    }
+
+    #[inline]
+    pub(super) fn append(
+        &mut self,
+        idx: usize,
+        had_grapheme: bool,
+        cp: u32,
+        rows: &[PackedRow],
+        cells: &[PackedCell],
+        cols: usize,
+    ) -> bool {
+        if self.slots.is_empty() {
+            self.init_slots(cells.len());
+        }
+        if !had_grapheme {
+            self.maybe_compact(1, rows, cells, cols);
+            let off = self.data.len();
+            if off > Self::MAX_OFFSET {
+                return false;
+            }
+            self.data.push(cp);
+            self.slots[idx] = Self::pack(off, 1);
+            self.live_u32s += 1;
+            return true;
+        }
+
+        let h = self.slots[idx];
+        if h == 0 {
+            self.maybe_compact(1, rows, cells, cols);
+            let off = self.data.len();
+            if off > Self::MAX_OFFSET {
+                return false;
+            }
+            self.data.push(cp);
+            self.slots[idx] = Self::pack(off, 1);
+            self.live_u32s += 1;
+            return true;
+        }
+        let (off, len) = Self::unpack(h);
+        if len >= MAX_GRAPHEME_SUFFIX_LEN {
+            return false;
+        }
+        if off + len == self.data.len() {
+            self.data.push(cp);
+            self.slots[idx] = h + 1;
+            self.live_u32s += 1;
+            return true;
+        }
+        self.append_non_tail(idx, cp, rows, cells, cols)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn append_non_tail(
+        &mut self,
+        idx: usize,
+        cp: u32,
+        rows: &[PackedRow],
+        cells: &[PackedCell],
+        cols: usize,
+    ) -> bool {
+        let (_, old_len) = Self::unpack(self.slots[idx]);
+        self.maybe_compact(old_len + 1, rows, cells, cols);
+        let (off, len) = Self::unpack(self.slots[idx]);
+        let new_off = self.data.len();
+        if new_off > Self::MAX_OFFSET {
+            return false;
+        }
+        self.data.extend_from_within(off..off + len);
+        self.data.push(cp);
+        self.slots[idx] = Self::pack(new_off, len + 1);
+        self.live_u32s += 1;
+        true
+    }
+
+    pub(super) fn set(
+        &mut self,
+        idx: usize,
+        had_grapheme: bool,
+        suffix: &[u32],
+        rows: &[PackedRow],
+        cells: &[PackedCell],
+        cols: usize,
+    ) {
+        if had_grapheme {
+            self.remove(idx);
+        }
+        if suffix.is_empty() {
+            return;
+        }
+        if self.slots.is_empty() {
+            self.init_slots(cells.len());
+        }
+        let capped = &suffix[..suffix.len().min(MAX_GRAPHEME_SUFFIX_LEN)];
+        self.maybe_compact(capped.len(), rows, cells, cols);
+        let off = self.data.len();
+        if off > Self::MAX_OFFSET {
+            return;
+        }
+        self.data.extend_from_slice(capped);
+        self.slots[idx] = Self::pack(off, capped.len());
+        self.live_u32s += capped.len();
+    }
+}
+
 /// Self-contained heap-allocated page of terminal rows, cells, styles, graphemes,
 /// and hyperlinks.
 ///
@@ -607,8 +841,9 @@ pub struct Page {
     cells: Vec<PackedCell>,
     pub(super) styles: StyleSet,
     /// Per-cell suffix codepoints for grapheme clusters (`content_tag == 1`),
-    /// keyed by flat cell index (`row.cell_start() + x`). Capped at `MAX_GRAPHEME_SUFFIX_LEN`.
-    pub(super) graphemes: HashMap<usize, Vec<u32>>,
+    /// indexed directly by flat cell index (`row.cell_start() + x`). Capped at
+    /// `MAX_GRAPHEME_SUFFIX_LEN`.
+    pub(super) graphemes: GraphemePool,
     /// Per-page interned OSC 8 hyperlink table (`index 0` is reserved for "no hyperlink").
     hyperlinks: Vec<HyperlinkEntry>,
     hyperlink_index: HashMap<HyperlinkEntry, u32>,
@@ -635,7 +870,7 @@ impl Page {
             rows: Vec::with_capacity(usize::from(rows_cap)),
             cells: vec![PackedCell::EMPTY; total_cells],
             styles: StyleSet::new(),
-            graphemes: HashMap::new(),
+            graphemes: GraphemePool::default(),
             hyperlinks: Vec::new(),
             hyperlink_index: HashMap::new(),
             cell_hyperlinks: HashMap::new(),
@@ -655,9 +890,7 @@ impl Page {
         self.dropped_front = 0;
         self.rows.clear();
         self.styles.clear();
-        if !self.graphemes.is_empty() {
-            self.graphemes.clear();
-        }
+        self.graphemes.clear_for_reuse();
         if !self.hyperlinks.is_empty() {
             self.hyperlinks.clear();
             self.hyperlink_index.clear();
@@ -818,10 +1051,10 @@ impl Page {
                 let start = row.cell_start();
                 for col in 0..usize::from(self.cols) {
                     let idx = start + col;
-                    if row.grapheme() {
-                        self.graphemes.remove(&idx);
+                    if row.grapheme() && self.cells[idx].has_grapheme() {
+                        self.graphemes.remove(idx);
                     }
-                    if row.hyperlink() {
+                    if row.hyperlink() && self.cells[idx].has_hyperlink() {
                         self.cell_hyperlinks.remove(&idx);
                     }
                 }
@@ -952,26 +1185,31 @@ impl Page {
         if !cell.has_grapheme() {
             return None;
         }
-        self.graphemes.get(&idx).map(Vec::as_slice)
+        self.graphemes.get(idx)
     }
 
     /// Append a trailing codepoint to the grapheme cluster at `(x, y)` (capped at
     /// [`MAX_GRAPHEME_SUFFIX_LEN`]). Returns `true` if appended.
+    #[inline]
     pub fn append_grapheme(&mut self, x: u16, y: u16, cp: u32) -> bool {
         let Some(idx) = self.flat_index(x, y) else {
             return false;
         };
-        if self.cells[idx].content_tag() > 1 || self.cells[idx].cp() == 0 {
+        let cell = self.cells[idx];
+        if cell.content_tag() > 1 || cell.cp() == 0 {
             return false;
         }
-        if !self.cells[idx].has_grapheme() {
-            self.graphemes.remove(&idx);
-        }
-        let entry = self.graphemes.entry(idx).or_default();
-        if entry.len() >= MAX_GRAPHEME_SUFFIX_LEN {
+        let had_grapheme = cell.has_grapheme();
+        if !self.graphemes.append(
+            idx,
+            had_grapheme,
+            cp,
+            &self.rows,
+            &self.cells,
+            usize::from(self.cols),
+        ) {
             return false;
         }
-        entry.push(cp);
         self.cells[idx].set_grapheme(true);
         self.rows[usize::from(y)].set_grapheme(true);
         let slot = self.row_slot(y);
@@ -987,12 +1225,21 @@ impl Page {
         let Some(idx) = self.flat_index(x, y) else {
             return;
         };
+        let had_grapheme = self.cells[idx].has_grapheme();
         if suffix.is_empty() {
-            self.graphemes.remove(&idx);
-            self.cells[idx].set_grapheme(false);
+            if had_grapheme {
+                self.graphemes.remove(idx);
+                self.cells[idx].set_grapheme(false);
+            }
         } else {
-            let capped = &suffix[..suffix.len().min(MAX_GRAPHEME_SUFFIX_LEN)];
-            self.graphemes.insert(idx, capped.to_vec());
+            self.graphemes.set(
+                idx,
+                had_grapheme,
+                suffix,
+                &self.rows,
+                &self.cells,
+                usize::from(self.cols),
+            );
             self.cells[idx].set_grapheme(true);
             self.rows[usize::from(y)].set_grapheme(true);
             let slot = self.row_slot(y);
@@ -1073,7 +1320,7 @@ impl Page {
         };
         let cell = self.cells[idx];
         if cell.has_grapheme() {
-            self.graphemes.remove(&idx);
+            self.graphemes.remove(idx);
             self.cells[idx].set_grapheme(false);
         }
         if cell.has_hyperlink() {
@@ -1098,7 +1345,7 @@ impl Page {
         for col in s..e {
             let idx = start + col;
             if row.grapheme() && self.cells[idx].has_grapheme() {
-                self.graphemes.remove(&idx);
+                self.graphemes.remove(idx);
             }
             if row.hyperlink() && self.cells[idx].has_hyperlink() {
                 self.cell_hyperlinks.remove(&idx);
@@ -1136,7 +1383,7 @@ impl Page {
         };
         let dst_old = self.cells[dst_idx];
         if dst_old.has_grapheme() {
-            self.graphemes.remove(&dst_idx);
+            self.graphemes.remove(dst_idx);
         }
         if dst_old.has_hyperlink() {
             self.cell_hyperlinks.remove(&dst_idx);
@@ -1148,10 +1395,8 @@ impl Page {
         if dst_end > self.slot_dirty_cols[slot] {
             self.slot_dirty_cols[slot] = dst_end;
         }
-        if cell.has_grapheme()
-            && let Some(g) = self.graphemes.remove(&src_idx)
-        {
-            self.graphemes.insert(dst_idx, g);
+        if cell.has_grapheme() {
+            self.graphemes.move_slot(src_idx, dst_idx);
         }
         if cell.has_hyperlink()
             && let Some(h) = self.cell_hyperlinks.remove(&src_idx)

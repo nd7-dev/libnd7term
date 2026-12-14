@@ -219,3 +219,48 @@ fn bulk_writer_keeps_grapheme_suffixes_on_rows_it_shares() {
         }
     }
 }
+
+#[test]
+fn grapheme_pool_handles_compaction_non_tail_appends_and_page_reuse() {
+    let mut term = Terminal::new(Config::new(20, 4));
+    term.feed(b"\x1b[?2027h");
+
+    // Non-tail append: mark cell 0, mark cell 1, jump back to col 1 (after cell 0) and append.
+    term.feed("a\u{0301}b\u{0302}\x1b[1;2H\u{0308}".as_bytes());
+    assert_eq!(
+        term.screen_cell_graphemes(0, 0),
+        Some(&[0x0301, 0x0308][..])
+    );
+    assert_eq!(term.screen_cell_graphemes(0, 1), Some(&[0x0302][..]));
+
+    // Trigger compaction by repeatedly overwriting col 2 on the same row without scrolling.
+    for _ in 0..5_000 {
+        term.feed("\x1b[1;3H\u{0645}\u{064E}".as_bytes());
+    }
+    assert_eq!(
+        term.screen_cell_graphemes(0, 0),
+        Some(&[0x0301, 0x0308][..])
+    );
+    assert_eq!(term.screen_cell_graphemes(0, 1), Some(&[0x0302][..]));
+    assert_eq!(term.screen_cell_graphemes(0, 2), Some(&[0x064E][..]));
+
+    // Recycle pages through scrollback and verify fresh rows carry only their own marks.
+    term.set_scrollback_max_lines(Some(16));
+    for i in 0..600 {
+        if i % 2 == 0 {
+            term.feed("\r\n\u{0645}\u{064E}\u{0631}\u{0652}".as_bytes());
+        } else {
+            term.feed("\r\nabcd".as_bytes());
+        }
+    }
+    let last_row = term.scrollback_rows() + 3;
+    assert_eq!(term.screen_cell_graphemes(last_row, 0), None);
+    assert_eq!(
+        term.screen_cell_graphemes(last_row - 1, 0),
+        Some(&[0x064E][..])
+    );
+    assert_eq!(
+        term.screen_cell_graphemes(last_row - 1, 1),
+        Some(&[0x0652][..])
+    );
+}
