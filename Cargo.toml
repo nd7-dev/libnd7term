@@ -5,7 +5,7 @@ resolver = "3"
 
 [package]
 name = "nd7term"
-version = "0.0.1"
+version = "0.1.0-canary.1"
 edition = "2024"
 license = "MIT"
 description = "libnd7term: the headless VT terminal core shared by nd7's server and clients"
