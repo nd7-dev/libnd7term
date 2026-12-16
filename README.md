@@ -4,18 +4,18 @@
 
 ## Status
 
-Design phase. Spike **S1** is next; no terminal implementation exists yet beyond the empty crate scaffold.
+Canary (`v0.1.0-canary.1`, milestones **T0–T6** complete). Used in production by [Aim](https://nd7.dev/aim) (`aimd` and `nd7-render` in [`nd7-dev/nd7-core`](https://github.com/nd7-dev/nd7-core)), with zero runtime dependencies and `#![forbid(unsafe_code)]` in the core `nd7term` crate.
 
 ## Workspace layout
 
-- Root crate **`nd7term`**: pure, `#![forbid(unsafe_code)]` Rust VT terminal core consumed by `nd7d` and `nd7-render`.
+- Root crate **`nd7term`**: pure, `#![forbid(unsafe_code)]`, zero-dependency Rust VT terminal core consumed by `aimd` and `nd7-render`.
 - **`crates/nd7term-vt-abi`**: thin FFI shim exporting the `libghostty-vt` 1.1.0 C ABI on top of `nd7term` for drop-in compatibility and offline differential testing (see [ADR-0003](docs/DECISIONS.md)).
 
 ## Where it fits
 
-- Consumed by **`nd7d`** (in `nd7-core`) for server-side terminal state, `block.capture`, and `0x04` VT replay snapshots when clients attach.
-- Consumed by **`nd7-render`** (planned in `nd7-core`), the client GPU renderer and font stack behind a C ABI.
-- The native Swift/AppKit macOS shell reaches `libnd7term` only through `nd7-render`.
+- Consumed by **`aimd`** (in [`nd7-core`](https://github.com/nd7-dev/nd7-core)) for server-side terminal state, `block.capture`, and `0x04` / `0x05` / `0x07` VT replay snapshots when clients attach or roam.
+- Consumed by **`nd7-render`** (in [`nd7-core`](https://github.com/nd7-dev/nd7-core)), the client `wgpu`/Metal GPU renderer and font stack behind a C ABI.
+- The native Swift/AppKit macOS shell (`Aim.app`) reaches `libnd7term` only through `nd7-render`.
 
 ## Documents
 
